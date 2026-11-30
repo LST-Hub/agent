@@ -31,7 +31,7 @@ from services.allocation_matching import normalize
 
 logger = logging.getLogger(__name__)
 
-MAX_DAYS = 92
+MAX_DAYS = 366
 MAX_GROUPS = 60
 MAX_ROUNDS = 5
 CONTEXT_MESSAGES = 8
@@ -91,6 +91,7 @@ class PmData:
         self._session_factory = session_factory
         self._pending_plans = pending_plans or (lambda day: {})
         self._users = None
+        self._similar: Dict[int, str] = {}     # projects whose names contain the one asked for (not counted)
         self._members = None
 
     # ------------------------------------------------------------ who / what the asker may see
@@ -148,6 +149,9 @@ class PmData:
         if not names:
             return None
         picked = {}
+        self._similar = {}
+        visible = self.ctx["names"] if self.manager else {i: self.ctx["names"][i] for i in self.managed
+                                                          if i in self.ctx["names"]}
         for n in names:
             m = self.ctx["matcher"].match(n)
             if m.id is None:
@@ -156,6 +160,12 @@ class PmData:
             if not self.manager and m.id not in self.managed and not pmc.is_idle(m.name):
                 raise ValueError(f"{m.name} is not one of your projects.")
             picked[m.id] = m.name
+            # "TrueCore" is also part of "TrueCore Website Development": report those, so 0 h is not misleading
+            keys = {normalize(n), normalize(m.name)}
+            self._similar.update({i: name for i, name in visible.items()
+                                  if i != m.id and any(k and k in normalize(name) for k in keys)})
+        for i in picked:
+            self._similar.pop(i, None)
         return picked
 
     def _dates(self, start, end, default: date = None):
@@ -186,6 +196,7 @@ class PmData:
         visible = self.visible_people()
         groups: Dict[tuple, int] = defaultdict(int)
         counted_tasks, total = set(), 0
+        similar: Dict[str, int] = defaultdict(int)
         for r in rows:
             uid, pid = r["userId"], r.get("projectId")
             if uid not in self._users:                          # IGNORE_ID / inactive
@@ -198,9 +209,11 @@ class PmData:
                     pid, project, task = None, OTHER, "-"
             if who is not None and uid not in who:
                 continue
-            if which is not None and pid not in which:
-                continue
             if tasks and not any(normalize(t) in normalize(task) for t in tasks):
+                continue
+            if which is not None and pid not in which:
+                if pid in self._similar:
+                    similar[self._similar[pid]] += int(r["seconds"] or 0)
                 continue
             day = pmc._day(r["date"])
             values = {"person": r.get("userName") or str(uid), "project": project,
@@ -221,6 +234,9 @@ class PmData:
         }
         if tasks:
             result["tasks_counted"] = sorted(counted_tasks)
+        if self._similar:
+            result["similar_projects_not_counted"] = {n: round(similar.get(n, 0) / 3600, 2)
+                                                      for n in sorted(self._similar.values())}
         if len(ordered) > MAX_GROUPS:
             result["note"] = f"only the first {MAX_GROUPS} of {len(ordered)} groups are listed"
         if not self.manager:
@@ -319,9 +335,15 @@ Which lookup:
 Pass names exactly as written in the message (first names are fine): never add, complete or guess letters.
 Answer only what was asked; do not add other lookups' results.
 Earlier chat messages are context: a short follow-up ("for sachin", "and last week?") repeats the earlier question with
-the change. Dates: "this week" = Monday to today, "last week" = last Monday to Sunday, "this month" = the 1st to today,
-"1st week of a month" = the 1st to the 7th, "2nd week" = 8th to 14th. If a question names no dates, use this month
-for hours and last week for timesheet gaps, and say so.
+the change.
+Dates (worked out for you; use them exactly):
+{ranges}
+"1st week of a month" = the 1st to the 7th, "2nd week" = 8th to 14th, "first half" = 1st to 15th. "From <month>" or
+"since <date>" = from that day to today. Quarters are calendar quarters (Q1 = Jan-Mar ...) unless they say financial
+year (FY Q1 = Apr-Jun). If a question names no dates, use this month for hours and last week for timesheet gaps,
+and say so. At most 366 days per lookup.
+If an hours result has similar_projects_not_counted, say so in one line with their hours (e.g. "TrueCore Website
+Development has 7 h") and offer to include them.
 If a lookup returns an error (unknown or ambiguous name, not their project), tell the asker in one line what to
 change, e.g. which full names match. If a question is not about TaskSprint data, answer briefly.
 The agent cannot change TaskSprint. To send plan reminders the asker writes "remind" and the names (or "remind
@@ -342,7 +364,25 @@ def system_prompt(user, ctx: Dict, today: date) -> str:
         who = "a project manager"
         scope = ("They may see their own projects and the members of those projects (a member's time on other "
                  f"projects only as one '{OTHER}' total). Their projects: " + "; ".join(names[:60]) + ".")
-    return SYSTEM_PROMPT.format(who=who, today=today.isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope)
+    return SYSTEM_PROMPT.format(who=who, today=today.isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope,
+                                ranges=date_ranges(today))
+
+
+def date_ranges(today: date) -> str:
+    """The usual periods as exact dates, so the AI does no date arithmetic."""
+    monday = today - timedelta(days=today.weekday())
+    month1 = today.replace(day=1)
+    last_month_end = month1 - timedelta(days=1)
+    q_start = today.replace(month=3 * ((today.month - 1) // 3) + 1, day=1)
+    last_q_end = q_start - timedelta(days=1)
+    last_q_start = last_q_end.replace(month=3 * ((last_q_end.month - 1) // 3) + 1, day=1)
+    rows = [("today", today, today), ("yesterday", today - timedelta(days=1), today - timedelta(days=1)),
+            ("this week", monday, today), ("last week", monday - timedelta(days=7), monday - timedelta(days=1)),
+            ("this month", month1, today), ("last month", last_month_end.replace(day=1), last_month_end),
+            ("this quarter", q_start, today), ("last quarter", last_q_start, last_q_end),
+            ("this year", today.replace(month=1, day=1), today),
+            ("last year", date(today.year - 1, 1, 1), date(today.year - 1, 12, 31))]
+    return "\n".join(f"- {name}: {a.isoformat()} to {b.isoformat()}" for name, a, b in rows)
 
 
 def text_html(text: str) -> str:

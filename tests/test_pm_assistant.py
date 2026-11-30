@@ -8,7 +8,8 @@ from services import pm_assistant as pa
 from services.allocation_matching import NameMatcher
 
 TODAY = date(2026, 11, 30)
-PROJECTS = {1: "Project Waypoint - Opportunity Portal", 2: "CEMCO", 7: "Idle", 9: "TrueCore"}
+PROJECTS = {1: "Project Waypoint - Opportunity Portal", 2: "CEMCO", 7: "Idle", 9: "TrueCore",
+            10: "TrueCore Website Development"}
 
 
 class Person:
@@ -34,6 +35,7 @@ TASK_ROWS = [
     row(70, "Outside Person", 1, "FS - Development", date(2026, 11, 5), 1),   # on the PM's project
     row(70, "Outside Person", 2, "QA/Review", date(2026, 11, 5), 7),          # neither: hidden
     row(64, "Igor Ignored", 1, "FS - Development", date(2026, 11, 5), 8),     # IGNORE_ID
+    row(63, "PV Vasanth", 10, "Development", date(2026, 8, 12), 7),           # the other TrueCore project
 ]
 
 
@@ -56,7 +58,7 @@ class PmDataTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def data(self, manager=False):
-        ctx = {"manager": manager, "managed": {1, 9} if not manager else set(PROJECTS),
+        ctx = {"manager": manager, "managed": {1, 9, 10} if not manager else set(PROJECTS),
                "names": PROJECTS, "matcher": NameMatcher(PROJECTS)}
         return pa.PmData(Person(65, "Varad Khaire"), ctx, TODAY, lambda: mock.MagicMock())
 
@@ -88,6 +90,22 @@ class PmDataTests(unittest.TestCase):
         r = self.data().hours("2026-11-01", "2026-11-30", projects=["Idle"])
         self.assertEqual(r["groups"], [{"person": "Sanket Lokhande", "hours": 2.0}])
 
+    def test_similar_project_names_are_reported_not_counted(self):
+        r = self.data().hours("2026-08-01", "2026-11-30", people=["Vasanth"], projects=["TrueCore"])
+        self.assertEqual(r["total_hours"], 0)
+        self.assertEqual(r["similar_projects_not_counted"], {"TrueCore Website Development": 7.0})
+        both = self.data().hours("2026-08-01", "2026-11-30", people=["Vasanth"],
+                                 projects=["TrueCore", "TrueCore Website Development"])
+        self.assertEqual(both["total_hours"], 7.0)
+        self.assertNotIn("similar_projects_not_counted", both)
+
+    def test_date_ranges_are_worked_out_in_code(self):
+        text = pa.date_ranges(TODAY)
+        self.assertIn("- last quarter: 2026-07-01 to 2026-09-30", text)
+        self.assertIn("- this quarter: 2026-10-01 to 2026-11-30", text)
+        self.assertIn("- last quarter: 2025-10-01 to 2025-12-31", pa.date_ranges(date(2026, 1, 5)))
+        self.assertIn("- last week: 2025-12-29 to 2026-01-04", pa.date_ranges(date(2026, 1, 5)))
+
     def test_names_outside_the_scope_or_ambiguous_are_errors(self):
         d = self.data()
         self.assertIn("not one of your projects", d.call("hours", {"start_date": "2026-11-01",
@@ -99,7 +117,8 @@ class PmDataTests(unittest.TestCase):
         self.assertIn("No member of your projects", d.call("hours", {"start_date": "2026-11-01",
                                                                      "end_date": "2026-11-30",
                                                                      "people": ["Outside"]})["error"])
-        self.assertIn("at most", d.call("hours", {"start_date": "2026-01-01", "end_date": "2026-11-30"})["error"])
+        self.assertIn("at most", d.call("hours", {"start_date": "2025-01-01", "end_date": "2026-11-30"})["error"])
+        self.assertNotIn("error", d.call("hours", {"start_date": "2026-08-01", "end_date": "2026-11-30"}))
         self.assertIn("YYYY-MM-DD", d.call("hours", {"start_date": "1st Nov"})["error"])
 
     def test_timesheet_gaps(self):
