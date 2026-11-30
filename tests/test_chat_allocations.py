@@ -313,6 +313,8 @@ class FakeStore:
         return FakeQuery(self, what.class_.__name__, what.key)     # a column such as Model.message_id
 
     def add(self, row):
+        if type(row).__name__ == "ChatAllocationMessage":    # like the real VARCHAR(16) column
+            assert len(row.status) <= 16, f"status too long for the table: {row.status}"
         self.objects.append(row)
 
     def commit(self):
@@ -748,6 +750,16 @@ class PmCommandTests(unittest.TestCase):
         self.assertNotIn("Mayur", reply)
         self.assertNotIn("Ravi", reply)
         self.assertNotIn("Igor", reply)                      # IGNORE_ID
+
+    def test_a_failing_message_is_answered_once_not_retried(self):
+        from agents import chat_allocation_agent as ca
+        with mock.patch.object(ca.ChatAllocationAgent, "_pm_team_today", side_effect=RuntimeError("boom")):
+            teams = self.say("team today", Intent("team_today"))
+        self.assertIn("something went wrong", teams.sent[-1][1])
+        self.assertIn(("p1", "error"), AgentTests.statuses(self.store))
+        _, again, _, _ = self.run_agent([self.msg("p1", "team today")], [], store=self.store,
+                                        intents=FakeIntents({"team today": Intent("team_today")}))
+        self.assertEqual(again.sent, [])                      # handled: no second ack or reply
 
     def test_period_dates(self):
         from services.pm_commands import period_dates

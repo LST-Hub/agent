@@ -49,6 +49,10 @@ from services import pm_commands as pmc
 NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
                  "send <b>my tasks</b> for your exact names.</p>")
 ACK_HTML = "<p>\u23f3 One moment, checking TaskSprint...</p>"
+ERROR_HTML = ("<p>Sorry, something went wrong while answering that. It has been logged for the operations team. "
+              "Please try again in a few minutes, or say it in other words.</p>")
+_ACKED: set = set()          # message ids already acknowledged by this process
+STATUS_LEN = 16              # chat_allocation_messages.status is VARCHAR(16)
 from services.project_health_service import CLOSED_STATUSES
 from services.tasksprint_api import TaskSprintClient, TaskSprintError
 from utils.date_utils import is_holiday, is_weekend
@@ -244,8 +248,25 @@ class ChatAllocationAgent:
         if not new:
             return None
 
-        if self.ack and not self.dry_run:
+        ids = {m.id for m in new}
+        if self.ack and not self.dry_run and not ids <= _ACKED:
+            _ACKED.update(ids)             # once per message, even if handling fails and is tried again
             teams.send(email, ACK_HTML)    # Teams shows no typing for a user account; this says we are on it
+        try:
+            return self._reply(store, teams, email, user, today, new)
+        except Exception:
+            # Never retry the same message forever: mark it handled, say sorry once, keep the details in the log
+            logger.exception(f"chat-allocations failed for {email}; messages marked as error")
+            if hasattr(store, "rollback"):
+                store.rollback()
+            if self.dry_run:
+                raise
+            self._mark(store, new, user.id, "error", ERROR_HTML)
+            teams.send(email, greeting_html(user.name) + ERROR_HTML)
+            return {"user": user.name, "messages": len(new), "reply": ERROR_HTML}
+
+    def _reply(self, store, teams, email: str, user, today, new) -> Optional[Dict]:
+        """Act on the person's new messages and send one reply."""
         ctx = self._context(user)
 
         def before(m):
@@ -736,7 +757,7 @@ class ChatAllocationAgent:
             return
         for m in messages:
             store.add(ChatAllocationMessage(message_id=m.id, user_id=user_id, work_date=self.today,
-                                            status=status, reply=reply))
+                                            status=status[:STATUS_LEN], reply=reply))
         store.commit()
 
 
