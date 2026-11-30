@@ -176,3 +176,35 @@ PM_HELP_HTML = ("<p>As a PM you can send me, in your own words:</p><ul>"
                 "<li><b>hours on</b> Protecta this week / last month</li></ul>"
                 "<p>Your own plan works as usual: Project - Task - Hours, then yes.</p>")
 NOT_A_PM_HTML = "<p>That command is for project managers. Send <b>my tasks</b> or post today's plan.</p>"
+
+
+# Common wordings matched without AI (fast and certain); anything else goes to the AI classifier
+NOT_POSTED_WORDS = ("hasn t posted", "hasnt posted", "haven t posted", "havent posted", "not posted", "has not posted",
+                    "pending plan", "who is missing", "missing plan", "no plan yet", "who didn t post", "who didnt post")
+TEAM_TODAY_WORDS = ("team today", "team plan", "my team", "team s plan", "teams plan today")
+REMIND_ALL_WORDS = ("everyone", "all", "pending", "missing", "everybody", "who haven t", "who hasn t", "who havent")
+DONE_WORDS = {"done", "its done", "it s done", "added", "assigned", "done added", "added him", "added her",
+              "added them", "i have added", "i added", "done thanks"}
+
+
+def keyword_intent(text: str, is_pm: bool):
+    """A PM command recognised from its usual wording, or None (then the AI classifies the message)."""
+    from services.chat_intent import Intent
+    key = normalize(text)
+    if not key:
+        return None
+    if key.startswith("remind"):
+        words = key.split()
+        # whole words only ("all", not the "all" inside a name like Ballal); phrases as phrases
+        if any((w in f" {key} ") if " " in w else (w in words) for w in REMIND_ALL_WORDS):
+            return Intent("remind", everyone_not_posted=True)
+        return None                      # names: the AI picks them out
+    if any(w in key for w in NOT_POSTED_WORDS):
+        return Intent("not_posted")
+    if any(w in key for w in TEAM_TODAY_WORDS):
+        return Intent("team_today")
+    if key in ("project health", "health", "project status", "health check"):
+        return Intent("project_health")
+    if is_pm and key in DONE_WORDS:      # an employee saying "done" is not a PM command
+        return Intent("done")
+    return None

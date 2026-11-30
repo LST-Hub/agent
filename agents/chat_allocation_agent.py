@@ -266,7 +266,9 @@ class ChatAllocationAgent:
                 flush()
                 parts.append(self._answer(store, user, m, kind))
                 continue
-            intent = Intent("my_tasks") if kind == "my_tasks" else self._classifier().classify(m.text, before(m))
+            intent = (Intent("my_tasks") if kind == "my_tasks"
+                      else pmc.keyword_intent(m.text, bool(ctx["managed"]))
+                      or self._classifier().classify(m.text, before(m), role=ctx["role"]))
             if intent.intent == "plan":
                 buffer.append(m)
                 continue

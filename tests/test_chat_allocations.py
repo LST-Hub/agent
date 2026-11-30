@@ -250,7 +250,7 @@ class FakeIntents:
     def __init__(self, by_text=None):
         self.by_text = by_text or {}
 
-    def classify(self, text, context=()):
+    def classify(self, text, context=(), role="employee"):
         return self.by_text.get(text, Intent("plan"))
 
 
@@ -663,6 +663,23 @@ class PmCommandTests(unittest.TestCase):
         self.assertIn("Mayur Malode: 12 h", hours)
         self.assertEqual(self.tools_calls[-1], (("2026-11-23", "2026-11-27"),
                                                 {"person": None, "project": "Protecta", "group_by": "person"}))
+
+    def test_common_wordings_need_no_ai(self):
+        from services.pm_commands import keyword_intent
+        self.assertEqual(keyword_intent("who hasn't posted", True).intent, "not_posted")
+        self.assertEqual(keyword_intent("Who has not posted today?", True).intent, "not_posted")
+        self.assertEqual(keyword_intent("team today", True).intent, "team_today")
+        self.assertTrue(keyword_intent("remind everyone who hasn't posted", True).everyone_not_posted)
+        self.assertIsNone(keyword_intent("remind Mayur", True))
+        self.assertIsNone(keyword_intent("remind Rohit Ballal", True))
+        self.assertTrue(keyword_intent("remind all", True).everyone_not_posted)
+        self.assertEqual(keyword_intent("done", True).intent, "done")
+        self.assertIsNone(keyword_intent("done", False))
+        self.assertIsNone(keyword_intent("Protecta - Development - 2h", True))
+        # the AI is not even asked for these
+        intents = FakeIntents({"who hasn't posted": Intent("question")})
+        _, teams, _, _ = self.run_agent([self.msg("k1", "who hasn't posted")], [], store=self.store, intents=intents)
+        self.assertIn("Poonam Shah", teams.sent[0][1])
 
     def test_period_dates(self):
         from services.pm_commands import period_dates

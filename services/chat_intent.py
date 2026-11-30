@@ -80,10 +80,12 @@ class Intent:
     period: Optional[str] = None
 
 
-def build_prompt(text: str, context: Sequence = ()) -> str:
+def build_prompt(text: str, context: Sequence = (), role: str = "employee") -> str:
     lines = [f"{m.sender}: {m.text[:500]}" for m in list(context)[-CONTEXT_MESSAGES:]]
     earlier = ("EARLIER MESSAGES (context only):\n" + "\n".join(lines) + "\n\n") if lines else ""
-    return f"{earlier}LAST MESSAGE (classify this one):\n{text[:2000]}"
+    who = ("SENDER: a project manager (team commands are likely).\n\n" if role in ("pm", "manager")
+           else "SENDER: an employee (not a project manager).\n\n")
+    return f"{who}{earlier}LAST MESSAGE (classify this one):\n{text[:2000]}"
 
 
 def parse_intent(data: dict) -> Intent:
@@ -105,12 +107,12 @@ class OpenAIIntentClassifier:
             client = OpenAI(api_key=api_key)
         self.client, self.model = client, model
 
-    def classify(self, text: str, context: Sequence = ()) -> Intent:
+    def classify(self, text: str, context: Sequence = (), role: str = "employee") -> Intent:
         response = self.client.chat.completions.create(
             model=self.model,
             temperature=0,
             messages=[{"role": "system", "content": SYSTEM_PROMPT},
-                      {"role": "user", "content": build_prompt(text, context)}],
+                      {"role": "user", "content": build_prompt(text, context, role)}],
             response_format={"type": "json_schema",
                              "json_schema": {"name": "intent", "strict": True, "schema": SCHEMA}},
         )
