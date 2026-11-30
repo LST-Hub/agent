@@ -334,13 +334,13 @@ class AgentTests(unittest.TestCase):
     pm_of = set()                    # projects where the person (user 60) is the PM
 
     def run_agent(self, messages, rows, client=None, store=None, dry_run=False, intents=None, writer=None, ack=False,
-                  remind=None):
+                  remind=None, assistant=False):
         from agents import chat_allocation_agent as ca
         teams, client, store = FakeTeams(messages), client or FakeClient(), store or FakeStore()
         self.extractor = FakeExtractor(rows)
         agent = ca.ChatAllocationAgent(dry_run=dry_run, today=TODAY, teams=teams, client=client,
                                        extractor=self.extractor, store=store, intents=intents or FakeIntents(),
-                                       writer=writer or FakeWriter(), ack=ack, remind=remind)
+                                       writer=writer or FakeWriter(), ack=ack, remind=remind, assistant=assistant)
         session = mock.MagicMock()
         projects = [{"id": i, "name": n, "active": i in ACTIVE, "statusName": "In Progress",
                      "pmId": 60 if i in self.pm_of else 70 + i, "pmName": "Asha K", "pmEmail": f"pm{i}@x.com"} for i, n in PROJECTS.items()]
@@ -760,6 +760,35 @@ class PmCommandTests(unittest.TestCase):
         _, again, _, _ = self.run_agent([self.msg("p1", "team today")], [], store=self.store,
                                         intents=FakeIntents({"team today": Intent("team_today")}))
         self.assertEqual(again.sent, [])                      # handled: no second ack or reply
+
+    def test_pm_questions_go_to_the_assistant(self):
+        class FakeAssistant:
+            def __init__(self, fail=False):
+                self.asked, self.fail = [], fail
+
+            def answer(self, question, context, data):
+                if self.fail:
+                    raise RuntimeError("OpenAI down")
+                self.asked.append((question, sorted(data.ctx["managed"])))
+                return "<p>Sanket Lokhande, FS - Development: <b>8.5 h</b></p>"
+
+        a = FakeAssistant()
+        reply = self.say("hours of sanket on FS-Development", Intent("logged_hours"), assistant=a).sent[0][1]
+        self.assertIn("<b>8.5 h</b>", reply)
+        self.assertEqual(a.asked, [("hours of sanket on FS-Development", [1])])
+        self.assertIn(("p1", "pm_question"), AgentTests.statuses(self.store))
+        self.say("how many people worked on Protecta and for how long?", Intent("question"), assistant=a)
+        self.assertEqual(len(a.asked), 2)                    # any question from a PM
+        # actions stay fixed commands
+        self.say("done", Intent("done"), assistant=a)
+        self.assertEqual(len(a.asked), 2)
+        # OpenAI down: the fixed answer for the command
+        reply = self.say("team today", Intent("team_today"), assistant=FakeAssistant(fail=True)).sent[0][1]
+        self.assertIn("No plan yet (1): Poonam Shah", reply)
+        # an employee never reaches it
+        self.pm_of = set()
+        self.say("which tasks do I have", Intent("question"), assistant=a)
+        self.assertEqual(len(a.asked), 2)
 
     def test_dates_named_in_the_question(self):
         from services.chat_intent import parse_intent

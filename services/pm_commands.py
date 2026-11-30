@@ -4,6 +4,8 @@ Commands project managers (and management) can give in their Teams chat with the
 Who: a PM is the PM of at least one active TaskSprint project; management (CHAT_MANAGER_IDS) sees
 every project. A PM only sees the members of their own projects (ProjectUser).
 
+Questions (hours, idle, timesheets, plans, health) are answered by pm_assistant; the fixed answers below are its
+fallback when OpenAI fails. remind and done are always handled here.
 Commands (any wording; the AI classifies, see chat_intent):
   team today        - today's plans of their project members (TaskSprint, Teams group, Agent chat)
   who hasn't posted - members with no plan for today

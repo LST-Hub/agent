@@ -44,6 +44,8 @@ from services.chat_allocations import (
     pick_task, pm_message_html, reply_html, requested_html, rows_from_json, rows_to_json,
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
+# PM questions answered by the AI with read-only lookups (pm_assistant); remind and done stay fixed commands
+ASK_INTENTS = ("team_today", "not_posted", "project_health", "logged_hours", "idle_hours", "missing_timesheet")
 from services import pm_commands as pmc
 
 NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
@@ -135,13 +137,14 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
-                 remind=None):
+                 remind=None, assistant=None):
         self.dry_run = dry_run
         self.ack = ((os.getenv("CHAT_ACK") or "on").strip().lower() not in ("off", "0", "no", "false")
                     if ack is None else ack)
         self.today = today or office_today()
         self._teams, self._client, self._extractor, self._store = teams, client, extractor, store
         self._intents, self._writer, self._remind = intents, writer, remind
+        self._assistant = assistant          # False: fixed PM answers only (tests, or no AI)
 
     # ------------------------------------------------------------ setup
 
@@ -293,7 +296,10 @@ class ChatAllocationAgent:
                 buffer.append(m)
                 continue
             flush()
-            if intent.intent in PM_INTENTS:
+            if ctx["managed"] and self._assistant is not False and (
+                    intent.intent in ASK_INTENTS or intent.intent in ("question", "other")):
+                parts.append(self._pm_ask(store, teams, email, user, m, intent, ctx, before(m)))
+            elif intent.intent in PM_INTENTS:
                 parts.append(self._pm_command(store, teams, email, user, m, intent, ctx))
             else:
                 parts.append(self._other_message(store, teams, user, m, ctx, intent, before(m)))
@@ -507,6 +513,39 @@ class ChatAllocationAgent:
         return part
 
     # ------------------------------------------------------------ PM commands
+
+    def _get_assistant(self):
+        if self._assistant is None:
+            from services.pm_assistant import OpenAIPmAssistant
+            self._assistant = OpenAIPmAssistant(settings.ai.api_key, settings.ai.extraction_model)
+        return self._assistant
+
+    def _pending_lines(self, store, day: date) -> Dict[int, List[str]]:
+        """Agent-chat plans still waiting for yes (today only): user id -> plan lines."""
+        from database.agent_store import ChatPendingPlan
+        if day != self.today:
+            return {}
+        lines: Dict[int, List[str]] = defaultdict(list)
+        for pending in store.query(ChatPendingPlan).filter_by(work_date=day, status="pending").all():
+            lines[pending.user_id] += [f"{r.project_name} {r.seconds / 3600:g} h (Agent chat, waiting for yes)"
+                                       for r in rows_from_json(pending.rows)]
+        return lines
+
+    def _pm_ask(self, store, teams, email, user, message, intent: Intent, ctx, earlier) -> str:
+        """Any data question from a PM / management: the AI picks read-only lookups, the code limits them."""
+        from services.pm_assistant import PmData
+        data = PmData(user, ctx, self.today, lambda: next(get_db_session()),
+                      pending_plans=lambda day: self._pending_lines(store, day))
+        try:
+            part = self._get_assistant().answer(message.text, earlier, data)
+        except Exception:
+            if intent.intent not in PM_INTENTS:
+                raise
+            logger.exception(f"PM question from {user.name} failed; using the fixed answer")
+            return self._pm_command(store, teams, email, user, message, intent, ctx)
+        self._mark(store, [message], user.id, "pm_question", part)
+        logger.info(f"{user.name} (PM question, {intent.intent}) answered")
+        return part
 
     def _pm_command(self, store, teams, email: str, user, message, intent: Intent, ctx) -> str:
         """team_today, not_posted, remind, done, project_health, logged_hours (PMs and management only)."""

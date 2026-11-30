@@ -1,0 +1,405 @@
+"""
+Free-form questions from project managers in their Teams chat with the agent ("hours of Sanket on FS-Development
+of Opportunity Portal in the 1st week", "who was idle last week", "who hasn't filled timesheets", ...).
+
+The AI reads the question and calls read-only lookups with the filters it needs; the code runs them on TaskSprint
+and enforces what the asker may see; the AI then writes the answer from the numbers returned.
+
+Lookups (all read-only, at most MAX_DAYS days):
+  hours           - logged hours, any mix of people / projects / tasks / dates, grouped by person, project, task,
+                    day or week (Idle included)
+  timesheet_gaps  - per working day: nothing logged, only Draft, or under 8 h
+  plans           - who has a plan for a day (TaskSprint allocation, Teams group, Agent chat) and who has not
+  project_health  - delivery risks and data issues
+
+Who sees what: a PM sees their own active projects and the members of those projects (a member's time on other
+projects only as "Other projects"); management (CHAT_MANAGER_IDS) sees everything. IGNORE_ID people never appear.
+Actions (remind, done, saving plans) are not here: they stay fixed commands with their own checks.
+"""
+
+import html
+import json
+import logging
+import re
+from collections import defaultdict
+from datetime import date, timedelta
+from typing import Callable, Dict, List, Optional, Sequence
+
+from config.settings import settings
+from services import pm_commands as pmc
+from services.allocation_matching import normalize
+
+logger = logging.getLogger(__name__)
+
+MAX_DAYS = 92
+MAX_GROUPS = 60
+MAX_ROUNDS = 5
+CONTEXT_MESSAGES = 8
+OTHER = "Other projects"
+GROUPS = ("person", "project", "task", "day", "week")
+
+_DATES = {"start_date": {"type": "string", "description": "YYYY-MM-DD"},
+          "end_date": {"type": "string", "description": "YYYY-MM-DD (inclusive)"}}
+_NAMES = {"type": "array", "items": {"type": "string"}}
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "hours",
+        "description": "Hours logged in TaskSprint timesheets (rejected entries excluded; Draft included). Filter by "
+                       "any mix of people, projects and tasks (names as written; empty = all the asker may see) and "
+                       "group the totals. Idle time is the project 'Idle' (projects=['Idle']; any PM may ask it for "
+                       "their members). Use it for hours, idle time, who worked on what, comparisons.",
+        "parameters": {"type": "object", "properties": {
+            **_DATES,
+            "people": {**_NAMES, "description": "person names, e.g. ['Sanket Lokhande']"},
+            "projects": {**_NAMES, "description": "project names, e.g. ['Opportunity Portal']"},
+            "tasks": {**_NAMES, "description": "task names, e.g. ['FS-Development']"},
+            "group_by": {"type": "array", "items": {"type": "string", "enum": list(GROUPS)},
+                         "description": "e.g. ['person'] or ['person', 'project']; default ['person']"},
+        }, "required": ["start_date", "end_date"]}}},
+    {"type": "function", "function": {
+        "name": "timesheet_gaps",
+        "description": "Who has not completed their timesheet: per working day (weekends, holidays, floaters and "
+                       "today skipped) nothing logged, only Draft (not submitted), or under 8 h.",
+        "parameters": {"type": "object", "properties": {
+            **_DATES, "people": {**_NAMES, "description": "empty = everyone the asker may see"},
+        }, "required": ["start_date", "end_date"]}}},
+    {"type": "function", "function": {
+        "name": "plans",
+        "description": "Day plans for one day: who has a plan (TaskSprint allocation, Teams allocation group, "
+                       "Agent chat waiting for yes) and who has not posted one.",
+        "parameters": {"type": "object", "properties": {
+            "day": {"type": "string", "description": "YYYY-MM-DD; default today"},
+            "people": {**_NAMES, "description": "empty = everyone the asker may see"},
+        }, "required": []}}},
+    {"type": "function", "function": {
+        "name": "project_health",
+        "description": "Delivery risks (effort over estimate, past end date, overdue tasks) and data issues of "
+                       "projects, as of today.",
+        "parameters": {"type": "object", "properties": {
+            "project": {"type": "string", "description": "one project name; empty = all the asker may see"},
+        }, "required": []}}},
+]
+
+
+class PmData:
+    """The lookups for one asker, limited to what they may see. Every TaskSprint access is a read."""
+
+    def __init__(self, user, ctx: Dict, today: date, session_factory: Callable,
+                 pending_plans: Callable[[date], Dict[int, List[str]]] = None):
+        self.user, self.ctx, self.today = user, ctx, today
+        self._session_factory = session_factory
+        self._pending_plans = pending_plans or (lambda day: {})
+        self._users = None
+        self._members = None
+
+    # ------------------------------------------------------------ who / what the asker may see
+
+    @property
+    def manager(self) -> bool:
+        return bool(self.ctx.get("manager"))
+
+    @property
+    def managed(self) -> set:
+        return set(self.ctx.get("managed") or ())
+
+    def _load(self):
+        if self._users is not None:
+            return
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        from database.repositories.user_repo import UserRepository
+        session = self._session_factory()
+        try:
+            users = UserRepository(session).get_active_users()
+            pairs = [] if self.manager else ProjectUserRepository(session).get_project_members(sorted(self.managed))
+        finally:
+            session.close()
+        ignored = set(settings.get_ignore_id_list())
+        self._users = {u.id: u for u in users if u.id not in ignored}
+        self._members = None if self.manager else {uid for _, uid in pairs if uid in self._users}
+
+    def visible_people(self) -> Dict[int, object]:
+        """user id -> user: everyone (management) or the members of the PM's projects."""
+        self._load()
+        if self._members is None:
+            return dict(self._users)
+        return {uid: self._users[uid] for uid in self._members}
+
+    def _people(self, names: Optional[Sequence[str]]) -> Optional[Dict[int, str]]:
+        """Names as written -> {id: name}; None when no names were given (= everyone visible)."""
+        names = [n for n in (names or []) if n and n.strip()]
+        if not names:
+            return None
+        from mcp_server.tools import resolve_person
+        pool = list(self.visible_people().values())
+        picked = {}
+        for n in names:
+            try:
+                u = resolve_person(n, pool)
+            except ValueError as exc:
+                if not self.manager and "No active" in str(exc):
+                    raise ValueError(f"No member of your projects matches '{n}'.")
+                raise
+            picked[u.id] = u.name
+        return picked
+
+    def _projects(self, names: Optional[Sequence[str]]) -> Optional[Dict[int, str]]:
+        names = [n for n in (names or []) if n and n.strip()]
+        if not names:
+            return None
+        picked = {}
+        for n in names:
+            m = self.ctx["matcher"].match(n)
+            if m.id is None:
+                raise ValueError(f"No TaskSprint project matches '{n}'.")
+            # Idle is everyone's: a PM sees their members' idle time (other people's rows are dropped in hours())
+            if not self.manager and m.id not in self.managed and not pmc.is_idle(m.name):
+                raise ValueError(f"{m.name} is not one of your projects.")
+            picked[m.id] = m.name
+        return picked
+
+    def _dates(self, start, end, default: date = None):
+        try:
+            first = date.fromisoformat(start) if start else (default or self.today)
+            last = date.fromisoformat(end) if end else first
+        except (TypeError, ValueError):
+            raise ValueError("Dates must be YYYY-MM-DD.")
+        if last < first:
+            first, last = last, first
+        if (last - first).days >= MAX_DAYS:
+            raise ValueError(f"Ask for at most {MAX_DAYS} days at a time.")
+        return first, last
+
+    # ------------------------------------------------------------ lookups
+
+    def hours(self, start_date=None, end_date=None, people=None, projects=None, tasks=None, group_by=None) -> Dict:
+        from database.repositories.timesheet_repo import TimesheetRepository
+        first, last = self._dates(start_date, end_date)
+        who, which = self._people(people), self._projects(projects)
+        tasks = [t for t in (tasks or []) if t and t.strip()]
+        keys = [g for g in (group_by or ["person"]) if g in GROUPS] or ["person"]
+        session = self._session_factory()
+        try:
+            rows = TimesheetRepository(session).get_user_project_task_day_totals(first, last)
+        finally:
+            session.close()
+        visible = self.visible_people()
+        groups: Dict[tuple, int] = defaultdict(int)
+        counted_tasks, total = set(), 0
+        for r in rows:
+            uid, pid = r["userId"], r.get("projectId")
+            if uid not in self._users:                          # IGNORE_ID / inactive
+                continue
+            project, task = r.get("projectName") or "Idle", r.get("taskName") or "(no task)"
+            if not self.manager and pid not in self.managed:
+                if uid not in visible:
+                    continue
+                if not pmc.is_idle(project):                    # a member's other work: one line, no details
+                    pid, project, task = None, OTHER, "-"
+            if who is not None and uid not in who:
+                continue
+            if which is not None and pid not in which:
+                continue
+            if tasks and not any(normalize(t) in normalize(task) for t in tasks):
+                continue
+            day = pmc._day(r["date"])
+            values = {"person": r.get("userName") or str(uid), "project": project,
+                      "task": task if "project" in keys else f"{project} / {task}",
+                      "day": day.isoformat(), "week": f"week of {(day - timedelta(days=day.weekday())).isoformat()}"}
+            seconds = int(r["seconds"] or 0)
+            groups[tuple(values[k] for k in keys)] += seconds
+            counted_tasks.add(f"{project} / {task}")
+            total += seconds
+        ordered = sorted(groups.items(), key=lambda kv: (kv[0] if keys[0] in ("day", "week") else (-kv[1], kv[0])))
+        result = {
+            "from": first.isoformat(), "to": last.isoformat(),
+            "filters": {"people": list(who.values()) if who else "all visible",
+                        "projects": list(which.values()) if which else "all visible",
+                        "tasks": tasks or "all"},
+            "total_hours": round(total / 3600, 2),
+            "groups": [{**dict(zip(keys, k)), "hours": round(s / 3600, 2)} for k, s in ordered[:MAX_GROUPS]],
+        }
+        if tasks:
+            result["tasks_counted"] = sorted(counted_tasks)
+        if len(ordered) > MAX_GROUPS:
+            result["note"] = f"only the first {MAX_GROUPS} of {len(ordered)} groups are listed"
+        if not self.manager:
+            result["scope"] = f"time on other projects than the asker's shows as '{OTHER}'"
+        return result
+
+    def timesheet_gaps(self, start_date=None, end_date=None, people=None) -> Dict:
+        from database.repositories.timesheet_repo import TimesheetRepository
+        from utils.date_utils import is_floater_holiday, is_holiday, is_weekend
+        first, last = self._dates(start_date, end_date)
+        last = min(last, self.today - timedelta(days=1))
+        days = [first + timedelta(days=i) for i in range((last - first).days + 1)] if last >= first else []
+        days = [d for d in days if not is_weekend(d) and not is_holiday(d)]
+        if not days:
+            return {"from": first.isoformat(), "to": last.isoformat(),
+                    "note": "no working days to check (today is not counted)", "people": []}
+        who = self._people(people)
+        members = who or {uid: u.name for uid, u in self.visible_people().items()}
+        members = {uid: n for uid, n in members.items() if uid != self.user.id or who}
+        session = self._session_factory()
+        try:
+            rows = TimesheetRepository(session).get_user_day_submitted_totals(days[0], days[-1])
+        finally:
+            session.close()
+        days_of = {uid: [d for d in days if not is_floater_holiday(d, uid)] for uid in members}
+        gaps = pmc.timesheet_gaps(rows, members, days_of)
+        return {"from": days[0].isoformat(), "to": days[-1].isoformat(), "checked_people": len(members),
+                "rule": "8 h per working day; Leave and Idle count as logged",
+                "people": [{"person": g.person,
+                            "nothing_logged": [d.isoformat() for d in g.missing],
+                            "only_draft_not_submitted": [d.isoformat() for d in g.draft],
+                            "short": [{"day": d.isoformat(), "hours_missing": h} for d, h in g.short]}
+                           for g in gaps]}
+
+    def plans(self, day=None, people=None) -> Dict:
+        from database.repositories.allocation_repo import ResourceAllocationRepository
+        from services.teams_plans import load_plans_safe
+        from utils.date_utils import is_floater_holiday, is_holiday, is_weekend
+        d, _ = self._dates(day, day)
+        who = self._people(people)
+        skip = set(settings.get_teams_plan_ignore_ids()) | {self.user.id}
+        expected = who or {uid: u.name for uid, u in self.visible_people().items() if uid not in skip}
+        expected = {uid: n for uid, n in expected.items() if not is_floater_holiday(d, uid)}
+        session = self._session_factory()
+        try:
+            allocated = ResourceAllocationRepository(session).get_user_project_day_allocations(d, d)
+        finally:
+            session.close()
+        lines: Dict[int, List[str]] = defaultdict(list)
+        for r in allocated:
+            if r["userId"] in expected:      # a plan shows all its lines, as in the 11:00 plan check
+                lines[r["userId"]].append(f"{r['projectName']} {int(r['seconds'] or 0) / 3600:g} h (TaskSprint)")
+        for r in load_plans_safe(d, d):
+            if r["userId"] in expected:
+                lines[r["userId"]].append(f"{r['projectName']} {int(r['seconds'] or 0) / 3600:g} h (Teams group)")
+        for uid, plan in self._pending_plans(d).items():
+            if uid in expected:
+                lines[uid] += plan
+        planned = [{"person": expected[uid], "plan": lines[uid]} for uid in sorted(expected, key=expected.get)
+                   if lines.get(uid)]
+        return {"day": d.isoformat(), "working_day": not (is_weekend(d) or is_holiday(d)),
+                "planned": planned, "not_posted": sorted(n for uid, n in expected.items() if not lines.get(uid))}
+
+    def project_health(self, project=None) -> Dict:
+        from mcp_server import tools
+        which = self._projects([project] if project else None)
+        if which:
+            return tools.project_health(project=next(iter(which.values())))
+        if self.manager:
+            return tools.project_health()
+        return tools.project_health(pm=self.user.name)
+
+    def call(self, name: str, args: Dict) -> Dict:
+        """Run one lookup; a problem the asker can fix (unknown name, bad dates) comes back as {"error": ...}."""
+        fn = {"hours": self.hours, "timesheet_gaps": self.timesheet_gaps, "plans": self.plans,
+              "project_health": self.project_health}.get(name)
+        if fn is None:
+            return {"error": f"unknown lookup {name}"}
+        try:
+            return fn(**{k: v for k, v in (args or {}).items() if v not in (None, "")})
+        except (ValueError, TypeError) as exc:
+            return {"error": str(exc)}
+
+
+SYSTEM_PROMPT = """You answer questions from {who} in a Microsoft Teams chat with LST Consultancy's operations agent.
+TODAY: {today} ({weekday}). The asker: {name}. {scope}
+
+Use the lookups for every number, name and date in your answer; never guess or reuse numbers from memory.
+Which lookup:
+- idle / idle hours / idle time = hours logged on the project "Idle": hours with projects=["Idle"] (group_by
+  ["person"] for "who was idle"). Never timesheet_gaps for idle.
+- not filled / missing / incomplete / pending timesheets: timesheet_gaps.
+- who has posted / not posted today's plan, team plans: plans.
+- risks, status, health of projects: project_health.
+- any other hours question: hours, with the people, projects, tasks and dates the question names.
+Pass names exactly as written in the message (first names are fine): never add, complete or guess letters.
+Answer only what was asked; do not add other lookups' results.
+Earlier chat messages are context: a short follow-up ("for sachin", "and last week?") repeats the earlier question with
+the change. Dates: "this week" = Monday to today, "last week" = last Monday to Sunday, "this month" = the 1st to today,
+"1st week of a month" = the 1st to the 7th, "2nd week" = 8th to 14th. If a question names no dates, use this month
+for hours and last week for timesheet gaps, and say so.
+If a lookup returns an error (unknown or ambiguous name, not their project), tell the asker in one line what to
+change, e.g. which full names match. If a question is not about TaskSprint data, answer briefly.
+The agent cannot change TaskSprint. To send plan reminders the asker writes "remind" and the names (or "remind
+everyone who hasn't posted"); after adding someone to a project or task they write "done". Their own day plan:
+lines of "Project - Task - Hours" (e.g. "LST AI Agent - Development - 3h"), then "yes" to save it; "my tasks" lists
+their projects and tasks.
+
+Answer format: plain text, short. First line: the answer with the filters and dates used (dates as DD-MM-YYYY).
+Then "- " bullet lines if there is a list (at most 25). **bold** for key numbers. Hours as "8.5 h". No greeting
+(it is added), no tables, no markdown headings."""
+
+
+def system_prompt(user, ctx: Dict, today: date) -> str:
+    if ctx.get("manager"):
+        who, scope = "management", "They may see all active projects and people."
+    else:
+        names = sorted(ctx["names"][i] for i in ctx.get("managed") or () if i in ctx["names"])
+        who = "a project manager"
+        scope = ("They may see their own projects and the members of those projects (a member's time on other "
+                 f"projects only as one '{OTHER}' total). Their projects: " + "; ".join(names[:60]) + ".")
+    return SYSTEM_PROMPT.format(who=who, today=today.isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope)
+
+
+def text_html(text: str) -> str:
+    """The AI's plain-text answer as simple Teams HTML (everything escaped; "- " lines become a list)."""
+    def inline(s: str) -> str:
+        return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(s, quote=False))
+    out, items = [], []
+    for line in (text or "").strip().splitlines():
+        bullet = re.match(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)", line)
+        if bullet:
+            items.append(f"<li>{inline(bullet.group(1).strip())}</li>")
+            continue
+        if items:
+            out.append("<ul>" + "".join(items) + "</ul>")
+            items = []
+        if line.strip():
+            out.append(f"<p>{inline(line.strip())}</p>")
+    if items:
+        out.append("<ul>" + "".join(items) + "</ul>")
+    return "".join(out) or "<p>I could not find an answer to that.</p>"
+
+
+class OpenAIPmAssistant:
+    def __init__(self, api_key: str, model: str, client=None):
+        if client is None:
+            if not api_key:
+                raise ValueError("OPENAI_API_KEY must be set to answer PM questions")
+            from openai import OpenAI
+            client = OpenAI(api_key=api_key)
+        self.client, self.model = client, model
+
+    def answer(self, question: str, context: Sequence, data: PmData) -> str:
+        messages = [{"role": "system", "content": system_prompt(data.user, data.ctx, data.today)}]
+        for m in list(context)[-CONTEXT_MESSAGES:]:
+            messages.append({"role": "user" if m.sender == data.user.name else "assistant",
+                             "content": re.sub(r"<[^>]+>", " ", m.text)[:1500]})
+        messages.append({"role": "user", "content": question[:2000]})
+        for _ in range(MAX_ROUNDS):
+            msg = self.client.chat.completions.create(model=self.model, temperature=0, messages=messages,
+                                                      tools=TOOLS).choices[0].message
+            calls = getattr(msg, "tool_calls", None) or []
+            if not calls:
+                return text_html(msg.content)
+            messages.append({"role": "assistant", "content": msg.content or "",
+                             "tool_calls": [{"id": c.id, "type": "function",
+                                             "function": {"name": c.function.name,
+                                                          "arguments": c.function.arguments}} for c in calls]})
+            for c in calls:
+                try:
+                    args = json.loads(c.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                result = data.call(c.function.name, args)
+                logger.info(f"PM question from {data.user.name}: {c.function.name}({args}) -> "
+                            f"{'error: ' + result['error'] if 'error' in result else 'ok'}")
+                messages.append({"role": "tool", "tool_call_id": c.id,
+                                 "content": json.dumps(result, default=str)[:30000]})
+        msg = self.client.chat.completions.create(model=self.model, temperature=0, messages=messages,
+                                                  tools=TOOLS, tool_choice="none").choices[0].message
+        return text_html(msg.content)

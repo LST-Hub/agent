@@ -1,0 +1,177 @@
+import json
+import unittest
+from datetime import date
+from types import SimpleNamespace
+from unittest import mock
+
+from services import pm_assistant as pa
+from services.allocation_matching import NameMatcher
+
+TODAY = date(2026, 11, 30)
+PROJECTS = {1: "Project Waypoint - Opportunity Portal", 2: "CEMCO", 7: "Idle", 9: "TrueCore"}
+
+
+class Person:
+    def __init__(self, uid, name):
+        self.id, self.name, self.email = uid, name, f"u{uid}@x.com"
+
+
+PEOPLE = [Person(65, "Varad Khaire"), Person(61, "Sanket Lokhande"), Person(62, "Sanket Bute"),
+          Person(63, "PV Vasanth"), Person(70, "Outside Person"), Person(64, "Igor Ignored")]
+
+
+def row(uid, name, pid, task, day, hours):
+    return {"userId": uid, "userName": name, "projectId": pid, "projectName": PROJECTS[pid], "taskName": task,
+            "date": day, "seconds": int(hours * 3600)}
+
+
+TASK_ROWS = [
+    row(61, "Sanket Lokhande", 1, "FS - Development", date(2026, 11, 2), 3),
+    row(61, "Sanket Lokhande", 1, "FS - Development", date(2026, 11, 26), 5.5),
+    row(61, "Sanket Lokhande", 1, "Follow up with team", date(2026, 11, 3), 2.5),
+    row(61, "Sanket Lokhande", 2, "QA/Review", date(2026, 11, 25), 6),        # not the PM's project
+    row(61, "Sanket Lokhande", 7, "Idle", date(2026, 11, 4), 2),
+    row(70, "Outside Person", 1, "FS - Development", date(2026, 11, 5), 1),   # on the PM's project
+    row(70, "Outside Person", 2, "QA/Review", date(2026, 11, 5), 7),          # neither: hidden
+    row(64, "Igor Ignored", 1, "FS - Development", date(2026, 11, 5), 8),     # IGNORE_ID
+]
+
+
+class PmDataTests(unittest.TestCase):
+    def setUp(self):
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        from database.repositories.timesheet_repo import TimesheetRepository
+        from database.repositories.user_repo import UserRepository
+        patches = [
+            mock.patch.object(UserRepository, "get_active_users", lambda s: PEOPLE),
+            mock.patch.object(ProjectUserRepository, "get_project_members",
+                              lambda s, ids: [(1, 61), (1, 62), (9, 63), (1, 64)]),
+            mock.patch.object(TimesheetRepository, "get_user_project_task_day_totals",
+                              lambda s, a, b: [r for r in TASK_ROWS if a <= r["date"] <= b]),   # like the SQL
+            mock.patch.object(pa.settings, "get_ignore_id_list", lambda: [64]),
+            mock.patch.object(pa.settings, "get_teams_plan_ignore_ids", lambda: []),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def data(self, manager=False):
+        ctx = {"manager": manager, "managed": {1, 9} if not manager else set(PROJECTS),
+               "names": PROJECTS, "matcher": NameMatcher(PROJECTS)}
+        return pa.PmData(Person(65, "Varad Khaire"), ctx, TODAY, lambda: mock.MagicMock())
+
+    def test_hours_of_one_task(self):
+        r = self.data().hours("2026-11-01", "2026-11-30", people=["sanket lokhande"],
+                              projects=["opportunity portal"], tasks=["FS-Development"])
+        self.assertEqual(r["total_hours"], 8.5)
+        self.assertEqual(r["tasks_counted"], ["Project Waypoint - Opportunity Portal / FS - Development"])
+        self.assertEqual(r["filters"]["people"], ["Sanket Lokhande"])
+
+    def test_dates_limit_the_rows(self):
+        r = self.data().hours("2026-11-01", "2026-11-07", people=["Sanket Lokhande"], group_by=["project"])
+        self.assertEqual({g["project"]: g["hours"] for g in r["groups"]},
+                         {"Project Waypoint - Opportunity Portal": 5.5, "Idle": 2})
+
+    def test_a_pm_sees_members_other_work_only_as_one_line(self):
+        r = self.data().hours("2026-11-01", "2026-11-30", group_by=["person", "project"])
+        got = {(g["person"], g["project"]): g["hours"] for g in r["groups"]}
+        self.assertEqual(got[("Sanket Lokhande", pa.OTHER)], 6)          # CEMCO hidden behind "Other projects"
+        self.assertEqual(got[("Sanket Lokhande", "Idle")], 2)
+        self.assertEqual(got[("Outside Person", "Project Waypoint - Opportunity Portal")], 1)
+        self.assertNotIn(("Outside Person", "CEMCO"), got)
+        self.assertNotIn("CEMCO", json.dumps(r))
+        self.assertNotIn("Igor", json.dumps(r))
+        everything = self.data(manager=True).hours("2026-11-01", "2026-11-30", group_by=["project"])
+        self.assertIn("CEMCO", [g["project"] for g in everything["groups"]])
+
+    def test_any_pm_may_ask_idle_time_of_their_members(self):
+        r = self.data().hours("2026-11-01", "2026-11-30", projects=["Idle"])
+        self.assertEqual(r["groups"], [{"person": "Sanket Lokhande", "hours": 2.0}])
+
+    def test_names_outside_the_scope_or_ambiguous_are_errors(self):
+        d = self.data()
+        self.assertIn("not one of your projects", d.call("hours", {"start_date": "2026-11-01",
+                                                                   "end_date": "2026-11-30",
+                                                                   "projects": ["CEMCO"]})["error"])
+        self.assertIn("matches several people", d.call("hours", {"start_date": "2026-11-01",
+                                                                 "end_date": "2026-11-30",
+                                                                 "people": ["sanket"]})["error"])
+        self.assertIn("No member of your projects", d.call("hours", {"start_date": "2026-11-01",
+                                                                     "end_date": "2026-11-30",
+                                                                     "people": ["Outside"]})["error"])
+        self.assertIn("at most", d.call("hours", {"start_date": "2026-01-01", "end_date": "2026-11-30"})["error"])
+        self.assertIn("YYYY-MM-DD", d.call("hours", {"start_date": "1st Nov"})["error"])
+
+    def test_timesheet_gaps(self):
+        from database.repositories.timesheet_repo import TimesheetRepository
+        day_rows = [{"userId": 61, "date": date(2026, 11, 23), "seconds": 8 * 3600, "draftSeconds": 0}]
+        with mock.patch.object(TimesheetRepository, "get_user_day_submitted_totals", lambda s, a, b: day_rows), \
+                mock.patch("utils.date_utils.is_holiday", lambda d: False), \
+                mock.patch("utils.date_utils.is_floater_holiday", lambda d, u: False):
+            r = self.data().timesheet_gaps("2026-11-23", "2026-11-30", people=["Sanket Lokhande"])
+        self.assertEqual((r["from"], r["to"]), ("2026-11-23", "2026-11-27"))     # today not counted
+        self.assertEqual(r["people"][0]["nothing_logged"],
+                         ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"])
+
+    def test_plans(self):
+        from database.repositories.allocation_repo import ResourceAllocationRepository
+        alloc = [{"userId": 61, "projectId": 1, "projectName": "Project Waypoint - Opportunity Portal", "seconds": 4 * 3600}]
+        with mock.patch.object(ResourceAllocationRepository, "get_user_project_day_allocations", lambda s, a, b: alloc), \
+                mock.patch("services.teams_plans.load_plans_safe", lambda a, b: []), \
+                mock.patch("utils.date_utils.is_floater_holiday", lambda d, u: False):
+            r = self.data().plans()
+        self.assertEqual(r["planned"], [{"person": "Sanket Lokhande",
+                                         "plan": ["Project Waypoint - Opportunity Portal 4 h (TaskSprint)"]}])
+        self.assertEqual(r["not_posted"], ["PV Vasanth", "Sanket Bute"])
+
+
+def tool_call(cid, name, args):
+    return SimpleNamespace(id=cid, function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+
+class FakeOpenAI:
+    """Answers with the queued messages, one per completions.create call."""
+
+    def __init__(self, replies):
+        self.replies, self.requests = list(replies), []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    def create(self, **kw):
+        self.requests.append(json.loads(json.dumps(kw["messages"], default=str)))
+        return SimpleNamespace(choices=[SimpleNamespace(message=self.replies.pop(0))])
+
+
+class AssistantLoopTests(unittest.TestCase):
+    def test_calls_lookups_then_answers_from_their_result(self):
+        data = mock.MagicMock()
+        data.user, data.today = Person(65, "Varad Khaire"), TODAY
+        data.ctx = {"manager": False, "managed": {1}, "names": PROJECTS}
+        data.call.return_value = {"total_hours": 8.5}
+        client = FakeOpenAI([
+            SimpleNamespace(content=None, tool_calls=[tool_call("c1", "hours", {"start_date": "2026-11-01",
+                                                                               "end_date": "2026-11-07",
+                                                                               "tasks": ["FS-Development"]})]),
+            SimpleNamespace(content="Sanket Lokhande, FS - Development, 01-11-2026 to 07-11-2026: **8.5 h**\n"
+                                    "- 02-11: 3 h <script>", tool_calls=None),
+        ])
+        context = [SimpleNamespace(sender="Varad Khaire", text="hours of sanket last week"),
+                   SimpleNamespace(sender="Agent", text="<p>Hours ... 11 h</p>")]
+        out = pa.OpenAIPmAssistant("", "m", client=client).answer("only FS-Development, 1st week", context, data)
+        data.call.assert_called_once_with("hours", {"start_date": "2026-11-01", "end_date": "2026-11-07",
+                                                    "tasks": ["FS-Development"]})
+        self.assertIn("<b>8.5 h</b>", out)
+        self.assertIn("<li>02-11: 3 h &lt;script&gt;</li>", out)               # escaped
+        second = client.requests[1]
+        self.assertEqual(second[-1], {"role": "tool", "tool_call_id": "c1", "content": '{"total_hours": 8.5}'})
+        self.assertEqual([m["role"] for m in second[1:3]], ["user", "assistant"])   # the earlier chat as context
+        self.assertIn("TODAY: 2026-11-30 (Monday)", second[0]["content"])
+        self.assertIn("Their projects: Project Waypoint - Opportunity Portal.", second[0]["content"])
+
+    def test_text_html(self):
+        self.assertEqual(pa.text_html("Total **5 h**\n- A: 3 h\n- B: 2 h\nThat is all."),
+                         "<p>Total <b>5 h</b></p><ul><li>A: 3 h</li><li>B: 2 h</li></ul><p>That is all.</p>")
+        self.assertIn("could not find", pa.text_html(""))
+
+
+if __name__ == "__main__":
+    unittest.main()
