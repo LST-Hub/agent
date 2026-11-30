@@ -223,10 +223,18 @@ def resource_forecast(skill: str = None, person: str = None) -> Dict:
 
 # ------------------------------------------------------------------ logged hours
 
-def summarise_hours(rows: Iterable[Dict], person: str = None, project: str = None, group_by: str = "person") -> Dict:
+def _task_matches(name: Optional[str], task: Optional[str]) -> bool:
+    """Task names compared without case and punctuation: "FS-Development" finds "FS - Development"."""
+    from services.allocation_matching import normalize
+    return not task or normalize(task) in normalize(name or "")
+
+
+def summarise_hours(rows: Iterable[Dict], person: str = None, project: str = None, group_by: str = "person",
+                    task: str = None) -> Dict:
     ignored = set(settings.get_ignore_id_list())
     picked = [r for r in rows if r["userId"] not in ignored
-              and _matches(r.get("userName"), person) and _matches(r.get("projectName"), project)]
+              and _matches(r.get("userName"), person) and _matches(r.get("projectName"), project)
+              and _task_matches(r.get("taskName"), task)]
     key = {"person": "userName", "project": "projectName", "day": "date"}.get(group_by)
     if key is None:
         raise ValueError("group_by must be person, project or day.")
@@ -239,6 +247,7 @@ def summarise_hours(rows: Iterable[Dict], person: str = None, project: str = Non
         g["breakdown"][sub or "Unknown"] = g["breakdown"].get(sub or "Unknown", 0) + int(r["seconds"] or 0)
     ordered = sorted(groups.items(), key=lambda kv: kv[0] if group_by == "day" else -kv[1]["seconds"])
     return {
+        **({"tasks": sorted({r.get("taskName") or "Unknown" for r in picked})} if task else {}),
         "total_hours": hours(sum(g["seconds"] for _, g in ordered)),
         "groups": [{group_by: (k.isoformat() if isinstance(k, date) else k), "hours": hours(g["seconds"]),
                     ("by_project" if group_by != "project" else "by_person"):
@@ -247,7 +256,8 @@ def summarise_hours(rows: Iterable[Dict], person: str = None, project: str = Non
     }
 
 
-def logged_hours(start: str, end: str = None, person: str = None, project: str = None, group_by: str = "person") -> Dict:
+def logged_hours(start: str, end: str = None, person: str = None, project: str = None, group_by: str = "person",
+                 task: str = None) -> Dict:
     from database.repositories.timesheet_repo import TimesheetRepository
     first = parse_day(start, get_current_date())
     last = parse_day(end, first)
@@ -257,12 +267,14 @@ def logged_hours(start: str, end: str = None, person: str = None, project: str =
         raise ValueError(f"Use at most {MAX_RANGE_DAYS} days.")
     session = _pm_session()
     try:
-        rows = TimesheetRepository(session).get_user_project_day_totals(first, last)
+        repo = TimesheetRepository(session)
+        rows = (repo.get_user_project_task_day_totals(first, last) if task
+                else repo.get_user_project_day_totals(first, last))
     finally:
         session.close()
     return {"from": first.isoformat(), "to": last.isoformat(),
             "note": "approved and pending timesheets of active people; rejected entries excluded",
-            **summarise_hours(rows, person, project, group_by)}
+            **summarise_hours(rows, person, project, group_by, task)}
 
 
 # ------------------------------------------------------------------ email a report to the asker

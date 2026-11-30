@@ -664,7 +664,7 @@ class PmCommandTests(unittest.TestCase):
         self.assertIn("Hours on Protecta this week", hours)
         self.assertIn("Mayur Malode: 12 h", hours)
         self.assertEqual(self.tools_calls[-1], (("2026-11-23", "2026-11-27"),
-                                                {"person": None, "project": "Protecta", "group_by": "person"}))
+                                                {"person": None, "project": "Protecta", "group_by": "person", "task": None}))
 
     def test_common_wordings_need_no_ai(self):
         from services.pm_commands import keyword_intent
@@ -703,7 +703,7 @@ class PmCommandTests(unittest.TestCase):
         self.run_agent([self.msg("f1", "hours of Mayur last week"), self.msg("f2", "for poonam")], [],
                        store=self.store, intents=intents)
         self.assertEqual(self.tools_calls[-1], (("2026-11-16", "2026-11-22"),
-                                                {"person": "Poonam Shah", "project": None, "group_by": "project"}))
+                                                {"person": "Poonam Shah", "project": None, "group_by": "project", "task": None}))
 
     def test_member_hours_show_idle_and_other_projects(self):
         from mcp_server import tools

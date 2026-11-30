@@ -652,7 +652,8 @@ class ChatAllocationAgent:
             return "<p>Hours on which project or person? Send e.g. <b>hours on Protecta this week</b>.</p>"
         first, last, label = pmc.period_dates(intent.period, self.today)
         result = tools.logged_hours(first.isoformat(), last.isoformat(), person=person,
-                                    project=prj.name if prj else None, group_by="person" if prj else "project")
+                                    project=prj.name if prj else None, group_by="person" if prj else "project",
+                                    task=intent.task)
         if prj is None and not ctx["manager"]:
             # a PM sees a member's hours on their own projects and Idle; other projects as one line
             mine = {ctx["names"][i] for i in ctx["managed"]}
@@ -660,7 +661,12 @@ class ChatAllocationAgent:
             kept = [g for g in groups if g.get("project") in mine or pmc.is_idle(g.get("project"))]
             other = round(sum(g["hours"] for g in groups if g not in kept), 2)
             result["groups"] = kept + ([{"project": "Other projects", "hours": other}] if other else [])
-        return pmc.hours_html(result, prj.name if prj else person, label)
+        what = prj.name if prj else person
+        if intent.task:
+            what += f", task {', '.join(result.get('tasks') or [intent.task])}"
+            if prj and person:
+                what += f", by {person}"
+        return pmc.hours_html(result, what, label)
 
     def _pm_people(self, store, user, intent, ctx):
         """(user id -> name, label) for a command about the PM's team or the people named in it."""

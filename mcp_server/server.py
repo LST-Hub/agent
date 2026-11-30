@@ -140,10 +140,13 @@ def build(auth=True) -> FastMCP:
     @mcp.tool(annotations=read_only)
     @guarded
     def logged_hours(start: str, end: Optional[str] = None, person: Optional[str] = None,
-                     project: Optional[str] = None, group_by: Literal["person", "project", "day"] = "person") -> dict:
-        """Hours logged in TaskSprint timesheets between two dates (max 92 days), filtered by person and/or
-        project, grouped by person, project or day."""
-        return tools.logged_hours(start=start, end=end, person=person, project=project, group_by=group_by)
+                     project: Optional[str] = None, group_by: Literal["person", "project", "day"] = "person",
+                     task: Optional[str] = None) -> dict:
+        """Hours logged in TaskSprint timesheets between two dates (max 92 days), filtered by person, project
+        and/or task (e.g. 'FS - Development'), grouped by person, project or day. With a task, `tasks` lists the
+        task names that were counted."""
+        return tools.logged_hours(start=start, end=end, person=person, project=project, group_by=group_by,
+                                  task=task)
 
     @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True})
     @guarded

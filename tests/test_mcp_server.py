@@ -76,6 +76,18 @@ class SummaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tools.summarise_hours(rows, group_by="month")
 
+    def test_hours_of_one_task(self):
+        rows = [{"userId": 5, "userName": "Sanket Lokhande", "projectName": "Opportunity Portal",
+                 "taskName": "FS - Development", "date": date(2026, 11, 2), "seconds": 3600 * 8.5},
+                {"userId": 5, "userName": "Sanket Lokhande", "projectName": "Opportunity Portal",
+                 "taskName": "Follow up with team", "date": date(2026, 11, 3), "seconds": 3600 * 2.5}]
+        with mock.patch.object(tools.settings, "get_ignore_id_list", return_value=[]):
+            one = tools.summarise_hours(rows, person="sanket", task="FS-Development")
+            every = tools.summarise_hours(rows, person="sanket")
+        self.assertEqual((one["total_hours"], one["tasks"]), (8.5, ["FS - Development"]))
+        self.assertEqual(every["total_hours"], 11)
+        self.assertNotIn("tasks", every)
+
     def test_clean_converts_seconds_and_dates(self):
         row = {"userName": "X", "date": date(2026, 11, 3), "seconds": 36000, "over": 7200,
                "projects": {"A": 36000}}
