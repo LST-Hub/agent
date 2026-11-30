@@ -66,7 +66,7 @@ Check it with `docker logs --tail 50 <name>`, then remove it with `docker rm -f 
 30 20 * * *    cd /opt/agent && /usr/bin/docker compose exec -T agent-db pg_dump -U ops_agent ops_agent | gzip > /opt/agent/backups/agent-db-$(date +\%F).sql.gz
 ```
 - `teams-plan-check` also reads and saves the Teams plans, so it runs before daily-ops and forecast.
-- Chat plans (1:1 chats with the agent) are not in cron: the `chat` service checks every 20 s in office hours.
+- Chat plans (1:1 chats with the agent) are not in cron: the `chat` service checks every 10 s in office hours.
   Start / update: `docker compose -f docker-compose.yml -f docker-compose.chat.yml up -d --build chat`
   (after a `.env` change add `--force-recreate`). Logs: `... logs --tail 100 chat`.
 - Both reminder jobs send Teams messages from the account signed in with `teams-signin` (the agent account).

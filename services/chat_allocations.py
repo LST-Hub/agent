@@ -247,8 +247,13 @@ NO_WORDS = {"no", "n", "cancel", "dont save", "don t save", "do not save", "wron
 YES_EMOJI = "\U0001F44D✅✔️ "   # thumbs up, check marks (and the emoji variation selector)
 
 
+MY_TASKS_WORDS = {"my tasks", "my task", "tasks", "task list", "my task list", "my projects", "my project", "projects",
+                  "project list", "list", "my list", "show my tasks", "show my projects", "what are my tasks"}
+
+
 def classify_reply(text: str) -> str:
-    """'yes' (save the waiting plan), 'no' (drop it) or 'plan' (anything else, read by the AI)."""
+    """'yes' (save the waiting plan), 'no' (drop it), 'my_tasks' (list my projects and tasks)
+    or 'plan' (anything else, read by the AI)."""
     raw = (text or "").strip()
     if raw and all(ch in YES_EMOJI for ch in raw):
         return "yes"
@@ -257,6 +262,8 @@ def classify_reply(text: str) -> str:
         return "yes"
     if key in NO_WORDS:
         return "no"
+    if key in MY_TASKS_WORDS:
+        return "my_tasks"
     return "plan"
 
 
@@ -301,15 +308,22 @@ def reply_html(today: date, plan: ChatPlan, pm_notes: Dict[str, str] = None, sta
     if plan.problems:
         parts.append("<p>Please fix and send again:</p><ul>" + "".join(f"<li>{e(p)}</li>" for p in plan.problems)
                      + "</ul>")
+    if (plan.problems or plan.requests) and state != "saved":
+        parts.append(FORMAT_HINT_HTML)
     return "".join(parts)
 
 
-NOTHING_WAITING_HTML = "<p>There is no plan waiting to be saved. Send today's plan first, e.g. Project - Task - 3 h.</p>"
+FORMAT_HINT_HTML = ("<p>Format: <b>Project - Task - Hours</b>, one line per task, with the names as in TaskSprint, "
+                    "e.g. <i>LST AI Agent - Development - 3h</i>. Send <b>my tasks</b> to see your exact names.</p>")
+NOTHING_WAITING_HTML = ("<p>There is no plan waiting to be saved. Send today's plan first: Project - Task - Hours "
+                        "(send <b>my tasks</b> for your exact names).</p>")
 CANCELLED_HTML = "<p>OK, that plan was not saved. Send the corrected plan when you are ready.</p>"
-HELP_HTML = ("<p>I save your work plan for today in TaskSprint. Post it like:<br>Project - Task - 3 h<br>"
+HELP_HTML = ("<p>I save your work plan for today in TaskSprint. Post it like:<br>Project - Task - Hours<br>"
              "(one line per task). I answer with what I read: reply <b>yes</b> to save it, <b>no</b> to drop it, "
-             "or send the corrected plan. If you are not on a project or task, I ask your PM to add you.</p>")
-GREETING_HTML = "<p>Hello! Post today's plan whenever you are ready, e.g. Project - Task - 3 h.</p>"
+             "or send the corrected plan. Send <b>my tasks</b> to see your projects and tasks. If you are not on a "
+             "project or task, I ask your PM to add you.</p>")
+GREETING_HTML = ("<p>Hello! Post today's plan whenever you are ready: Project - Task - Hours "
+                 "(send <b>my tasks</b> for your exact names).</p>")
 THANKS_HTML = "<p>You're welcome!</p>"
 
 
@@ -353,3 +367,33 @@ def merge_rows(waiting: Sequence[AllocationRow], new: Sequence[AllocationRow]) -
     keys = {(r.project_id, r.task_id) for r in new}
     rows = [r for r in waiting if (r.project_id, r.task_id) not in keys] + list(new)
     return sorted(rows, key=lambda r: (r.project_name, r.task_name))
+
+
+def my_tasks(names: Dict[int, str], active: Set[int], member_ids: Set[int],
+             tasks_by_project: Dict[int, List[Dict]]) -> List[Tuple[str, List[str]]]:
+    """[(project, [the person's tasks])] for their active projects, sorted by name."""
+    out = []
+    for pid in member_ids:
+        if pid in active and pid in names:
+            out.append((names[pid], sorted(t["name"] for t in tasks_by_project.get(pid, []) if t["assigned"])))
+    return sorted(out, key=lambda x: x[0].lower())
+
+
+def my_tasks_html(projects: Sequence[Tuple[str, List[str]]]) -> str:
+    """Answer to "my tasks": copy-ready lines in the standard format, names exactly as in TaskSprint."""
+    e = _esc
+    if not projects:
+        return "<p>You are not on any active project in TaskSprint yet. Ask your PM to add you to the project and task.</p>"
+    lines, empty = [], []
+    for project, tasks in projects:
+        if tasks:
+            lines += [f"{e(project)} - {e(task)} - _h" for task in tasks]
+        else:
+            empty.append(project)
+    text = "<p>Your projects and tasks in TaskSprint. Copy the lines you work on today, fill in the hours and send them:</p>"
+    if lines:
+        text += "<p>" + "<br>".join(lines) + "</p>"
+    if empty:
+        text += ("<p>On these projects you are not on any task yet (ask the PM): "
+                 + ", ".join(e(p) for p in empty) + "</p>")
+    return text

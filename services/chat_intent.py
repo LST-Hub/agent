@@ -1,11 +1,12 @@
 """
 What a chat message to the agent is about (anything but a plain "yes" / "no", which are matched
-without AI), so plans go to the plan reader and every other message gets an answer. The AI only
-classifies; every answer is fixed text in chat_allocations.
+without AI), so plans go to the plan reader and every other message gets an answer. This AI call
+only classifies; answers are fixed text (chat_allocations) or written from facts (chat_reply).
 
 intents:
   plan      - states work for today (project / task / hours), or answers the agent's question about it ("2hr")
   request   - wants to be added to a project or task ("add this new task to me", "add me to Archival - X")
+  my_tasks  - wants to see their projects / tasks ("which tasks do I have?")
   question  - asks how the agent works or what to do
   greeting  - hello, good morning
   thanks    - thank you, ok thanks
@@ -16,7 +17,7 @@ import json
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-INTENTS = ("plan", "request", "question", "greeting", "thanks", "other")
+INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other")
 CONTEXT_MESSAGES = 6
 
 SYSTEM_PROMPT = """You classify the LAST message an employee sent in a Microsoft Teams chat with the company's operations
@@ -31,6 +32,7 @@ intent:
 - "request": the employee asks to be added to a project or a task, or wants a new task created for them
   (e.g. "add this new task to me", "add me to archival data validation test", "I need access to Protecta").
   This is not a plan, even when it names a project and task.
+- "my_tasks": wants to see their own projects or tasks in TaskSprint ("which tasks do I have?", "show my projects").
 - "question": asks how to post a plan, what the agent does, why something was not saved.
 - "greeting": hello, hi, good morning.
 - "thanks": thank you, thanks, ok thanks.

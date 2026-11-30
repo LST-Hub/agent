@@ -14,7 +14,8 @@ Every other message gets an answer too (help, greetings, "add this task to me").
   gets a Teams message from the agent (once per person, request and day; CHAT_PM_TEST_RECIPIENT / TEAMS_DM_TEST_RECIPIENT test
   mode applies). PMs on IGNORE_ID get it only when they are in CHAT_PM_IDS.
 - --dry-run: reads and matches, prints the reply; saves, writes and sends nothing.
-- --watch: keeps running and checks the chats every CHAT_POLL_SECONDS (default 20) in office hours.
+- --watch: keeps running and checks the chats every CHAT_POLL_SECONDS (default 10) in office hours.
+- CHAT_ACK (default on): a short "one moment" message as soon as new messages are seen, then the answer.
 """
 
 import json
@@ -36,12 +37,14 @@ from services.allocation_extraction import OpenAIAllocationExtractor
 from services.allocation_matching import NameMatcher, load_aliases
 from services.chat_allocations import (
     ADD_TO_PROJECT, CANCELLED_HTML, GREETING_HTML, HELP_HTML, NOTHING_WAITING_HTML, THANKS_HTML, AllocationRow,
-    ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, pick_task,
-    pm_message_html, reply_html, requested_html, rows_from_json, rows_to_json,
+    ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
+    pick_task, pm_message_html, reply_html, requested_html, rows_from_json, rows_to_json,
 )
 from services.chat_intent import Intent
 
-NOT_READ_HTML = "<p>I could not read a plan from that. Send it like: Project - Task - 3 h (one line per task).</p>"
+NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
+                 "send <b>my tasks</b> for your exact names.</p>")
+ACK_HTML = "<p>\u23f3 One moment, checking TaskSprint...</p>"
 from services.project_health_service import CLOSED_STATUSES
 from services.tasksprint_api import TaskSprintClient, TaskSprintError
 from utils.date_utils import is_holiday, is_weekend
@@ -123,11 +126,13 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
 
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
-                 teams=None, client=None, extractor=None, store=None, intents=None):
+                 teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None):
         self.dry_run = dry_run
+        self.ack = ((os.getenv("CHAT_ACK") or "on").strip().lower() not in ("off", "0", "no", "false")
+                    if ack is None else ack)
         self.today = today or office_today()
         self._teams, self._client, self._extractor, self._store = teams, client, extractor, store
-        self._intents = intents
+        self._intents, self._writer = intents, writer
 
     # ------------------------------------------------------------ setup
 
@@ -233,6 +238,8 @@ class ChatAllocationAgent:
         if not new:
             return None
 
+        if self.ack and not self.dry_run:
+            teams.send(email, ACK_HTML)    # Teams shows no typing for a user account; this says we are on it
         ctx = self._context(user)
 
         def before(m):
@@ -253,12 +260,12 @@ class ChatAllocationAgent:
                 flush()
                 parts.append(self._answer(store, user, m, kind))
                 continue
-            intent = self._classifier().classify(m.text, before(m))
+            intent = Intent("my_tasks") if kind == "my_tasks" else self._classifier().classify(m.text, before(m))
             if intent.intent == "plan":
                 buffer.append(m)
                 continue
             flush()
-            parts.append(self._other_message(store, teams, user, m, ctx, intent))
+            parts.append(self._other_message(store, teams, user, m, ctx, intent, before(m)))
         flush()
 
         result = {"user": user.name, "messages": len(new), "reply": ""}
@@ -350,14 +357,40 @@ class ChatAllocationAgent:
         logger.info(f"{user.name}: plan read ({len(plan.rows)} row(s) waiting for yes, {len(plan.requests)} PM request(s)).")
         return part
 
-    def _other_message(self, store, teams, user, message, ctx, intent: Intent) -> str:
-        """A message that is not a plan: answer requests ("add this task to me"), questions and small talk."""
+    def _other_message(self, store, teams, user, message, ctx, intent: Intent, context=()) -> str:
+        """A message that is not a plan: "my tasks", requests ("add this task to me"), and anything else
+        (greetings, thanks, questions), which the AI answers from facts."""
         if intent.intent == "request":
             part = self._request(store, teams, user, intent, ctx)
+        elif intent.intent == "my_tasks":
+            part = my_tasks_html(my_tasks(ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"]))
         else:
-            part = {"greeting": GREETING_HTML, "thanks": THANKS_HTML}.get(intent.intent, HELP_HTML)
+            part = self._natural_reply(store, user, message, ctx, context) or \
+                {"greeting": GREETING_HTML, "thanks": THANKS_HTML}.get(intent.intent, HELP_HTML)
         self._mark(store, [message], user.id, intent.intent, part)
         return part
+
+    def _natural_reply(self, store, user, message, ctx, context) -> str:
+        """The AI's answer, written only from facts the code gives it ("" if it fails: fixed text is used)."""
+        try:
+            if self._writer is None:
+                from services.chat_reply import OpenAIReplyWriter
+                self._writer = OpenAIReplyWriter(settings.ai.api_key, settings.ai.extraction_model)
+            pending = self._pending(store, user.id)
+            facts = {
+                "today": f"{self.today:%a %d-%m-%Y}",
+                "employee_first_name": (user.name or "").split()[0] if user.name else "",
+                "my_projects_and_tasks": [{"project": p, "tasks": t} for p, t in
+                                          my_tasks(ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"])],
+                "plan_waiting_for_yes": [f"{r.project_name} - {r.task_name} - {r.seconds / 3600:g}h"
+                                         for r in rows_from_json(pending.rows)] if pending is not None else [],
+                "allocations_already_in_tasksprint_today": len(ctx["existing"]),
+                "pm_requests_sent_today": [f"{pm}: {what}" for pm, what in self._asked_today(store, user.id)],
+            }
+            return self._writer.write(message.text, context, facts)
+        except Exception:
+            logger.exception("Natural reply failed; using the fixed text")
+            return ""
 
     def _request(self, store, teams, user, intent, ctx) -> str:
         """'add me to X - Y': ask the PM. Without a project: say what the PMs were already asked today."""
@@ -468,7 +501,7 @@ def in_office_hours(now: datetime) -> bool:
 def watch(interval: int = None, sleep=time.sleep, now=office_now, rounds: Optional[int] = None) -> None:
     """Keep checking the chats every `interval` seconds in office hours (the chat service in docker).
     The Teams and TaskSprint logins are renewed every LOGIN_REFRESH_SECONDS."""
-    interval = interval or int(os.getenv("CHAT_POLL_SECONDS") or 20)
+    interval = interval or int(os.getenv("CHAT_POLL_SECONDS") or 10)
     logger.info(f"Watching the agent's chats every {interval} s, {OFFICE_START[0]:02d}:{OFFICE_START[1]:02d}-"
                 f"{OFFICE_END[0]:02d}:{OFFICE_END[1]:02d} office time, Mon-Fri.")
     teams = client = None

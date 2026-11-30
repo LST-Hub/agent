@@ -142,6 +142,7 @@ class TeamsSender:
         self.sender_name = login.display_name
         self.sender_upn = (login.upn or "").lower()
         self.scopes = scopes
+        self._chat_ids = {}     # email -> 1:1 chat id, so a long-running reader opens each chat once
         self._token = self._refresh(_fernet().decrypt(login.refresh_token.encode()).decode())
 
     def _refresh(self, refresh_token: str) -> str:
@@ -172,13 +173,16 @@ class TeamsSender:
             raise ValueError("no email address")
         if recipient.lower() == self.sender_upn:
             raise ValueError("Teams cannot send a 1:1 message to the signed-in account itself")
+        if recipient.lower() in self._chat_ids:
+            return self._chat_ids[recipient.lower()]
         member = lambda who: {"@odata.type": "#microsoft.graph.aadUserConversationMember", "roles": ["owner"],  # noqa: E731
                               "user@odata.bind": f"{GRAPH}/users('{who}')"}
         # Returns the existing 1:1 chat between the two people when there is one
         chat = self._post("/chats", {"chatType": "oneOnOne", "members": [member(self.sender_id), member(recipient)]})
         if chat.status_code not in (200, 201):
             raise ValueError(f"could not open a chat with {recipient}: {chat.status_code} {chat.text[:300]}")
-        return chat.json()["id"]
+        self._chat_ids[recipient.lower()] = chat.json()["id"]
+        return self._chat_ids[recipient.lower()]
 
     def read_chat(self, chat_id: str, since):
         """Messages in a chat since `since` (local office time), oldest first. Needs CHAT_READ_SCOPES."""

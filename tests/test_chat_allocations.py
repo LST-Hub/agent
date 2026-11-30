@@ -149,6 +149,10 @@ class BuildPlanTests(unittest.TestCase):
         self.assertIn("is not on the task <b>Testing</b>",
                       pm_message_html("Asha K", "Sachin Ubale", TODAY, by_kind[ASSIGN_TASK]))
 
+    def test_classify_my_tasks(self):
+        for text in ("my tasks", "My Projects", "tasks"):
+            self.assertEqual(classify_reply(text), "my_tasks", text)
+
     def test_requested_html(self):
         self.assertIn("Tell me the project and the task", requested_html([]))
         self.assertIn("Asha K: add you to project Apollo", requested_html([("Asha K", "add you to project Apollo")]))
@@ -250,6 +254,17 @@ class FakeIntents:
         return self.by_text.get(text, Intent("plan"))
 
 
+class FakeWriter:
+    """Stands in for the AI reply writer; reply="" means the AI failed (fixed text is used)."""
+
+    def __init__(self, reply=""):
+        self.reply, self.calls = reply, []
+
+    def write(self, text, context, facts):
+        self.calls.append((text, facts))
+        return self.reply
+
+
 class FakeClient:
     def __init__(self, fail_projects=()):
         self.created, self.fail = [], set(fail_projects)
@@ -315,12 +330,13 @@ class AgentTests(unittest.TestCase):
     test_to = ""
     ignore_ids, pm_ids = "", ""      # never the real .env lists
 
-    def run_agent(self, messages, rows, client=None, store=None, dry_run=False, intents=None):
+    def run_agent(self, messages, rows, client=None, store=None, dry_run=False, intents=None, writer=None, ack=False):
         from agents import chat_allocation_agent as ca
         teams, client, store = FakeTeams(messages), client or FakeClient(), store or FakeStore()
         self.extractor = FakeExtractor(rows)
         agent = ca.ChatAllocationAgent(dry_run=dry_run, today=TODAY, teams=teams, client=client,
-                                       extractor=self.extractor, store=store, intents=intents or FakeIntents())
+                                       extractor=self.extractor, store=store, intents=intents or FakeIntents(),
+                                       writer=writer or FakeWriter(), ack=ack)
         session = mock.MagicMock()
         projects = [{"id": i, "name": n, "active": i in ACTIVE, "statusName": "In Progress",
                      "pmId": 70 + i, "pmName": "Asha K", "pmEmail": f"pm{i}@x.com"} for i, n in PROJECTS.items()]
@@ -513,6 +529,42 @@ class AgentTests(unittest.TestCase):
         self.pm_ids = "74"
         _, teams2, _, _ = self.run_agent([self.msg("m1")], [raw("Apollo", "Design", 3, msg="m1")])
         self.assertEqual([t for t, _ in teams2.sent], ["pm4@x.com", "sachin@x.com"])
+
+    def test_my_tasks_lists_copy_ready_lines(self):
+        store = FakeStore()
+        intents = FakeIntents()
+        _, teams, _, _ = self.run_agent([self.msg("m1", "my tasks")], [], store=store, intents=intents)
+        reply = teams.sent[0][1]
+        self.assertIn("Protecta - Client Call - _h<br>Protecta - Development - _h", reply)
+        self.assertIn("LST NetSuite Data Archival Solution - Data Validation - _h", reply)
+        self.assertNotIn("Testing", reply)                      # not on that task
+        self.assertNotIn("Old Project", reply)                  # inactive
+        self.assertEqual(self.statuses(store), [("m1", "my_tasks")])
+        self.assertEqual(self.extractor.seen, [])
+
+    def test_other_messages_are_answered_by_the_ai_from_facts(self):
+        writer = FakeWriter("<p>Morning! Ready when you are.</p>")
+        store = FakeStore()
+        self.run_agent([self.msg("m1")], [raw(msg="m1")], store=store)          # a plan waiting for yes
+        intents = FakeIntents({"good morning": Intent("greeting")})
+        _, teams, _, _ = self.run_agent([self.msg("m2", "good morning", hour=11)], [], store=store, intents=intents,
+                                        writer=writer)
+        self.assertIn("Morning! Ready when you are.", teams.sent[0][1])
+        text, facts = writer.calls[0]
+        self.assertEqual(text, "good morning")
+        self.assertEqual(facts["plan_waiting_for_yes"], ["Protecta - Development - 2h"])
+        self.assertIn({"project": "Protecta", "tasks": ["Client Call", "Development"]}, facts["my_projects_and_tasks"])
+
+    def test_one_moment_message_comes_first(self):
+        _, teams, _, _ = self.run_agent([self.msg("m1")], [raw(msg="m1")], ack=True)
+        self.assertEqual(len(teams.sent), 2)
+        self.assertIn("One moment", teams.sent[0][1])
+        self.assertIn("Reply yes to save it", teams.sent[1][1])
+
+    def test_problems_show_the_format(self):
+        _, teams, _, _ = self.run_agent([self.msg("m1", "2hr")], [raw(project=None, task="", hours=2, msg="m1")])
+        self.assertIn("Format: <b>Project - Task - Hours</b>", teams.sent[0][1])
+        self.assertIn("my tasks", teams.sent[0][1])
 
 
 class WatchTests(unittest.TestCase):
