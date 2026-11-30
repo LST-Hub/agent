@@ -5,7 +5,10 @@ the TaskSprint API, as the agent's TaskSprint account).
 
 Conversation: the person posts a plan -> the agent answers "I read: Project / Task / hours, reply
 yes to save" (and what to fix) -> "yes" saves the waiting plan, "no" drops it, a new plan replaces it.
-Every other message gets an answer too (help, greetings, "add this task to me").
+Every other message gets an answer too (help, greetings, "add this task to me", "my tasks").
+Project managers can also give team commands (team today, who hasn't posted, remind, done, project
+health, hours on a project); see services/pm_commands.py. A PM sees only their own projects' members;
+CHAT_MANAGER_IDS see all projects.
 
 - Only people in CHAT_ALLOCATION_USERS are read (empty = nobody); IGNORE_ID people are skipped.
 - Only today's messages; each message is handled once (agent-db chat_allocation_messages).
@@ -40,7 +43,8 @@ from services.chat_allocations import (
     ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
     pick_task, pm_message_html, reply_html, requested_html, rows_from_json, rows_to_json,
 )
-from services.chat_intent import Intent
+from services.chat_intent import PM_INTENTS, Intent
+from services import pm_commands as pmc
 
 NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
                  "send <b>my tasks</b> for your exact names.</p>")
@@ -126,13 +130,14 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
 
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
-                 teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None):
+                 teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
+                 remind=None):
         self.dry_run = dry_run
         self.ack = ((os.getenv("CHAT_ACK") or "on").strip().lower() not in ("off", "0", "no", "false")
                     if ack is None else ack)
         self.today = today or office_today()
         self._teams, self._client, self._extractor, self._store = teams, client, extractor, store
-        self._intents, self._writer = intents, writer
+        self._intents, self._writer, self._remind = intents, writer, remind
 
     # ------------------------------------------------------------ setup
 
@@ -165,7 +170,8 @@ class ChatAllocationAgent:
         for u in users.values():
             if u.email:
                 by_email.setdefault(u.email.strip().lower(), u.id)
-        ignored = set(settings.get_ignore_id_list())
+        # IGNORE_ID people are skipped, except PMs / management explicitly allowed to use the agent
+        ignored = set(settings.get_ignore_id_list()) - set(settings.get_chat_pm_ids()) - set(settings.get_chat_manager_ids())
         people = []
         for email in emails:
             uid = by_email.get(email)
@@ -265,7 +271,10 @@ class ChatAllocationAgent:
                 buffer.append(m)
                 continue
             flush()
-            parts.append(self._other_message(store, teams, user, m, ctx, intent, before(m)))
+            if intent.intent in PM_INTENTS:
+                parts.append(self._pm_command(store, teams, email, user, m, intent, ctx))
+            else:
+                parts.append(self._other_message(store, teams, user, m, ctx, intent, before(m)))
         flush()
 
         result = {"user": user.name, "messages": len(new), "reply": ""}
@@ -299,9 +308,14 @@ class ChatAllocationAgent:
         names = {p["id"]: p["name"] for p in projects}
         active = {p["id"] for p in projects if p.get("active")}
         _, project_aliases = load_aliases()
+        manager = user.id in set(settings.get_chat_manager_ids())
+        # Projects this person can give PM commands about: their own active projects (all for management)
+        managed = set(active) if manager else {p["id"] for p in projects if p["id"] in active and p.get("pmId") == user.id}
         return {"names": names, "active": active, "projects": {p["id"]: p for p in projects},
                 "member_ids": member_ids, "tasks": tasks_by_project, "existing": existing,
-                "matcher": NameMatcher(names, project_aliases, preferred=active)}
+                "matcher": NameMatcher(names, project_aliases, preferred=active),
+                "manager": manager, "managed": managed,
+                "role": "manager" if manager else "pm" if managed else "employee"}
 
     def _existing_now(self, user_id: int) -> List[Dict]:
         session = next(get_db_session())
@@ -365,8 +379,9 @@ class ChatAllocationAgent:
         elif intent.intent == "my_tasks":
             part = my_tasks_html(my_tasks(ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"]))
         else:
+            help_html = pmc.PM_HELP_HTML if ctx["managed"] else HELP_HTML
             part = self._natural_reply(store, user, message, ctx, context) or \
-                {"greeting": GREETING_HTML, "thanks": THANKS_HTML}.get(intent.intent, HELP_HTML)
+                {"greeting": GREETING_HTML, "thanks": THANKS_HTML}.get(intent.intent, help_html)
         self._mark(store, [message], user.id, intent.intent, part)
         return part
 
@@ -386,6 +401,8 @@ class ChatAllocationAgent:
                                          for r in rows_from_json(pending.rows)] if pending is not None else [],
                 "allocations_already_in_tasksprint_today": len(ctx["existing"]),
                 "pm_requests_sent_today": [f"{pm}: {what}" for pm, what in self._asked_today(store, user.id)],
+                "role": ctx["role"],
+                "projects_you_manage": sorted(ctx["names"][i] for i in ctx["managed"])[:30],
             }
             return self._writer.write(message.text, context, facts)
         except Exception:
@@ -445,6 +462,160 @@ class ChatAllocationAgent:
         self._mark(store, [message], user.id, status, part)
         logger.info(f"{user.name}: confirmed, {len(plan.rows)} allocation row(s) saved in TaskSprint ({status}).")
         return part
+
+    # ------------------------------------------------------------ PM commands
+
+    def _pm_command(self, store, teams, email: str, user, message, intent: Intent, ctx) -> str:
+        """team_today, not_posted, remind, done, project_health, logged_hours (PMs and management only)."""
+        if not ctx["managed"]:
+            part = pmc.NOT_A_PM_HTML
+        else:
+            try:
+                handler = {"team_today": self._pm_team_today, "not_posted": self._pm_not_posted,
+                           "remind": self._pm_remind, "done": self._pm_done,
+                           "project_health": self._pm_health, "logged_hours": self._pm_hours}[intent.intent]
+                part = handler(store, teams, email, user, intent, ctx)
+            except ValueError as exc:      # e.g. a name that matches nobody or several people
+                part = f"<p>{pmc._esc(exc)}</p>"
+        self._mark(store, [message], user.id, intent.intent, part)
+        logger.info(f"{user.name} (PM command) -> {intent.intent}")
+        return part
+
+    def _team(self, store, user, ctx):
+        """(members expected to post: id -> name, plans today: id -> lines, active users) for the PM's projects."""
+        from database.agent_store import ChatPendingPlan
+        from services.teams_plans import load_plans_safe
+        from utils.date_utils import is_floater_holiday
+        session = next(get_db_session())
+        try:
+            pairs = ProjectUserRepository(session).get_project_members(sorted(ctx["managed"]))
+            users = UserRepository(session).get_active_users()
+            allocated = ResourceAllocationRepository(session).get_user_project_day_allocations(self.today, self.today)
+        finally:
+            session.close()
+        skip = set(settings.get_ignore_id_list()) | set(settings.get_teams_plan_ignore_ids()) | {user.id}
+        by_id = {u.id: u for u in users}
+        member_ids = {uid for _, uid in pairs if uid in by_id and uid not in skip}
+        members = {uid: by_id[uid].name for uid in member_ids if not is_floater_holiday(self.today, uid)}
+        plans: Dict[int, List[str]] = defaultdict(list)
+        for r in allocated:
+            if r["userId"] in members:
+                plans[r["userId"]].append(f"{r['projectName']} {int(r['seconds'] or 0) / 3600:g} h (TaskSprint)")
+        for r in load_plans_safe(self.today, self.today):
+            if r["userId"] in members:
+                plans[r["userId"]].append(f"{r['projectName']} {int(r['seconds'] or 0) / 3600:g} h (Teams group)")
+        for pending in store.query(ChatPendingPlan).filter_by(work_date=self.today, status="pending").all():
+            if pending.user_id in members:
+                plans[pending.user_id] += [f"{r.project_name} {r.seconds / 3600:g} h (waiting for yes)"
+                                           for r in rows_from_json(pending.rows)]
+        return members, plans, [by_id[uid] for uid in member_ids]
+
+    def _pm_team_today(self, store, teams, email, user, intent, ctx) -> str:
+        members, plans, _ = self._team(store, user, ctx)
+        return pmc.team_today_html(pmc.team_day(members, plans), self.today)
+
+    def _pm_not_posted(self, store, teams, email, user, intent, ctx) -> str:
+        members, plans, _ = self._team(store, user, ctx)
+        return pmc.not_posted_html(pmc.team_day(members, plans), self.today)
+
+    def _pm_remind(self, store, teams, email, user, intent, ctx) -> str:
+        members, plans, people = self._team(store, user, ctx)
+        names = pmc.team_day(members, plans).missing if intent.everyone_not_posted else intent.people
+        if not names:
+            return ("<p>Everyone on your projects has a plan for today.</p>" if intent.everyone_not_posted else
+                    "<p>Whom should I remind? Send e.g. <b>remind Mayur, Poonam</b> or "
+                    "<b>remind everyone who hasn't posted</b>.</p>")
+        if self.dry_run:
+            return f"<p>(dry run) would remind: {pmc._esc(', '.join(names))}</p>"
+        from mcp_server import tools
+        remind = self._remind or tools.remind_to_post_plan
+        try:
+            result = remind(names[:tools.MAX_REMIND_PEOPLE], email, users=people, sender_factory=lambda _store: teams)
+        except ValueError as exc:
+            raise ValueError(f"{exc} (I can only remind members of your projects.)")
+        note = (f"<p>Only the first {tools.MAX_REMIND_PEOPLE} were reminded; send it again for the rest.</p>"
+                if len(names) > tools.MAX_REMIND_PEOPLE else "")
+        return pmc.remind_html(result) + note
+
+    def _pm_done(self, store, teams, email, user, intent, ctx) -> str:
+        """Recheck this week's requests the agent sent to this PM; tell each person whose change is done."""
+        from database.agent_store import ChatPmRequest, NotificationLog
+        since = self.today - timedelta(days=7)
+        latest: Dict[tuple, object] = {}
+        for r in store.query(ChatPmRequest).filter_by(pm_id=user.id, success=True).all():
+            if r.work_date >= since:
+                latest[(r.user_id, r.request_key)] = r
+        fixed, still_open = [], []
+        session = next(get_db_session())
+        try:
+            names = {u.id: u for u in UserRepository(session).get_active_users()}
+            for r in latest.values():
+                subject = f"pm request {r.id}"
+                if store.query(NotificationLog).filter_by(kind="chat_pm_done", subject=subject, success=True).first():
+                    continue      # already told the person
+                person = names.get(r.user_id)
+                if person is None:
+                    continue
+                member = ProjectUserRepository(session).get_member_project_ids(r.user_id)
+                tasks = TaskRepository(session).get_active_tasks_in_projects([r.project_id], r.user_id)
+                if not pmc.request_fixed(r.request_key, member, tasks):
+                    still_open.append((person.name, r.what.replace("you", person.name.split()[0], 1)))
+                    continue
+                what = r.what.replace("you", person.name.split()[0], 1)
+                if not self.dry_run:
+                    to = _id_to_email().get(person.id) or person.email or ""
+                    outcome = teams.send(to, pmc.person_done_html(person.name.split()[0], user.name, r.what))
+                    store.add(NotificationLog(kind="chat_pm_done", recipients=to, subject=subject, success=outcome.ok))
+                    store.commit()
+                fixed.append((person.name, what))
+        finally:
+            session.close()
+        return pmc.done_html(fixed, still_open)
+
+    def _pm_project(self, intent, ctx):
+        """The project named in a PM command, checked against the projects they may see (None = all of theirs)."""
+        if not intent.project:
+            return None
+        prj = ctx["matcher"].match(intent.project)
+        if prj.id is None or prj.id not in ctx["active"]:
+            raise ValueError(f"I could not find an active project '{intent.project}' in TaskSprint.")
+        if prj.id not in ctx["managed"]:
+            raise ValueError(f"{prj.name} is not one of your projects.")
+        return prj
+
+    def _pm_health(self, store, teams, email, user, intent, ctx) -> str:
+        from mcp_server import tools
+        prj = self._pm_project(intent, ctx)
+        if prj is not None:
+            return pmc.health_html(tools.project_health(project=prj.name), prj.name)
+        if ctx["manager"]:
+            return pmc.health_html(tools.project_health(), "all active projects")
+        return pmc.health_html(tools.project_health(pm=user.name), "your projects")
+
+    def _pm_hours(self, store, teams, email, user, intent, ctx) -> str:
+        from mcp_server import tools
+        prj = self._pm_project(intent, ctx)
+        person = None
+        if intent.people:
+            members, _, people = self._team(store, user, ctx)
+            pool = people if not ctx["manager"] else None
+            if pool is None:
+                session = next(get_db_session())
+                try:
+                    pool = UserRepository(session).get_active_users()
+                finally:
+                    session.close()
+            person = tools.resolve_person(intent.people[0], pool).name
+        if prj is None and person is None:
+            return "<p>Hours on which project or person? Send e.g. <b>hours on Protecta this week</b>.</p>"
+        first, last, label = pmc.period_dates(intent.period, self.today)
+        result = tools.logged_hours(first.isoformat(), last.isoformat(), person=person,
+                                    project=prj.name if prj else None, group_by="person" if prj else "project")
+        if prj is None and not ctx["manager"]:   # a PM sees a member's hours on their own projects only
+            mine = {ctx["names"][i] for i in ctx["managed"]}
+            result["groups"] = [g for g in result.get("groups", []) if g.get("project") in mine]
+            result["total_hours"] = round(sum(g["hours"] for g in result["groups"]), 2)
+        return pmc.hours_html(result, prj.name if prj else person, label)
 
     def _tell_pm(self, store, teams, user, request: PmRequest, project: Dict) -> str:
         """Ask the project's PM to fix TaskSprint for the person. Returns the line for the person's reply."""

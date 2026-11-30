@@ -329,17 +329,19 @@ class User:
 class AgentTests(unittest.TestCase):
     test_to = ""
     ignore_ids, pm_ids = "", ""      # never the real .env lists
+    pm_of = set()                    # projects where the person (user 60) is the PM
 
-    def run_agent(self, messages, rows, client=None, store=None, dry_run=False, intents=None, writer=None, ack=False):
+    def run_agent(self, messages, rows, client=None, store=None, dry_run=False, intents=None, writer=None, ack=False,
+                  remind=None):
         from agents import chat_allocation_agent as ca
         teams, client, store = FakeTeams(messages), client or FakeClient(), store or FakeStore()
         self.extractor = FakeExtractor(rows)
         agent = ca.ChatAllocationAgent(dry_run=dry_run, today=TODAY, teams=teams, client=client,
                                        extractor=self.extractor, store=store, intents=intents or FakeIntents(),
-                                       writer=writer or FakeWriter(), ack=ack)
+                                       writer=writer or FakeWriter(), ack=ack, remind=remind)
         session = mock.MagicMock()
         projects = [{"id": i, "name": n, "active": i in ACTIVE, "statusName": "In Progress",
-                     "pmId": 70 + i, "pmName": "Asha K", "pmEmail": f"pm{i}@x.com"} for i, n in PROJECTS.items()]
+                     "pmId": 60 if i in self.pm_of else 70 + i, "pmName": "Asha K", "pmEmail": f"pm{i}@x.com"} for i, n in PROJECTS.items()]
         with mock.patch.object(ca, "get_db_session", lambda: iter([session])), \
                 mock.patch.object(ca.ProjectRepository, "get_projects_for_matching", lambda s: projects), \
                 mock.patch.object(ca.ProjectUserRepository, "get_member_project_ids", lambda s, u: sorted(MEMBER)), \
@@ -565,6 +567,108 @@ class AgentTests(unittest.TestCase):
         _, teams, _, _ = self.run_agent([self.msg("m1", "2hr")], [raw(project=None, task="", hours=2, msg="m1")])
         self.assertIn("Format: <b>Project - Task - Hours</b>", teams.sent[0][1])
         self.assertIn("my tasks", teams.sent[0][1])
+
+
+class Person:
+    def __init__(self, uid, name, email=""):
+        self.id, self.name, self.email, self.firstName = uid, name, email or f"u{uid}@x.com", name.split()[0]
+
+
+class PmCommandTests(unittest.TestCase):
+    """Sachin (60) is the PM of Protecta (1). Members: Mayur (allocated), Poonam (nothing), Ravi (waiting chat plan),
+    Igor (on IGNORE_ID)."""
+    test_to, ignore_ids, pm_ids = "", "64", ""
+    pm_of = {1}
+    run_agent, msg = AgentTests.run_agent, AgentTests.msg
+
+    def setUp(self):
+        from contextlib import ExitStack
+        from agents import chat_allocation_agent as ca
+        from mcp_server import tools
+        self.people = [Person(60, "Sachin Ubale"), Person(61, "Mayur Malode"), Person(62, "Poonam Shah"),
+                       Person(63, "Ravi Patil"), Person(64, "Igor Ignored")]
+        self.tools_calls = []
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(ca.UserRepository, "get_active_users", lambda s: self.people))
+        stack.enter_context(mock.patch.object(ca.ProjectUserRepository, "get_project_members",
+                                              lambda s, ids: [(1, 60), (1, 61), (1, 62), (1, 63), (1, 64)]))
+        stack.enter_context(mock.patch.object(ca.ResourceAllocationRepository, "get_user_project_day_allocations",
+                                              lambda s, a, b: [{"userId": 61, "projectName": "Protecta", "seconds": 4 * 3600}]))
+        stack.enter_context(mock.patch("services.teams_plans.load_plans_safe", lambda a, b: []))
+        stack.enter_context(mock.patch("utils.date_utils.is_floater_holiday", lambda d, u: False))
+        stack.enter_context(mock.patch.object(tools, "project_health", lambda **kw: self.tools_calls.append(kw) or {
+            "projects": [{"project": "Protecta", "worst_risk": "high",
+                          "flags": [{"issue": "Past end date", "severity": "high"}]}],
+            "with_delivery_risk": 1, "with_data_quality_issues": 0}))
+        stack.enter_context(mock.patch.object(tools, "logged_hours", lambda *a, **kw: self.tools_calls.append((a, kw)) or {
+            "from": "2026-11-23", "to": "2026-11-27", "total_hours": 12,
+            "groups": [{"person": "Mayur Malode", "hours": 12}]}))
+        self.store = FakeStore()
+        from database.agent_store import ChatPendingPlan
+        self.store.add(ChatPendingPlan(user_id=63, work_date=TODAY, status="pending",
+                                       rows='[{"project_id": 1, "project_name": "Protecta", "task_id": 11, '
+                                            '"task_name": "Development", "seconds": 7200, "note": ""}]'))
+
+    def say(self, text, intent, **kw):
+        intents = FakeIntents({text: intent})
+        self.count = getattr(self, "count", 0) + 1
+        _, teams, _, _ = self.run_agent([self.msg(f"p{self.count}", text)], [], store=self.store, intents=intents, **kw)
+        return teams
+
+    def test_who_has_not_posted_and_team_today(self):
+        reply = self.say("who hasn't posted", Intent("not_posted")).sent[0][1]
+        self.assertIn("Poonam Shah", reply)
+        self.assertNotIn("Mayur", reply)
+        self.assertNotIn("Igor", reply)            # IGNORE_ID
+        team = self.say("team today", Intent("team_today")).sent[0][1]
+        self.assertIn("<b>Mayur Malode</b>: Protecta 4 h (TaskSprint)", team)
+        self.assertIn("<b>Ravi Patil</b>: Protecta 2 h (waiting for yes)", team)
+        self.assertIn("No plan yet (1): Poonam Shah", team)
+
+    def test_remind_everyone_who_has_not_posted(self):
+        calls = []
+
+        def remind(names, asker, users=None, sender_factory=None):
+            calls.append((names, asker, sorted(u.id for u in users)))
+            return {"test_mode": False, "results": [{"person": n, "status": "sent"} for n in names]}
+        teams = self.say("remind everyone who hasn't posted", Intent("remind", everyone_not_posted=True), remind=remind)
+        self.assertEqual(calls, [(["Poonam Shah"], "sachin@x.com", [61, 62, 63])])
+        self.assertIn("Poonam Shah: sent", teams.sent[0][1])
+
+    def test_not_a_pm(self):
+        self.pm_of = set()
+        self.assertIn("for project managers", self.say("team today", Intent("team_today")).sent[0][1])
+
+    def test_done_tells_the_person_once(self):
+        from database.agent_store import ChatPmRequest
+        self.store.add(ChatPmRequest(id=7, user_id=61, work_date=TODAY, request_key="project:1:", project_id=1,
+                                     what="add you to project Protecta", pm_id=60, pm_name="Sachin Ubale",
+                                     recipients="x", success=True))
+        teams = self.say("done", Intent("done"))
+        self.assertEqual(teams.sent[0][0], "u61@x.com")
+        self.assertIn("Good news: Sachin Ubale has updated TaskSprint", teams.sent[0][1])
+        self.assertIn("Mayur Malode: add Mayur to project Protecta", teams.sent[1][1])
+        again = self.say("done", Intent("done"))
+        self.assertEqual(len(again.sent), 1)
+        self.assertIn("no open requests", again.sent[0][1])
+
+    def test_health_and_hours_stay_within_own_projects(self):
+        self.assertIn("is not one of your projects", self.say("how is Apollo", Intent("project_health", "Apollo")).sent[0][1])
+        reply = self.say("project health", Intent("project_health")).sent[0][1]
+        self.assertIn("<b>Protecta</b> (high): Past end date (high)", reply)
+        self.assertEqual(self.tools_calls[-1], {"pm": "Sachin Ubale"})
+        hours = self.say("hours on protecta this week", Intent("logged_hours", "protecta", period="this_week")).sent[0][1]
+        self.assertIn("Hours on Protecta this week", hours)
+        self.assertIn("Mayur Malode: 12 h", hours)
+        self.assertEqual(self.tools_calls[-1], (("2026-11-23", "2026-11-27"),
+                                                {"person": None, "project": "Protecta", "group_by": "person"}))
+
+    def test_period_dates(self):
+        from services.pm_commands import period_dates
+        self.assertEqual(period_dates("last_week", TODAY)[:2], (date(2026, 11, 16), date(2026, 11, 22)))
+        self.assertEqual(period_dates("last_month", TODAY)[:2], (date(2026, 10, 1), date(2026, 10, 31)))
+        self.assertEqual(period_dates(None, TODAY)[2], "this week")
 
 
 class WatchTests(unittest.TestCase):

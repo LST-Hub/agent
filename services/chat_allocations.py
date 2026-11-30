@@ -242,7 +242,7 @@ def build_plan(raw_rows: Iterable[RawAllocation], sender_names: Iterable[str], t
 
 
 YES_WORDS = {"yes", "y", "yes save", "yes please", "ok", "okay", "ok save", "confirm", "confirmed", "correct",
-             "save", "save it", "haan", "ha", "han", "ho", "done"}
+             "save", "save it", "haan", "ha", "han", "ho"}   # not "done": that is a PM telling the agent a change is made
 NO_WORDS = {"no", "n", "cancel", "dont save", "don t save", "do not save", "wrong", "nahi", "nako"}
 YES_EMOJI = "\U0001F44D✅✔️ "   # thumbs up, check marks (and the emoji variation selector)
 

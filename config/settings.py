@@ -133,6 +133,12 @@ class AppSettings:
     # Test mode for chat-allocations' PM messages only: they all go to this person (else TEAMS_DM_TEST_RECIPIENT)
     chat_pm_test_recipient: str = field(default_factory=lambda: (os.getenv("CHAT_PM_TEST_RECIPIENT") or "").strip())
 
+    # Management in the Agent chat: PM commands over all projects (user IDs); PMs see only their own projects
+    chat_manager_ids: str = field(default_factory=lambda: os.getenv("CHAT_MANAGER_IDS", ""))
+
+    def get_chat_manager_ids(self) -> List[int]:
+        return self._parse_id_list(self.chat_manager_ids)
+
     def get_chat_pm_ids(self) -> List[int]:
         return self._parse_id_list(self.chat_pm_ids)
 

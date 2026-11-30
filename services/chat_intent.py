@@ -1,9 +1,9 @@
 """
-What a chat message to the agent is about (anything but a plain "yes" / "no", which are matched
-without AI), so plans go to the plan reader and every other message gets an answer. This AI call
-only classifies; answers are fixed text (chat_allocations) or written from facts (chat_reply).
+What a chat message to the agent is about (anything but a plain "yes" / "no" / "my tasks", which are
+matched without AI), so plans go to the plan reader and every other message gets an answer. This AI call
+only classifies; answers are fixed text (chat_allocations, pm_commands) or written from facts (chat_reply).
 
-intents:
+Everyone:
   plan      - states work for today (project / task / hours), or answers the agent's question about it ("2hr")
   request   - wants to be added to a project or task ("add this new task to me", "add me to Archival - X")
   my_tasks  - wants to see their projects / tasks ("which tasks do I have?")
@@ -11,34 +11,49 @@ intents:
   greeting  - hello, good morning
   thanks    - thank you, ok thanks
   other     - anything else
+Project managers (see pm_commands):
+  team_today, not_posted, remind, done, project_health, logged_hours
 """
 
 import json
-from dataclasses import dataclass
-from typing import Optional, Sequence
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence
 
-INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other")
+PM_INTENTS = ("team_today", "not_posted", "remind", "done", "project_health", "logged_hours")
+INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other") + PM_INTENTS
+PERIODS = ("today", "yesterday", "this_week", "last_week", "this_month", "last_month")
 CONTEXT_MESSAGES = 6
 
 SYSTEM_PROMPT = """You classify the LAST message an employee sent in a Microsoft Teams chat with the company's operations
 agent. The agent saves the employee's work plan for today (project, task, hours) in the project tool TaskSprint after the
-employee confirms it, and asks project managers to add people to projects or tasks. Earlier messages of the chat are
-given for context only.
+employee confirms it, and asks project managers to add people to projects or tasks. Project managers (PMs) can also give
+the agent commands about their team. Earlier messages of the chat are given for context only.
 
 intent:
-- "plan": the message states work for today (a project, task and/or hours, e.g. "Archival - Data Validation - 3 h",
-  "Protecta full day"), or answers the agent's question about the plan (the agent asked "how many hours?" and the
-  employee wrote "2hr"; the agent asked "which task?" and the employee named one).
+- "plan": the message states the sender's own work for today (a project, task and/or hours, e.g.
+  "Archival - Data Validation - 3 h", "Protecta full day"), or answers the agent's question about the plan (the agent
+  asked "how many hours?" and the employee wrote "2hr"; the agent asked "which task?" and the employee named one).
 - "request": the employee asks to be added to a project or a task, or wants a new task created for them
   (e.g. "add this new task to me", "add me to archival data validation test", "I need access to Protecta").
   This is not a plan, even when it names a project and task.
 - "my_tasks": wants to see their own projects or tasks in TaskSprint ("which tasks do I have?", "show my projects").
+- "team_today": a PM wants today's plans of their team ("team today", "what is my team working on", "team plans").
+- "not_posted": who has not posted / has no plan today ("who hasn't posted", "pending plans", "who is missing").
+- "remind": remind people to post today's plan ("remind Mayur and Poonam", "remind everyone who hasn't posted",
+  "send reminder to pending people").
+- "done": a PM says they have made the change the agent asked for ("done", "added him", "I have assigned the task").
+- "project_health": delivery risks / status of projects ("project health", "how is Protecta doing", "any risks").
+- "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month").
 - "question": asks how to post a plan, what the agent does, why something was not saved.
 - "greeting": hello, hi, good morning.
 - "thanks": thank you, thanks, ok thanks.
 - "other": anything else.
-project / task: for a request, the project and task exactly as written; null when not written (e.g. "add this new
-task to me"). For other intents use null. Messages may mix English with Hindi or Marathi."""
+Fields (null / empty when not written):
+- project, task: the project and task exactly as written (request, project_health, logged_hours).
+- people: names written in the message (remind, logged_hours), e.g. ["Mayur", "Poonam"].
+- everyone_not_posted: true for "remind everyone who hasn't posted" and similar.
+- period: for logged_hours, one of today, yesterday, this_week, last_week, this_month, last_month.
+Messages may mix English with Hindi or Marathi."""
 
 SCHEMA = {
     "type": "object",
@@ -46,8 +61,11 @@ SCHEMA = {
         "intent": {"type": "string", "enum": list(INTENTS)},
         "project": {"type": ["string", "null"]},
         "task": {"type": ["string", "null"]},
+        "people": {"type": "array", "items": {"type": "string"}},
+        "everyone_not_posted": {"type": "boolean"},
+        "period": {"anyOf": [{"type": "string", "enum": list(PERIODS)}, {"type": "null"}]},
     },
-    "required": ["intent", "project", "task"],
+    "required": ["intent", "project", "task", "people", "everyone_not_posted", "period"],
     "additionalProperties": False,
 }
 
@@ -57,12 +75,25 @@ class Intent:
     intent: str
     project: Optional[str] = None
     task: Optional[str] = None
+    people: List[str] = field(default_factory=list)
+    everyone_not_posted: bool = False
+    period: Optional[str] = None
 
 
 def build_prompt(text: str, context: Sequence = ()) -> str:
     lines = [f"{m.sender}: {m.text[:500]}" for m in list(context)[-CONTEXT_MESSAGES:]]
     earlier = ("EARLIER MESSAGES (context only):\n" + "\n".join(lines) + "\n\n") if lines else ""
     return f"{earlier}LAST MESSAGE (classify this one):\n{text[:2000]}"
+
+
+def parse_intent(data: dict) -> Intent:
+    intent = data.get("intent") if data.get("intent") in INTENTS else "other"
+    return Intent(intent,
+                  (data.get("project") or "").strip() or None,
+                  (data.get("task") or "").strip() or None,
+                  [p.strip() for p in (data.get("people") or []) if p and p.strip()],
+                  bool(data.get("everyone_not_posted")),
+                  data.get("period") if data.get("period") in PERIODS else None)
 
 
 class OpenAIIntentClassifier:
@@ -83,6 +114,4 @@ class OpenAIIntentClassifier:
             response_format={"type": "json_schema",
                              "json_schema": {"name": "intent", "strict": True, "schema": SCHEMA}},
         )
-        data = json.loads(response.choices[0].message.content or "{}")
-        intent = data.get("intent") if data.get("intent") in INTENTS else "other"
-        return Intent(intent, (data.get("project") or "").strip() or None, (data.get("task") or "").strip() or None)
+        return parse_intent(json.loads(response.choices[0].message.content or "{}"))
