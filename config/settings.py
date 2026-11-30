@@ -130,6 +130,9 @@ class AppSettings:
     # PMs on IGNORE_ID who still get "please add X to your project" messages from chat-allocations (user IDs)
     chat_pm_ids: str = field(default_factory=lambda: os.getenv("CHAT_PM_IDS", ""))
 
+    # Test mode for chat-allocations' PM messages only: they all go to this person (else TEAMS_DM_TEST_RECIPIENT)
+    chat_pm_test_recipient: str = field(default_factory=lambda: (os.getenv("CHAT_PM_TEST_RECIPIENT") or "").strip())
+
     def get_chat_pm_ids(self) -> List[int]:
         return self._parse_id_list(self.chat_pm_ids)
 

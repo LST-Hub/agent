@@ -11,7 +11,7 @@ Every other message gets an answer too (help, greetings, "add this task to me").
 - Only today's messages; each message is handled once (agent-db chat_allocation_messages).
 - TaskSprint is read from MySQL (read-only) and written only through its API.
 - When the person is not on the project or the task, or the task does not exist, the project's PM
-  gets a Teams message from the agent (once per person, request and day; TEAMS_DM_TEST_RECIPIENT test
+  gets a Teams message from the agent (once per person, request and day; CHAT_PM_TEST_RECIPIENT / TEAMS_DM_TEST_RECIPIENT test
   mode applies). PMs on IGNORE_ID get it only when they are in CHAT_PM_IDS.
 - --dry-run: reads and matches, prints the reply; saves, writes and sends nothing.
 - --watch: keeps running and checks the chats every CHAT_POLL_SECONDS (default 20) in office hours.
@@ -430,7 +430,8 @@ class ChatAllocationAgent:
                                                    request_key=request.key, success=True).first()
         if done is not None:
             return f"I have already asked the PM, {pm_name}, today."
-        test_to = settings.teams_dm_test_recipient
+        # Test mode: CHAT_PM_TEST_RECIPIENT (PM messages only) wins over TEAMS_DM_TEST_RECIPIENT (all Teams messages)
+        test_to = settings.chat_pm_test_recipient or settings.teams_dm_test_recipient
         to = test_to or pm_email
         outcome = teams.send(to, pm_message_html(pm_name, user.name, self.today, request,
                                                  intended_for=pm_name if test_to else ""))

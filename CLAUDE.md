@@ -79,6 +79,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
   - `TEAMS_PLAN_IGNORE_IDS`: not expected to post plans.
   - `CHAT_ALLOCATION_USERS`: emails whose 1:1 chat with the agent is read for plans (empty = nobody).
   - `CHAT_PM_IDS`: PMs on IGNORE_ID who still get "please add X to your project" messages from chat-allocations.
+  - `CHAT_PM_TEST_RECIPIENT`: test mode for those PM messages only (wins over `TEAMS_DM_TEST_RECIPIENT`).
   - `FOLLOWUP_IGNORE_PM_IDS`.
   - `PM_EMAIL`: summary report recipients.
   - Test recipients and email transport settings (`EMAIL_TRANSPORT` smtp|graph, `GRAPH_SENDER_MAILBOX`).

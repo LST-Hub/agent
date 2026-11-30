@@ -497,6 +497,14 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(teams.sent[0][0], "tester@x.com")
         self.assertIn("[TEST, meant for Asha K]", teams.sent[0][1])
 
+    def test_pm_test_recipient_wins_for_pm_messages_only(self):
+        from agents import chat_allocation_agent as ca
+        self.test_to = "tester@x.com"
+        with mock.patch.object(ca.settings, "chat_pm_test_recipient", "varad@x.com"):
+            _, teams, _, _ = self.run_agent([self.msg("m1")], [raw("Apollo", "Design", 3, msg="m1")])
+        self.assertEqual([t for t, _ in teams.sent], ["varad@x.com", "sachin@x.com"])   # the reply still goes to the person
+        self.assertIn("[TEST, meant for Asha K]", teams.sent[0][1])
+
     def test_ignored_pm_only_messaged_when_in_pm_list(self):
         self.ignore_ids = "74"
         _, teams, _, _ = self.run_agent([self.msg("m1")], [raw("Apollo", "Design", 3, msg="m1")])
