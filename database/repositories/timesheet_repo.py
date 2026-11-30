@@ -141,6 +141,23 @@ class TimesheetRepository(BaseRepository[Timesheet]):
         result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
         return [dict(row._mapping) for row in result]
 
+    def get_user_day_submitted_totals(self, start_date: date, end_date: date) -> List[dict]:
+        """
+        Logged seconds per active user and date, with the part still in Draft (rejected excluded).
+        """
+        query = text("""
+            SELECT t.createdById AS userId, t.date, SUM(t.duration) AS seconds,
+                   SUM(CASE WHEN t.status = 'Draft' THEN t.duration ELSE 0 END) AS draftSeconds
+            FROM Timesheet t
+            INNER JOIN User u ON u.id = t.createdById AND u.workspaceId = 3 AND u.active = 1
+            WHERE t.workspaceId = 3
+            AND t.rejected = 0
+            AND t.date >= :start_date AND t.date <= :end_date
+            GROUP BY t.createdById, t.date
+        """)
+        result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
+        return [dict(row._mapping) for row in result]
+
     def get_entries_missing_ticket(self, start_date: date, end_date: date) -> List[dict]:
         """
         Entries without a ticket on projects that require one (Project.ticket = 1),

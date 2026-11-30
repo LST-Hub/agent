@@ -12,14 +12,16 @@ Everyone:
   thanks    - thank you, ok thanks
   other     - anything else
 Project managers (see pm_commands):
-  team_today, not_posted, remind, done, project_health, logged_hours
+  team_today, not_posted, remind, done, project_health, logged_hours, idle_hours, missing_timesheet
 """
 
 import json
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence
 
-PM_INTENTS = ("team_today", "not_posted", "remind", "done", "project_health", "logged_hours")
+PM_INTENTS = ("team_today", "not_posted", "remind", "done", "project_health", "logged_hours", "idle_hours",
+              "missing_timesheet")
+PERIOD_INTENTS = ("logged_hours", "idle_hours", "missing_timesheet")
 INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other") + PM_INTENTS
 PERIODS = ("today", "yesterday", "this_week", "last_week", "this_month", "last_month")
 CONTEXT_MESSAGES = 6
@@ -38,21 +40,29 @@ intent:
   This is not a plan, even when it names a project and task.
 - "my_tasks": wants to see their own projects or tasks in TaskSprint ("which tasks do I have?", "show my projects").
 - "team_today": a PM wants today's plans of their team ("team today", "what is my team working on", "team plans").
-- "not_posted": who has not posted / has no plan today ("who hasn't posted", "pending plans", "who is missing").
+- "not_posted": who has not posted today's work PLAN ("who hasn't posted", "pending plans", "who is missing").
+  Not about timesheets.
+- "missing_timesheet": who has not filled / submitted their TIMESHEET for a period ("who hasn't filled timesheets
+  last week", "pending timesheets", "incomplete timesheets this month").
+- "idle_hours": idle hours logged by people ("who was idle last week", "idle hours per person", "how many hours was
+  Sachin idle last week").
 - "remind": remind people to post today's plan ("remind Mayur and Poonam", "remind everyone who hasn't posted",
   "send reminder to pending people").
 - "done": a PM says they have made the change the agent asked for ("done", "added him", "I have assigned the task").
 - "project_health": delivery risks / status of projects ("project health", "how is Protecta doing", "any risks").
 - "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month").
+  A short follow-up to an earlier hours / idle / timesheet question ("for sachin", "and Vasanth?") keeps that
+  earlier question's intent.
 - "question": asks how to post a plan, what the agent does, why something was not saved.
 - "greeting": hello, hi, good morning.
 - "thanks": thank you, thanks, ok thanks.
 - "other": anything else.
 Fields (null / empty when not written):
 - project, task: the project and task exactly as written (request, project_health, logged_hours).
-- people: names written in the message (remind, logged_hours), e.g. ["Mayur", "Poonam"].
+- people: names written in the message (remind, logged_hours, idle_hours, missing_timesheet), e.g. ["Mayur", "Poonam"].
 - everyone_not_posted: true for "remind everyone who hasn't posted" and similar.
-- period: for logged_hours, one of today, yesterday, this_week, last_week, this_month, last_month.
+- period: for logged_hours, idle_hours and missing_timesheet, one of today, yesterday, this_week, last_week,
+  this_month, last_month. For a follow-up that names no period, use the period of the earlier question.
 Messages may mix English with Hindi or Marathi."""
 
 SCHEMA = {

@@ -43,7 +43,7 @@ from services.chat_allocations import (
     ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
     pick_task, pm_message_html, reply_html, requested_html, rows_from_json, rows_to_json,
 )
-from services.chat_intent import PM_INTENTS, Intent
+from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
 from services import pm_commands as pmc
 
 NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
@@ -267,8 +267,7 @@ class ChatAllocationAgent:
                 parts.append(self._answer(store, user, m, kind))
                 continue
             intent = (Intent("my_tasks") if kind == "my_tasks"
-                      else pmc.keyword_intent(m.text, bool(ctx["managed"]))
-                      or self._classifier().classify(m.text, before(m), role=ctx["role"]))
+                      else self._intent(m, before(m), ctx))
             if intent.intent == "plan":
                 buffer.append(m)
                 continue
@@ -292,6 +291,25 @@ class ChatAllocationAgent:
         if not sent.ok:
             logger.error(f"Reply to {email} not sent: {sent.error}")
         return result
+
+    def _intent(self, m, earlier, ctx) -> Intent:
+        """Keywords first (certain), else the AI. Names come from the AI; a missing period from the sender's
+        earlier messages ("hours of Sachin last week" ... "and Vasanth?")."""
+        intent = pmc.keyword_intent(m.text, bool(ctx["managed"]))
+        if intent is None or intent.intent in ("idle_hours", "missing_timesheet"):
+            ai = self._classifier().classify(m.text, earlier, role=ctx["role"])
+            if intent is None:
+                intent = ai
+            elif ai.intent in PERIOD_INTENTS:      # keep the keyword's command, take the names the AI read
+                intent.people, intent.project = ai.people, ai.project
+                intent.period = intent.period or ai.period
+        if intent.intent in PERIOD_INTENTS and intent.period is None:
+            intent.period = pmc.period_from_text(m.text)
+            for e in reversed([e for e in earlier if e.sender == m.sender]):
+                if intent.period:
+                    break
+                intent.period = pmc.period_from_text(e.text)
+        return intent
 
     def _context(self, user) -> Dict:
         """TaskSprint data for matching one person's plan (read-only)."""
@@ -475,7 +493,8 @@ class ChatAllocationAgent:
             try:
                 handler = {"team_today": self._pm_team_today, "not_posted": self._pm_not_posted,
                            "remind": self._pm_remind, "done": self._pm_done,
-                           "project_health": self._pm_health, "logged_hours": self._pm_hours}[intent.intent]
+                           "project_health": self._pm_health, "logged_hours": self._pm_hours,
+                           "idle_hours": self._pm_idle, "missing_timesheet": self._pm_timesheets}[intent.intent]
                 part = handler(store, teams, email, user, intent, ctx)
             except ValueError as exc:      # e.g. a name that matches nobody or several people
                 part = f"<p>{pmc._esc(exc)}</p>"
@@ -613,11 +632,65 @@ class ChatAllocationAgent:
         first, last, label = pmc.period_dates(intent.period, self.today)
         result = tools.logged_hours(first.isoformat(), last.isoformat(), person=person,
                                     project=prj.name if prj else None, group_by="person" if prj else "project")
-        if prj is None and not ctx["manager"]:   # a PM sees a member's hours on their own projects only
+        if prj is None and not ctx["manager"]:
+            # a PM sees a member's hours on their own projects and Idle; other projects as one line
             mine = {ctx["names"][i] for i in ctx["managed"]}
-            result["groups"] = [g for g in result.get("groups", []) if g.get("project") in mine]
-            result["total_hours"] = round(sum(g["hours"] for g in result["groups"]), 2)
+            groups = result.get("groups", [])
+            kept = [g for g in groups if g.get("project") in mine or pmc.is_idle(g.get("project"))]
+            other = round(sum(g["hours"] for g in groups if g not in kept), 2)
+            result["groups"] = kept + ([{"project": "Other projects", "hours": other}] if other else [])
         return pmc.hours_html(result, prj.name if prj else person, label)
+
+    def _pm_people(self, store, user, intent, ctx):
+        """(user id -> name, label) for a command about the PM's team or the people named in it."""
+        session = next(get_db_session())
+        try:
+            users = UserRepository(session).get_active_users()
+            ids = None if ctx["manager"] else {
+                uid for _, uid in ProjectUserRepository(session).get_project_members(sorted(ctx["managed"]))}
+        finally:
+            session.close()
+        skip = set(settings.get_ignore_id_list()) | {user.id}   # plan-posting exemptions still log timesheets
+        pool = {u.id: u for u in users if u.id not in skip and (ids is None or u.id in ids)}
+        if not intent.people:
+            return {i: u.name for i, u in pool.items()}, ("of everyone" if ctx["manager"] else "on your projects")
+        from mcp_server import tools
+        picked = {}
+        for name in intent.people:
+            u = tools.resolve_person(name, list(pool.values()))
+            picked[u.id] = u.name
+        return picked, "of " + ", ".join(picked.values())
+
+    def _pm_idle(self, store, teams, email, user, intent, ctx) -> str:
+        from database.repositories.timesheet_repo import TimesheetRepository
+        people, label = self._pm_people(store, user, intent, ctx)
+        first, last, when = pmc.period_dates(intent.period or "last_week", self.today)
+        session = next(get_db_session())
+        try:
+            rows = TimesheetRepository(session).get_user_project_day_totals(first, last)
+        finally:
+            session.close()
+        return pmc.idle_html(pmc.idle_rows(rows, people), f"{label} {when}", first, last)
+
+    def _pm_timesheets(self, store, teams, email, user, intent, ctx) -> str:
+        """Who has not logged / submitted 8 h on each working day of the period (up to yesterday)."""
+        from database.repositories.timesheet_repo import TimesheetRepository
+        from utils.date_utils import is_floater_holiday, is_holiday, is_weekend
+        people, label = self._pm_people(store, user, intent, ctx)
+        first, last, when = pmc.period_dates(intent.period or "last_week", self.today)
+        last = min(last, self.today - timedelta(days=1))
+        days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        days = [d for d in days if not is_weekend(d) and not is_holiday(d)]
+        if not days:
+            return f"<p>No working days to check {pmc._esc(when)} yet (today is not counted). Try <b>last week</b>.</p>"
+        session = next(get_db_session())
+        try:
+            rows = TimesheetRepository(session).get_user_day_submitted_totals(days[0], days[-1])
+        finally:
+            session.close()
+        days_of = {uid: [d for d in days if not is_floater_holiday(d, uid)] for uid in people}
+        gaps = pmc.timesheet_gaps(rows, people, days_of)
+        return pmc.timesheet_gaps_html(gaps, f"{label} {when}", days[0], days[-1])
 
     def _tell_pm(self, store, teams, user, request: PmRequest, project: Dict) -> str:
         """Ask the project's PM to fix TaskSprint for the person. Returns the line for the person's reply."""

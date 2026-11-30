@@ -1,5 +1,5 @@
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 from services.allocation_extraction import RawAllocation
@@ -680,6 +680,74 @@ class PmCommandTests(unittest.TestCase):
         intents = FakeIntents({"who hasn't posted": Intent("question")})
         _, teams, _, _ = self.run_agent([self.msg("k1", "who hasn't posted")], [], store=self.store, intents=intents)
         self.assertIn("Poonam Shah", teams.sent[0][1])
+
+    def test_idle_and_timesheet_wordings(self):
+        from services.pm_commands import keyword_intent, period_from_text
+        i = keyword_intent("who haven't filled timsheet for last week", True)
+        self.assertEqual((i.intent, i.period), ("missing_timesheet", "last_week"))
+        self.assertEqual(keyword_intent("pending timesheets", True).intent, "missing_timesheet")
+        i = keyword_intent("let me know who is idle for last week and for how many hours", True)
+        self.assertEqual((i.intent, i.period), ("idle_hours", "last_week"))
+        self.assertEqual(keyword_intent("give me idle hours per person", True).intent, "idle_hours")
+        self.assertIsNone(keyword_intent("Idle - Idle - 2h", True))           # a plan line
+        self.assertIsNone(keyword_intent("idle 2 h today", True))
+        self.assertIsNone(keyword_intent("who is idle last week", False))     # employees: the AI decides
+        self.assertEqual(period_from_text("idle hours of vasanth for last work week"), "last_week")
+        self.assertEqual(period_from_text("for sachin"), None)
+
+    def test_follow_up_keeps_the_period(self):
+        intents = FakeIntents({"hours of Mayur last week": Intent("logged_hours", people=["Mayur"], period="last_week"),
+                               "for poonam": Intent("logged_hours", people=["Poonam"])})
+        self.run_agent([self.msg("f1", "hours of Mayur last week"), self.msg("f2", "for poonam")], [],
+                       store=self.store, intents=intents)
+        self.assertEqual(self.tools_calls[-1], (("2026-11-16", "2026-11-22"),
+                                                {"person": "Poonam Shah", "project": None, "group_by": "project"}))
+
+    def test_member_hours_show_idle_and_other_projects(self):
+        from mcp_server import tools
+        with mock.patch.object(tools, "logged_hours", lambda *a, **kw: {
+                "from": "2026-11-16", "to": "2026-11-22", "total_hours": 40,
+                "groups": [{"project": "Protecta", "hours": 20}, {"project": "Idle", "hours": 12},
+                           {"project": "Apollo", "hours": 8}]}):
+            reply = self.say("hours of Mayur last week", Intent("logged_hours", people=["Mayur"], period="last_week")).sent[0][1]
+        self.assertIn("Protecta: 20 h", reply)
+        self.assertIn("Idle: 12 h", reply)
+        self.assertIn("Other projects: 8 h", reply)
+        self.assertNotIn("Apollo", reply)
+
+    def _timesheet_rows(self):
+        from database.repositories.timesheet_repo import TimesheetRepository
+        project_rows = [{"userId": 61, "userName": "Mayur Malode", "projectName": "Protecta", "seconds": 30 * 3600},
+                        {"userId": 61, "userName": "Mayur Malode", "projectName": "Idle", "seconds": 10 * 3600},
+                        {"userId": 62, "userName": "Poonam Shah", "projectName": "Idle", "seconds": 3 * 3600},
+                        {"userId": 70, "userName": "Not Mine", "projectName": "Idle", "seconds": 40 * 3600}]
+        days = [date(2026, 11, 16) + timedelta(days=i) for i in range(5)]
+        day_rows = ([{"userId": 61, "date": d, "seconds": 8 * 3600, "draftSeconds": 0} for d in days]
+                    + [{"userId": 62, "date": days[0], "seconds": 8 * 3600, "draftSeconds": 8 * 3600},
+                       {"userId": 62, "date": days[1], "seconds": 5 * 3600, "draftSeconds": 0}]
+                    + [{"userId": 63, "date": d, "seconds": 9 * 3600, "draftSeconds": 0} for d in days])
+        return (mock.patch.object(TimesheetRepository, "get_user_project_day_totals", lambda s, a, b: project_rows),
+                mock.patch.object(TimesheetRepository, "get_user_day_submitted_totals", lambda s, a, b: day_rows))
+
+    def test_idle_hours_of_the_team(self):
+        a, b = self._timesheet_rows()
+        with a, b:
+            reply = self.say("idle hours per person", Intent("idle_hours", period="last_week")).sent[0][1]
+        self.assertIn("Mayur Malode</li>", reply.replace(": <b>10 h</b> idle of 40 h logged", "</li>"))
+        self.assertIn("Poonam Shah: <b>3 h</b> idle of 3 h logged", reply)
+        self.assertNotIn("Not Mine", reply)                  # not on the PM's projects
+        self.assertIn("16-11-2026 to 22-11-2026", reply)
+
+    def test_who_has_not_filled_timesheets(self):
+        a, b = self._timesheet_rows()
+        with a, b, mock.patch("utils.date_utils.is_holiday", lambda d: False):
+            reply = self.say("who haven't filled timesheet last week",
+                             Intent("missing_timesheet", period="last_week")).sent[0][1]
+        self.assertIn("<b>Poonam Shah</b>: nothing logged Wed 18-11, Thu 19-11, Fri 20-11; "
+                      "in Draft, not submitted Mon 16-11; short Tue 17-11 (3 h to log)", reply)
+        self.assertNotIn("Mayur", reply)
+        self.assertNotIn("Ravi", reply)
+        self.assertNotIn("Igor", reply)                      # IGNORE_ID
 
     def test_period_dates(self):
         from services.pm_commands import period_dates

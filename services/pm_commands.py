@@ -167,13 +167,115 @@ def hours_html(result: Dict, what: str, label: str) -> str:
                       for g in groups[:MAX_LINES]) + "</ul>")
 
 
+def period_from_text(text: str) -> Optional[str]:
+    """A period written in plain words ("last week", "this month"), or None."""
+    key = f" {normalize(text)} "
+    for words, period in ((("last week", "previous week", "past week", "last work week"), "last_week"),
+                          (("last month", "previous month"), "last_month"),
+                          (("this month", "current month"), "this_month"),
+                          (("this week", "current week"), "this_week"),
+                          (("yesterday",), "yesterday"),
+                          (("today",), "today")):
+        if any(f" {w} " in key for w in words):
+            return period
+    return None
+
+
+def is_idle(project_name) -> bool:
+    return normalize(project_name or "") == "idle"
+
+
+def idle_rows(rows: Iterable[Dict], member_ids: Iterable[int]) -> List[Tuple[str, float, float]]:
+    """rows: logged seconds per user / project / day. Returns [(person, idle h, logged h)], most idle first."""
+    wanted = set(member_ids)
+    idle: Dict[str, int] = {}
+    total: Dict[str, int] = {}
+    for r in rows:
+        if r["userId"] not in wanted:
+            continue
+        name = r.get("userName") or str(r["userId"])
+        total[name] = total.get(name, 0) + int(r["seconds"] or 0)
+        if is_idle(r.get("projectName")):
+            idle[name] = idle.get(name, 0) + int(r["seconds"] or 0)
+    return sorted(((n, round(s / 3600, 1), round(total[n] / 3600, 1)) for n, s in idle.items() if s),
+                  key=lambda x: (-x[1], x[0].lower()))
+
+
+def idle_html(rows: Sequence[Tuple[str, float, float]], label: str, first: date, last: date) -> str:
+    e = _esc
+    span = f"{first:%d-%m-%Y} to {last:%d-%m-%Y}"
+    if not rows:
+        return f"<p>No idle hours logged {e(label)} ({span}).</p>"
+    total = sum(r[1] for r in rows)
+    return (f"<p>Idle hours {e(label)} ({span}): <b>{_h(round(total, 1))}</b> in total</p><ul>"
+            + "".join(f"<li>{e(n)}: <b>{_h(i)}</b> idle of {_h(t)} logged</li>" for n, i, t in rows[:MAX_LINES])
+            + "</ul>")
+
+
+@dataclass
+class TimesheetGap:
+    person: str
+    missing: List[date] = field(default_factory=list)            # nothing logged
+    draft: List[date] = field(default_factory=list)              # logged but not submitted
+    short: List[Tuple[date, float]] = field(default_factory=list)   # (day, hours still to log)
+
+
+def timesheet_gaps(rows: Iterable[Dict], members: Dict[int, str], days_of: Dict[int, List[date]],
+                   required_hours: float = 8) -> List[TimesheetGap]:
+    """rows: seconds and draftSeconds per user and day. days_of: user id -> working days they should log."""
+    logged = {(r["userId"], _day(r["date"])): r for r in rows}
+    gaps = []
+    for uid, name in sorted(members.items(), key=lambda kv: kv[1].lower()):
+        gap = TimesheetGap(name)
+        for d in days_of.get(uid, []):
+            r = logged.get((uid, d))
+            seconds = int(r["seconds"] or 0) if r else 0
+            if not seconds:
+                gap.missing.append(d)
+            elif int(r["draftSeconds"] or 0) >= seconds:
+                gap.draft.append(d)
+            elif seconds < required_hours * 3600:
+                gap.short.append((d, round(required_hours - seconds / 3600, 1)))
+        if gap.missing or gap.draft or gap.short:
+            gaps.append(gap)
+    return gaps
+
+
+def _day(value) -> date:
+    return value.date() if hasattr(value, "date") and callable(value.date) else value
+
+
+def timesheet_gaps_html(gaps: Sequence[TimesheetGap], label: str, first: date, last: date) -> str:
+    e = _esc
+    span = f"{first:%d-%m-%Y} to {last:%d-%m-%Y}"
+    if not gaps:
+        return f"<p>Everyone on your projects has filled and submitted their timesheet {e(label)} ({span}).</p>"
+
+    def days(ds):
+        return ", ".join(f"{d:%a %d-%m}" for d in ds)
+
+    text = f"<p>Timesheets not complete {e(label)} ({span}), {len(gaps)} people:</p><ul>"
+    for g in gaps[:MAX_LINES]:
+        bits = []
+        if g.missing:
+            bits.append(f"nothing logged {days(g.missing)}")
+        if g.draft:
+            bits.append(f"in Draft, not submitted {days(g.draft)}")
+        if g.short:
+            bits.append("short " + ", ".join(f"{d:%a %d-%m} ({_h(h)} to log)" for d, h in g.short))
+        text += f"<li><b>{e(g.person)}</b>: {e('; '.join(bits))}</li>"
+    return text + "</ul><p>Leave and Idle count as logged time; less than 8 h a day counts as short.</p>"
+
+
 PM_HELP_HTML = ("<p>As a PM you can send me, in your own words:</p><ul>"
                 "<li><b>team today</b>: your project members' plans for today</li>"
                 "<li><b>who hasn't posted</b>: who has no plan yet</li>"
                 "<li><b>remind</b> Mayur, Poonam (or <b>remind everyone who hasn't posted</b>)</li>"
                 "<li><b>done</b>: after you added someone in TaskSprint, I check it and tell them</li>"
                 "<li><b>project health</b> (optionally a project name)</li>"
-                "<li><b>hours on</b> Protecta this week / last month</li></ul>"
+                "<li><b>hours on</b> Protecta this week / last month, or <b>hours of</b> Mayur last week</li>"
+                "<li><b>idle hours</b> last week (everyone on your projects, or a name)</li>"
+                "<li><b>who hasn't filled timesheets</b> last week</li></ul>"
                 "<p>Your own plan works as usual: Project - Task - Hours, then yes.</p>")
 NOT_A_PM_HTML = "<p>That command is for project managers. Send <b>my tasks</b> or post today's plan.</p>"
 
@@ -183,6 +285,11 @@ NOT_POSTED_WORDS = ("hasn t posted", "hasnt posted", "haven t posted", "havent p
                     "pending plan", "who is missing", "missing plan", "no plan yet", "who didn t post", "who didnt post")
 TEAM_TODAY_WORDS = ("team today", "team plan", "my team", "team s plan", "teams plan today")
 REMIND_ALL_WORDS = ("everyone", "all", "pending", "missing", "everybody", "who haven t", "who hasn t", "who havent")
+TIMESHEET_GAP_WORDS = ("not filled", "haven t filled", "havent filled", "hasn t filled", "hasnt filled",
+                       "didn t fill", "didnt fill", "not fill", "missing", "pending", "incomplete", "not submitted",
+                       "not complete", "who hasn t", "who haven t", "who didn t", "who has not", "who have not")
+IDLE_ASK_WORDS = ("who", "how", "many", "much", "per", "person", "show", "give", "list", "report", "which", "whose",
+                  "everyone", "team", "was", "were")
 DONE_WORDS = {"done", "its done", "it s done", "added", "assigned", "done added", "added him", "added her",
               "added them", "i have added", "i added", "done thanks"}
 
@@ -193,6 +300,13 @@ def keyword_intent(text: str, is_pm: bool):
     key = normalize(text)
     if not key:
         return None
+    period = period_from_text(text)
+    words = key.split()
+    if is_pm and ("timesheet" in key or "timsheet" in key) and any(w in key for w in TIMESHEET_GAP_WORDS):
+        return Intent("missing_timesheet", period=period)
+    # "idle hours last week" / "who was idle"; not a plan line such as "Idle - Idle - 2h" or "idle 2 h today"
+    if is_pm and "idle" in words and (any(w in words for w in IDLE_ASK_WORDS) or period not in (None, "today")):
+        return Intent("idle_hours", period=period)
     if key.startswith("remind"):
         words = key.split()
         # whole words only ("all", not the "all" inside a name like Ballal); phrases as phrases
