@@ -250,7 +250,7 @@ class FakeIntents:
     def __init__(self, by_text=None):
         self.by_text = by_text or {}
 
-    def classify(self, text, context=(), role="employee"):
+    def classify(self, text, context=(), role="employee", today=None):
         return self.by_text.get(text, Intent("plan"))
 
 
@@ -760,6 +760,24 @@ class PmCommandTests(unittest.TestCase):
         _, again, _, _ = self.run_agent([self.msg("p1", "team today")], [], store=self.store,
                                         intents=FakeIntents({"team today": Intent("team_today")}))
         self.assertEqual(again.sent, [])                      # handled: no second ack or reply
+
+    def test_dates_named_in_the_question(self):
+        from services.chat_intent import parse_intent
+        base = {"intent": "logged_hours", "project": "CEMCO", "task": None, "people": ["Sanket"],
+                "everyone_not_posted": False, "period": "this_month"}
+        i = parse_intent({**base, "start_date": "2026-11-01", "end_date": "2026-11-07"})
+        self.assertEqual((i.start_date, i.end_date, i.period), (date(2026, 11, 1), date(2026, 11, 7), None))
+        i = parse_intent({**base, "start_date": "2026-11-12", "end_date": None})       # one day
+        self.assertEqual((i.start_date, i.end_date), (date(2026, 11, 12), date(2026, 11, 12)))
+        i = parse_intent({**base, "start_date": "nonsense", "end_date": "2026-11-07"})  # bad dates: use the period
+        self.assertEqual((i.start_date, i.period), (None, "this_month"))
+        i = parse_intent({**base, "start_date": "2026-11-09", "end_date": "2026-11-02"})
+        self.assertEqual((i.start_date, i.period), (None, "this_month"))
+        hours = self.say("hours of Mayur on protecta in the 1st week of this month",
+                         Intent("logged_hours", "protecta", people=["Mayur"],
+                                start_date=date(2026, 11, 1), end_date=date(2026, 11, 7))).sent[0][1]
+        self.assertEqual(self.tools_calls[-1][0], ("2026-11-01", "2026-11-07"))
+        self.assertIn("between the dates asked", hours)
 
     def test_period_dates(self):
         from services.pm_commands import period_dates

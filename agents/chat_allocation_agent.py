@@ -318,13 +318,15 @@ class ChatAllocationAgent:
         earlier messages ("hours of Sachin last week" ... "and Vasanth?")."""
         intent = pmc.keyword_intent(m.text, bool(ctx["managed"]))
         if intent is None or intent.intent in ("idle_hours", "missing_timesheet"):
-            ai = self._classifier().classify(m.text, earlier, role=ctx["role"])
+            ai = self._classifier().classify(m.text, earlier, role=ctx["role"], today=self.today)
             if intent is None:
                 intent = ai
             elif ai.intent in PERIOD_INTENTS:      # keep the keyword's command, take the names the AI read
                 intent.people, intent.project = ai.people, ai.project
                 intent.period = intent.period or ai.period
-        if intent.intent in PERIOD_INTENTS and intent.period is None:
+                if ai.start_date and not pmc.period_from_text(m.text):
+                    intent.period, intent.start_date, intent.end_date = None, ai.start_date, ai.end_date
+        if intent.intent in PERIOD_INTENTS and intent.period is None and intent.start_date is None:
             intent.period = pmc.period_from_text(m.text)
             for e in reversed([e for e in earlier if e.sender == m.sender]):
                 if intent.period:
@@ -650,7 +652,7 @@ class ChatAllocationAgent:
             person = tools.resolve_person(intent.people[0], pool).name
         if prj is None and person is None:
             return "<p>Hours on which project or person? Send e.g. <b>hours on Protecta this week</b>.</p>"
-        first, last, label = pmc.period_dates(intent.period, self.today)
+        first, last, label = pmc.intent_dates(intent, self.today, "this_month")   # no period named: this month
         result = tools.logged_hours(first.isoformat(), last.isoformat(), person=person,
                                     project=prj.name if prj else None, group_by="person" if prj else "project",
                                     task=intent.task)
@@ -691,7 +693,7 @@ class ChatAllocationAgent:
     def _pm_idle(self, store, teams, email, user, intent, ctx) -> str:
         from database.repositories.timesheet_repo import TimesheetRepository
         people, label = self._pm_people(store, user, intent, ctx)
-        first, last, when = pmc.period_dates(intent.period or "last_week", self.today)
+        first, last, when = pmc.intent_dates(intent, self.today, "last_week")
         session = next(get_db_session())
         try:
             rows = TimesheetRepository(session).get_user_project_day_totals(first, last)
@@ -704,7 +706,7 @@ class ChatAllocationAgent:
         from database.repositories.timesheet_repo import TimesheetRepository
         from utils.date_utils import is_floater_holiday, is_holiday, is_weekend
         people, label = self._pm_people(store, user, intent, ctx)
-        first, last, when = pmc.period_dates(intent.period or "last_week", self.today)
+        first, last, when = pmc.intent_dates(intent, self.today, "last_week")
         last = min(last, self.today - timedelta(days=1))
         days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
         days = [d for d in days if not is_weekend(d) and not is_holiday(d)]

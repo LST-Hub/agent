@@ -53,6 +53,14 @@ def period_dates(period: Optional[str], today: date) -> Tuple[date, date, str]:
     return monday, today, "this week"
 
 
+def intent_dates(intent, today: date, default: Optional[str] = None) -> Tuple[date, date, str]:
+    """(first day, last day, label): the dates named in the message, else its period, else the default."""
+    if getattr(intent, "start_date", None):
+        first, last = intent.start_date, intent.end_date or intent.start_date
+        return first, last, ("on" if first == last else "between") + " the dates asked"
+    return period_dates(intent.period or default, today)
+
+
 @dataclass
 class TeamDay:
     planned: List[Tuple[str, List[str]]] = field(default_factory=list)   # (person, ["Protecta 4 h (TaskSprint)"])

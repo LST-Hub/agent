@@ -17,6 +17,7 @@ Project managers (see pm_commands):
 
 import json
 from dataclasses import dataclass, field
+from datetime import date
 from typing import List, Optional, Sequence
 
 PM_INTENTS = ("team_today", "not_posted", "remind", "done", "project_health", "logged_hours", "idle_hours",
@@ -63,6 +64,11 @@ Fields (null / empty when not written):
 - everyone_not_posted: true for "remind everyone who hasn't posted" and similar.
 - period: for logged_hours, idle_hours and missing_timesheet, one of today, yesterday, this_week, last_week,
   this_month, last_month. For a follow-up that names no period, use the period of the earlier question.
+- start_date, end_date (YYYY-MM-DD): only when the message names other dates than those periods, using TODAY:
+  "1st week of this month" = the 1st to the 7th of this month; "2nd week of November" = 8th to 14th;
+  "1 to 15 Nov" / "between 3 and 10 Nov" = those days; "on 12 Nov" = start and end the same day;
+  "first half of the month" = 1st to 15th. Then period is null. Otherwise both null.
+  A follow-up that names no dates keeps the dates of the earlier question.
 Messages may mix English with Hindi or Marathi."""
 
 SCHEMA = {
@@ -74,8 +80,10 @@ SCHEMA = {
         "people": {"type": "array", "items": {"type": "string"}},
         "everyone_not_posted": {"type": "boolean"},
         "period": {"anyOf": [{"type": "string", "enum": list(PERIODS)}, {"type": "null"}]},
+        "start_date": {"type": ["string", "null"]},
+        "end_date": {"type": ["string", "null"]},
     },
-    "required": ["intent", "project", "task", "people", "everyone_not_posted", "period"],
+    "required": ["intent", "project", "task", "people", "everyone_not_posted", "period", "start_date", "end_date"],
     "additionalProperties": False,
 }
 
@@ -88,24 +96,40 @@ class Intent:
     people: List[str] = field(default_factory=list)
     everyone_not_posted: bool = False
     period: Optional[str] = None
+    start_date: Optional[date] = None      # dates named in the message (instead of a period)
+    end_date: Optional[date] = None
 
 
-def build_prompt(text: str, context: Sequence = (), role: str = "employee") -> str:
+def _iso(value) -> Optional[date]:
+    try:
+        return date.fromisoformat(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def build_prompt(text: str, context: Sequence = (), role: str = "employee", today: Optional[date] = None) -> str:
     lines = [f"{m.sender}: {m.text[:500]}" for m in list(context)[-CONTEXT_MESSAGES:]]
     earlier = ("EARLIER MESSAGES (context only):\n" + "\n".join(lines) + "\n\n") if lines else ""
     who = ("SENDER: a project manager (team commands are likely).\n\n" if role in ("pm", "manager")
            else "SENDER: an employee (not a project manager).\n\n")
-    return f"{who}{earlier}LAST MESSAGE (classify this one):\n{text[:2000]}"
+    when = f"TODAY: {today.isoformat()} ({today:%A})\n" if today else ""
+    return f"{when}{who}{earlier}LAST MESSAGE (classify this one):\n{text[:2000]}"
 
 
 def parse_intent(data: dict) -> Intent:
     intent = data.get("intent") if data.get("intent") in INTENTS else "other"
+    first, last = _iso(data.get("start_date")), _iso(data.get("end_date"))
+    if first and not last:
+        last = first
+    if not first or last < first:
+        first = last = None
     return Intent(intent,
                   (data.get("project") or "").strip() or None,
                   (data.get("task") or "").strip() or None,
                   [p.strip() for p in (data.get("people") or []) if p and p.strip()],
                   bool(data.get("everyone_not_posted")),
-                  data.get("period") if data.get("period") in PERIODS else None)
+                  None if first else (data.get("period") if data.get("period") in PERIODS else None),
+                  first, last)
 
 
 class OpenAIIntentClassifier:
@@ -117,12 +141,12 @@ class OpenAIIntentClassifier:
             client = OpenAI(api_key=api_key)
         self.client, self.model = client, model
 
-    def classify(self, text: str, context: Sequence = (), role: str = "employee") -> Intent:
+    def classify(self, text: str, context: Sequence = (), role: str = "employee", today: Optional[date] = None) -> Intent:
         response = self.client.chat.completions.create(
             model=self.model,
             temperature=0,
             messages=[{"role": "system", "content": SYSTEM_PROMPT},
-                      {"role": "user", "content": build_prompt(text, context, role)}],
+                      {"role": "user", "content": build_prompt(text, context, role, today)}],
             response_format={"type": "json_schema",
                              "json_schema": {"name": "intent", "strict": True, "schema": SCHEMA}},
         )
