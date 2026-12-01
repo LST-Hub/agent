@@ -135,6 +135,12 @@ class AppSettings:
 
     # Management in the Agent chat: PM commands over all projects (user IDs); PMs see only their own projects
     chat_manager_ids: str = field(default_factory=lambda: os.getenv("CHAT_MANAGER_IDS", ""))
+    # Who gets the weekly project status draft (weekly-status); empty = PM_EMAIL
+    weekly_status_to: str = field(default_factory=lambda: os.getenv("WEEKLY_STATUS_TO", ""))
+
+    def get_weekly_status_to(self) -> List[str]:
+        emails = [e.strip() for e in self.weekly_status_to.split(",") if e.strip()]
+        return emails or self.get_pm_email()
 
     def get_chat_manager_ids(self) -> List[int]:
         return self._parse_id_list(self.chat_manager_ids)

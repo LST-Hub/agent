@@ -63,6 +63,8 @@ class ProjectRepository(BaseRepository[Project]):
         query = text("""
             SELECT p.id, p.name, p.active, p.billable, pm.name AS pmName,
                    (SELECT s.name FROM Status s WHERE s.id = p.statusId AND s.workspaceId = 3 LIMIT 1) AS statusName,
+                   (SELECT pt.name FROM ProjectType pt WHERE pt.id = p.projectTypeId AND pt.workspaceId = 3
+                    LIMIT 1) AS projectType,
                    p.startDate, p.estimatedTime, p.estimatedEndDate, p.actualEndDate, p.createdAt,
                    (SELECT SUM(t.duration) FROM Timesheet t
                     WHERE t.workspaceId = 3 AND t.projectId = p.id AND t.rejected = 0) AS loggedSeconds,

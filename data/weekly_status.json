@@ -1,0 +1,5 @@
+{
+  "_help": "Weekly project status report: client projects are picked automatically (billable or a client project type). 'include' adds internal projects; 'exclude' drops projects. Exact TaskSprint names.",
+  "include": ["LST NetSuite Data Archival Solution", "LSTDrive"],
+  "exclude": []
+}

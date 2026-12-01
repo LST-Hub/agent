@@ -62,6 +62,8 @@ Check it with `docker logs --tail 50 <name>`, then remove it with `docker rm -f 
 5 6 * * 1-5    cd /opt/agent && /usr/bin/docker compose run --rm agent project-health   >> /var/log/agent.log 2>&1
 30 6 * * 1-5   cd /opt/agent && /usr/bin/docker compose run --rm agent followups        >> /var/log/agent.log 2>&1
 35 6 * * 1-5   cd /opt/agent && /usr/bin/docker compose run --rm agent forecast         >> /var/log/agent.log 2>&1
+# IST Fri 18:30 weekly project status draft (Excel to WEEKLY_STATUS_TO, default PM_EMAIL)
+0 13 * * 5     cd /opt/agent && /usr/bin/docker compose run --rm agent weekly-status    >> /var/log/agent.log 2>&1
 # IST 02:00 agent-db backup
 30 20 * * *    cd /opt/agent && /usr/bin/docker compose exec -T agent-db pg_dump -U ops_agent ops_agent | gzip > /opt/agent/backups/agent-db-$(date +\%F).sql.gz
 ```

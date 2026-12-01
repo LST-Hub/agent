@@ -228,3 +228,8 @@ teams_plan_check_*.html
 
 # Report previews written by docker compose runs (REPORT_DIR)
 out/
+
+# Weekly project status report: generated drafts and the manual sheets
+Weekly_Project_Status_Report*.xlsx
+Weekly_Project_Status_Report*.csv
+weekly_status_*.html

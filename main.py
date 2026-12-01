@@ -205,6 +205,12 @@ def main():
             else:
                 logger.info("Running Chat Allocation Agent...")
                 ChatAllocationAgent(dry_run="--dry-run" in sys.argv).run()
+        elif command == "weekly-status":
+            from datetime import date as _date
+            from agents.weekly_status_agent import WeeklyStatusAgent
+            start = (_date.fromisoformat(sys.argv[sys.argv.index("--week-start") + 1])
+                     if "--week-start" in sys.argv else None)
+            WeeklyStatusAgent(dry_run="--dry-run" in sys.argv, week_start=start).run()
         elif command == "tasksprint-check":
             from agents.chat_allocation_agent import tasksprint_check
             tasksprint_check(int(sys.argv[sys.argv.index("--user") + 1]) if "--user" in sys.argv else None)
@@ -215,7 +221,7 @@ def main():
             print_tree(".")
         else:
             print(f"Unknown command: {command}")
-            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, teams-signin, teams-signout, chat-allocations, tasksprint-check, monday-summary, tree")
+            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, teams-signin, teams-signout, chat-allocations, tasksprint-check, weekly-status, monday-summary, tree")
             sys.exit(1)
     except Exception as e:
         logger.error(f"Error executing {command} agent: {e}", exc_info=True)

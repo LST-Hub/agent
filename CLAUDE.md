@@ -17,6 +17,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
 | `teams-plan-check [--dry-run] [--dm-to EMAIL]` | 11:00 check: who has not posted today's plan; Teams reminders; summary email |
 | `teams-signin [--status] [--send-only]`, `teams-signout` | Account the Teams reminders are sent from (device code sign-in; asks for Chat.Read too) |
 | `chat-allocations [--dry-run \| --watch]` | Plans posted in 1:1 chats with the agent (`CHAT_ALLOCATION_USERS` only): answers what it read, saves to TaskSprint (API) only after the person replies yes (no = drop, new plan = replace); asks the PM (Teams, test mode applies) when the person is not on the project/task or the task does not exist; "my tasks" lists exact names; other messages get AI answers written from facts. PMs (PM of an active project; `CHAT_MANAGER_IDS` = all projects) can ask anything about hours, descriptions, idle time, timesheet gaps, plans, allocations, projects (estimate, dates, members, tasks), people and the forecast in their own words; every message from them goes there except their own plan, my tasks, remind, done: the AI picks read-only lookups and the code limits them to the PM's projects and members (`services/pm_assistant.py`); remind and done stay fixed commands (`services/pm_commands.py`, also the fallback when OpenAI fails). Runs as the `chat` service (`docker-compose.chat.yml`, every 10 s) |
+| `weekly-status [--dry-run] [--week-start YYYY-MM-DD]` | Weekly Project Status Report draft (the sheet PMs send to management) as Excel to `WEEKLY_STATUS_TO`: TaskSprint fills PM, type, status, hours booked, approved billable hours, approval state, upcoming task end dates and data checks; AI drafts Weekly Report / Deliverables / Blockers from the week's descriptions (marked "Draft:"). Projects: client projects + `data/weekly_status.json` include / exclude. Fridays |
 | `tasksprint-check [--user ID]` | Log in to the TaskSprint API as the agent account (user 116) and list today's allocations; read only |
 | `daily [--dry-run] [--dm-to EMAIL]` | 10:00 missing/incomplete timesheet reminders; `TIMESHEET_REMINDER_CHANNEL` email, teams or both |
 | `weekly`, `weekly-report`, `weekly-billable-report`, `monday-summary` | Older weekly reminders and Excel reports (SharePoint upload) |
@@ -82,11 +83,13 @@ Teams login) lives in its own PostgreSQL `agent-db`.
   - `CHAT_MANAGER_IDS`: management in the Agent chat: PM commands over all projects (PMs see only their own).
   - `CHAT_PM_TEST_RECIPIENT`: test mode for those PM messages only (wins over `TEAMS_DM_TEST_RECIPIENT`).
   - `FOLLOWUP_IGNORE_PM_IDS`.
+  - `WEEKLY_STATUS_TO`: who gets the weekly status draft (empty = `PM_EMAIL`).
   - `PM_EMAIL`: summary report recipients.
   - Test recipients and email transport settings (`EMAIL_TRANSPORT` smtp|graph, `GRAPH_SENDER_MAILBOX`).
 - `data/teams_aliases.json`: Teams chat spelling -> exact TaskSprint person or project name.
 - `data/holidays.json`: company holidays, plus floaters `{"type": "floater", "employee_ids": [..]}`.
 - `data/employee_skills.json`: skills and roles for the forecast.
+- `data/weekly_status.json`: internal projects to include in (or projects to exclude from) the weekly status report.
 - The VPS has its own `.env` and its own data files (from git). A local change needs a commit + `git pull` on the VPS,
   or the same `.env` edit there.
 
