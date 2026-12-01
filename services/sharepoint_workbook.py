@@ -82,6 +82,7 @@ class WorkbookClient:
         self.base: Optional[str] = None
         self.web_url = ""
         self.name = ""
+        self.latest_tab: Optional[str] = None
 
     def _call(self, method: str, path: str, **kw):
         if self._token is None:
@@ -124,16 +125,23 @@ class WorkbookClient:
             except WorkbookError:
                 continue
             if any(normalize(x) == "project name" for x in h):
+                self.latest_tab = name
                 return h
         return []
 
     def add_tab(self, name: str, columns: Sequence[str], rows: Sequence[Sequence], widths=None) -> str:
         """Create tab `name` with a header row and the rows. Returns 'added' or 'exists' (then nothing is changed)."""
         name = tab_name(name)
-        if name in self.sheets():
+        existing = self.sheets()
+        if name in existing:
             return "exists"
         self._call("POST", f"{self.base}/worksheets/add", json={"name": name})
         sheet = self._sheet(name)
+        if self.latest_tab in existing:      # right after the newest week, not after summary tabs at the end
+            try:
+                self._call("PATCH", sheet, json={"position": existing.index(self.latest_tab) + 1})
+            except WorkbookError as exc:
+                logger.warning(f"Tab left at the end of the workbook: {exc}")
         last = col_letter(len(columns))
         values = [list(columns)] + [["" if v is None else v for v in r] for r in rows]
         self._call("PATCH", f"{sheet}/range(address='A1:{last}{len(values)}')", json={"values": values})

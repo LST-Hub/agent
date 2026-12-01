@@ -55,7 +55,7 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(sw.align_to_headers(ws.COLUMNS, []), ws.COLUMNS)
 
     def test_adds_a_tab_once_and_never_overwrites(self):
-        fake = FakeGraph({"12 Oct - 16 Oct": THEIR_HEADERS, "16Nov - 20Nov": THEIR_HEADERS})
+        fake = FakeGraph({"12 Oct - 16 Oct": THEIR_HEADERS, "16Nov - 20Nov": THEIR_HEADERS, "Hours Summary": ["Name"]})
         book = sw.WorkbookClient("https://sp/link", lambda: "TOKEN", http=fake).open()
         self.assertEqual(book.latest_headers(), THEIR_HEADERS)
         self.assertEqual(book.add_tab("16Nov - 20Nov", ["A"], [["x"]]), "exists")
@@ -65,8 +65,10 @@ class WorkbookTests(unittest.TestCase):
         writes = [c for c in fake.calls if c[0] in ("POST", "PATCH")]
         self.assertEqual(writes[0], ("POST", sw.GRAPH + "/drives/DRIVE/items/ITEM/workbook/worksheets/add",
                                      {"name": "23Nov - 27Nov"}))
-        self.assertIn("range(address='A1:B3')", writes[1][1])
-        self.assertEqual(writes[1][2], {"values": [["Project Name", "Hours"], ["Flatirons", 1.5], ["X", ""]]})
+        self.assertTrue(writes[1][1].endswith("/worksheets/23Nov%20-%2027Nov"))
+        self.assertEqual(writes[1][2], {"position": 2})                 # after "16Nov - 20Nov", before summaries
+        self.assertIn("range(address='A1:B3')", writes[2][1])
+        self.assertEqual(writes[2][2], {"values": [["Project Name", "Hours"], ["Flatirons", 1.5], ["X", ""]]})
 
     def test_graph_errors_are_readable(self):
         http = SimpleNamespace(request=lambda *a, **k: SimpleNamespace(status_code=403, content=b"", json=dict))
@@ -97,7 +99,7 @@ class AgentWorkbookTests(unittest.TestCase):
         self.assertIn("23Nov - 27Nov", fake.sheets)
         self.assertIn("new tab <b>23Nov - 27Nov</b>", mail["body"])
         self.assertIsNone(mail["attachments"])
-        values = [c for c in fake.calls if c[0] == "PATCH"][0][2]["values"]
+        values = [c for c in fake.calls if c[0] == "PATCH" and "range(" in c[1]][0][2]["values"]
         self.assertEqual(values[0][7], "All Hours Approved/Rejected in TaskSprint?")   # their column order
         self.assertEqual(values[1][0], "Flatirons")
 
