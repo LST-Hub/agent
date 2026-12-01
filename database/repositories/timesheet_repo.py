@@ -161,6 +161,41 @@ class TimesheetRepository(BaseRepository[Timesheet]):
         result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
         return [dict(row._mapping) for row in result]
 
+    def get_entries(self, start_date: date, end_date: date, user_ids: Optional[List[int]] = None,
+                    project_ids: Optional[List[int]] = None, limit: int = 1000) -> List[dict]:
+        """
+        Single timesheet entries with their description (rejected excluded), oldest first, for some people
+        and/or projects.
+        """
+        from sqlalchemy import bindparam
+        where, params = "", {"start_date": start_date, "end_date": end_date, "limit": int(limit)}
+        if user_ids:
+            where += " AND t.createdById IN :user_ids"
+            params["user_ids"] = list(user_ids)
+        if project_ids:
+            where += " AND t.projectId IN :project_ids"
+            params["project_ids"] = list(project_ids)
+        query = text(f"""
+            SELECT t.createdById AS userId, u.name AS userName, t.projectId,
+                   COALESCE(p.name, 'Idle') AS projectName, k.name AS taskName, t.date,
+                   t.duration AS seconds, t.description, t.status
+            FROM Timesheet t
+            INNER JOIN User u ON u.id = t.createdById AND u.workspaceId = 3 AND u.active = 1
+            LEFT JOIN Project p ON p.id = t.projectId AND p.workspaceId = 3
+            LEFT JOIN Task k ON k.id = t.taskId AND k.workspaceId = 3
+            WHERE t.workspaceId = 3
+            AND t.rejected = 0
+            AND t.date >= :start_date AND t.date <= :end_date{where}
+            ORDER BY t.date, t.id
+            LIMIT :limit
+        """)
+        if user_ids:
+            query = query.bindparams(bindparam("user_ids", expanding=True))
+        if project_ids:
+            query = query.bindparams(bindparam("project_ids", expanding=True))
+        result = self.session.execute(query, params).fetchall()
+        return [dict(row._mapping) for row in result]
+
     def get_user_day_submitted_totals(self, start_date: date, end_date: date) -> List[dict]:
         """
         Logged seconds per active user and date, with the part still in Draft (rejected excluded).

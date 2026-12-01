@@ -298,6 +298,9 @@ REMIND_ALL_WORDS = ("everyone", "all", "pending", "missing", "everybody", "who h
 TIMESHEET_GAP_WORDS = ("not filled", "haven t filled", "havent filled", "hasn t filled", "hasnt filled",
                        "didn t fill", "didnt fill", "not fill", "missing", "pending", "incomplete", "not submitted",
                        "not complete", "who hasn t", "who haven t", "who didn t", "who has not", "who have not")
+WORK_ASK_WORDS = ("description", "descriptions", "descrption", "discription", "what he did", "what she did",
+                  "what did he", "what did she", "what they did", "worked on", "summar", "what was he doing",
+                  "what was she doing", "did the learning", "logged hours", "logget hours", "hours logged")
 IDLE_ASK_WORDS = ("who", "how", "many", "much", "per", "person", "show", "give", "list", "report", "which", "whose",
                   "everyone", "team", "was", "were")
 DONE_WORDS = {"done", "its done", "it s done", "added", "assigned", "done added", "added him", "added her",
@@ -314,6 +317,9 @@ def keyword_intent(text: str, is_pm: bool):
     words = key.split()
     if is_pm and ("timesheet" in key or "timsheet" in key) and any(w in key for w in TIMESHEET_GAP_WORDS):
         return Intent("missing_timesheet", period=period)
+    # "get the descriptions Rohan added", "what did he do", "summarise it": a data question, not "add me to a task"
+    if is_pm and any(w in key for w in WORK_ASK_WORDS):
+        return Intent("logged_hours", period=period)
     # "idle hours last week" / "who was idle"; not a plan line such as "Idle - Idle - 2h" or "idle 2 h today"
     if is_pm and "idle" in words and (any(w in words for w in IDLE_ASK_WORDS) or period not in (None, "today")):
         return Intent("idle_hours", period=period)

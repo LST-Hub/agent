@@ -90,6 +90,32 @@ class PmDataTests(unittest.TestCase):
         r = self.data().hours("2026-11-01", "2026-11-30", projects=["Idle"])
         self.assertEqual(r["groups"], [{"person": "Sanket Lokhande", "hours": 2.0}])
 
+    def test_timesheet_entries_with_descriptions(self):
+        from database.repositories.timesheet_repo import TimesheetRepository
+        entries = [dict(r, description=f"note {i}", status="Approved") for i, r in enumerate(TASK_ROWS)]
+        calls = []
+
+        def get_entries(s, a, b, user_ids=None, project_ids=None, limit=0):
+            calls.append((user_ids, project_ids))
+            return [r for r in entries if (not user_ids or r["userId"] in user_ids)
+                    and (not project_ids or r["projectId"] in project_ids)]
+        with mock.patch.object(TimesheetRepository, "get_entries", get_entries):
+            r = self.data().timesheet_entries("2026-11-01", "2026-11-30", people=["Sanket Lokhande"])
+            self.assertEqual([(e["project"], e["description"]) for e in r["entries"]],
+                             [("Project Waypoint - Opportunity Portal", "note 0"),
+                              ("Project Waypoint - Opportunity Portal", "note 1"),
+                              ("Project Waypoint - Opportunity Portal", "note 2"), ("Idle", "note 4")])
+            self.assertIn("1 entries on other PMs' projects", r["not_shown"])      # CEMCO: no description
+            self.assertNotIn("CEMCO", json.dumps(r["entries"]))
+            one = self.data().timesheet_entries("2026-11-01", "2026-11-30", people=["Sanket Lokhande"],
+                                                tasks=["follow up"])
+            self.assertEqual([e["description"] for e in one["entries"]], ["note 2"])
+            everything = self.data(manager=True).timesheet_entries("2026-11-01", "2026-11-30",
+                                                                   people=["Sanket Lokhande"])
+            self.assertIn("CEMCO", [e["project"] for e in everything["entries"]])
+            self.assertIn("Name a person or a project",
+                          self.data().call("timesheet_entries", {"start_date": "2026-11-01"})["error"])
+
     def test_similar_project_names_are_reported_not_counted(self):
         r = self.data().hours("2026-08-01", "2026-11-30", people=["Vasanth"], projects=["TrueCore"])
         self.assertEqual(r["total_hours"], 0)
@@ -190,6 +216,10 @@ class AssistantLoopTests(unittest.TestCase):
         self.assertEqual(pa.text_html("Total **5 h**\n- A: 3 h\n- B: 2 h\nThat is all."),
                          "<p>Total <b>5 h</b></p><ul><li>A: 3 h</li><li>B: 2 h</li></ul><p>That is all.</p>")
         self.assertIn("could not find", pa.text_html(""))
+        self.assertEqual(pa.text_html("Hi Sachin,\nHi Sachin,\nRohan logged **50 h**."),
+                         "<p>Rohan logged <b>50 h</b>.</p>")
+        self.assertEqual(pa.text_html("Hi Sachin, Rohan logged 50 h."), "<p>Rohan logged 50 h.</p>")
+        self.assertEqual(pa.text_html("Highlights: 5 h"), "<p>Highlights: 5 h</p>")
 
 
 if __name__ == "__main__":

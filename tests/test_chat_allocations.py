@@ -697,6 +697,14 @@ class PmCommandTests(unittest.TestCase):
         self.assertEqual(period_from_text("idle hours of vasanth for last work week"), "last_week")
         self.assertEqual(period_from_text("for sachin"), None)
 
+    def test_questions_about_someones_work_are_not_requests(self):
+        from services.pm_commands import keyword_intent
+        for text in ("get the description he added for ai ml traning", "in LST-training what he did?",
+                     "okay can you summaries it and tell me on what topic", "rohans last month logget hours"):
+            self.assertEqual(keyword_intent(text, True).intent, "logged_hours", text)
+            self.assertIsNone(keyword_intent(text, False), text)       # employees: the AI decides
+        self.assertIsNone(keyword_intent("add me to Archival - Data Validation", True))
+
     def test_follow_up_keeps_the_period(self):
         intents = FakeIntents({"hours of Mayur last week": Intent("logged_hours", people=["Mayur"], period="last_week"),
                                "for poonam": Intent("logged_hours", people=["Poonam"])})

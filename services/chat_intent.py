@@ -38,7 +38,8 @@ intent:
   asked "how many hours?" and the employee wrote "2hr"; the agent asked "which task?" and the employee named one).
 - "request": the employee asks to be added to a project or a task, or wants a new task created for them
   (e.g. "add this new task to me", "add me to archival data validation test", "I need access to Protecta").
-  This is not a plan, even when it names a project and task.
+  This is not a plan, even when it names a project and task. Only when the sender wants THEMSELVES added; asking
+  about someone else's tasks, hours or descriptions is logged_hours.
 - "my_tasks": wants to see their own projects or tasks in TaskSprint ("which tasks do I have?", "show my projects").
 - "team_today": a PM wants today's plans of their team ("team today", "what is my team working on", "team plans").
 - "not_posted": who has not posted today's work PLAN ("who hasn't posted", "pending plans", "who is missing").
@@ -51,7 +52,8 @@ intent:
   "send reminder to pending people").
 - "done": a PM says they have made the change the agent asked for ("done", "added him", "I have assigned the task").
 - "project_health": delivery risks / status of projects ("project health", "how is Protecta doing", "any risks").
-- "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month").
+- "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month"),
+  and what people did: timesheet descriptions, "what did Rohan do in LST-Training", "summarise his work".
   A short follow-up to an earlier hours / idle / timesheet question ("for sachin", "and Vasanth?") keeps that
   earlier question's intent.
 - "question": asks how to post a plan, what the agent does, why something was not saved.

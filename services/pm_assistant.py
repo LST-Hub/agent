@@ -8,6 +8,7 @@ and enforces what the asker may see; the AI then writes the answer from the numb
 Lookups (all read-only, at most MAX_DAYS days):
   hours           - logged hours, any mix of people / projects / tasks / dates, grouped by person, project, task,
                     day or week (Idle included)
+  timesheet_entries - single entries with their descriptions (what someone did)
   timesheet_gaps  - per working day: nothing logged, only Draft, or under 8 h
   plans           - who has a plan for a day (TaskSprint allocation, Teams group, Agent chat) and who has not
   project_health  - delivery risks and data issues
@@ -37,6 +38,9 @@ MAX_ROUNDS = 5
 CONTEXT_MESSAGES = 8
 OTHER = "Other projects"
 GROUPS = ("person", "project", "task", "day", "week")
+MAX_ENTRIES = 150
+DESCRIPTION_CHARS = 400
+GREETING = re.compile(r"^\s*(hi|hello|hey|dear|good (morning|afternoon|evening))\b[^,.!?\n]{0,40}[,!.]\s*", re.I)   # "Hi Sachin," at the start of the answer
 
 _DATES = {"start_date": {"type": "string", "description": "YYYY-MM-DD"},
           "end_date": {"type": "string", "description": "YYYY-MM-DD (inclusive)"}}
@@ -56,6 +60,17 @@ TOOLS = [
             "tasks": {**_NAMES, "description": "task names, e.g. ['FS-Development']"},
             "group_by": {"type": "array", "items": {"type": "string", "enum": list(GROUPS)},
                          "description": "e.g. ['person'] or ['person', 'project']; default ['person']"},
+        }, "required": ["start_date", "end_date"]}}},
+    {"type": "function", "function": {
+        "name": "timesheet_entries",
+        "description": "Single timesheet entries with the description the person wrote (date, project, task, hours, "
+                       "description, status). Use it for what someone did / worked on / learned, their descriptions, "
+                       "or to summarise their work. Name at least one person or project.",
+        "parameters": {"type": "object", "properties": {
+            **_DATES,
+            "people": {**_NAMES, "description": "person names"},
+            "projects": {**_NAMES, "description": "project names"},
+            "tasks": {**_NAMES, "description": "task names"},
         }, "required": ["start_date", "end_date"]}}},
     {"type": "function", "function": {
         "name": "timesheet_gaps",
@@ -243,6 +258,48 @@ class PmData:
             result["scope"] = f"time on other projects than the asker's shows as '{OTHER}'"
         return result
 
+    def timesheet_entries(self, start_date=None, end_date=None, people=None, projects=None, tasks=None) -> Dict:
+        """Entries with descriptions. A PM gets entries on their own projects and their members' Idle entries."""
+        from database.repositories.timesheet_repo import TimesheetRepository
+        first, last = self._dates(start_date, end_date)
+        who, which = self._people(people), self._projects(projects)
+        if not who and not which:
+            raise ValueError("Name a person or a project for timesheet descriptions.")
+        tasks = [t for t in (tasks or []) if t and t.strip()]
+        session = self._session_factory()
+        try:
+            rows = TimesheetRepository(session).get_entries(first, last, user_ids=sorted(who) if who else None,
+                                                            project_ids=sorted(which) if which else None,
+                                                            limit=MAX_ENTRIES * 4)
+        finally:
+            session.close()
+        visible = self.visible_people()
+        entries, hidden, total = [], 0, 0
+        for r in rows:
+            uid, pid, project = r["userId"], r.get("projectId"), r.get("projectName") or "Idle"
+            if uid not in self._users:
+                continue
+            if tasks and not any(normalize(t) in normalize(r.get("taskName") or "") for t in tasks):
+                continue
+            if not self.manager and pid not in self.managed and not (pmc.is_idle(project) and uid in visible):
+                hidden += 1                                     # other PMs' projects: no details
+                continue
+            total += int(r["seconds"] or 0)
+            if len(entries) < MAX_ENTRIES:
+                entries.append({"date": pmc._day(r["date"]).isoformat(), "person": r.get("userName"),
+                                "project": project, "task": r.get("taskName") or "(no task)",
+                                "hours": round(int(r["seconds"] or 0) / 3600, 2), "status": r.get("status"),
+                                "description": (r.get("description") or "").strip()[:DESCRIPTION_CHARS]})
+        result = {"from": first.isoformat(), "to": last.isoformat(),
+                  "filters": {"people": list(who.values()) if who else "all visible",
+                              "projects": list(which.values()) if which else "all visible", "tasks": tasks or "all"},
+                  "entries_count": len(entries), "total_hours": round(total / 3600, 2), "entries": entries}
+        if len(entries) == MAX_ENTRIES:
+            result["note"] = f"only the first {MAX_ENTRIES} entries are listed; ask for fewer dates for the rest"
+        if hidden:
+            result["not_shown"] = f"{hidden} entries on other PMs' projects (descriptions not shown)"
+        return result
+
     def timesheet_gaps(self, start_date=None, end_date=None, people=None) -> Dict:
         from database.repositories.timesheet_repo import TimesheetRepository
         from utils.date_utils import is_floater_holiday, is_holiday, is_weekend
@@ -311,7 +368,8 @@ class PmData:
 
     def call(self, name: str, args: Dict) -> Dict:
         """Run one lookup; a problem the asker can fix (unknown name, bad dates) comes back as {"error": ...}."""
-        fn = {"hours": self.hours, "timesheet_gaps": self.timesheet_gaps, "plans": self.plans,
+        fn = {"hours": self.hours, "timesheet_entries": self.timesheet_entries,
+              "timesheet_gaps": self.timesheet_gaps, "plans": self.plans,
               "project_health": self.project_health}.get(name)
         if fn is None:
             return {"error": f"unknown lookup {name}"}
@@ -331,6 +389,9 @@ Which lookup:
 - not filled / missing / incomplete / pending timesheets: timesheet_gaps.
 - who has posted / not posted today's plan, team plans: plans.
 - risks, status, health of projects: project_health.
+- what someone did / worked on / learned, timesheet descriptions, "summarise their work": timesheet_entries; then
+  quote or summarise the descriptions (group similar ones, give topics and hours). Never say what someone did
+  without reading their descriptions. When listing entries, start each line with its date (DD-MM) and hours.
 - any other hours question: hours, with the people, projects, tasks and dates the question names.
 Pass names exactly as written in the message (first names are fine): never add, complete or guess letters.
 Answer only what was asked; do not add other lookups' results.
@@ -390,7 +451,14 @@ def text_html(text: str) -> str:
     def inline(s: str) -> str:
         return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(s, quote=False))
     out, items = [], []
-    for line in (text or "").strip().splitlines():
+    lines = (text or "").strip().splitlines()
+    while lines and GREETING.match(lines[0]):          # the agent adds its own "Hi <name>,"
+        rest = GREETING.sub("", lines[0], count=1).strip()
+        if rest:
+            lines[0] = rest
+            break
+        lines.pop(0)
+    for line in lines:
         bullet = re.match(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)", line)
         if bullet:
             items.append(f"<li>{inline(bullet.group(1).strip())}</li>")
