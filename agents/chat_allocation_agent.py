@@ -37,15 +37,13 @@ from database.repositories.projectuser_repo import ProjectUserRepository
 from database.repositories.task_repo import TaskRepository
 from database.repositories.user_repo import UserRepository
 from services.allocation_extraction import OpenAIAllocationExtractor
-from services.allocation_matching import NameMatcher, load_aliases
+from services.allocation_matching import NameMatcher, load_aliases, normalize
 from services.chat_allocations import (
     ADD_TO_PROJECT, CANCELLED_HTML, GREETING_HTML, HELP_HTML, NOTHING_WAITING_HTML, THANKS_HTML, AllocationRow,
     ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
     pick_task, pm_message_html, reply_html, requested_html, rows_from_json, rows_to_json,
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
-# PM questions answered by the AI with read-only lookups (pm_assistant); remind and done stay fixed commands
-ASK_INTENTS = ("team_today", "not_posted", "project_health", "logged_hours", "idle_hours", "missing_timesheet")
 from services import pm_commands as pmc
 
 NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
@@ -296,8 +294,7 @@ class ChatAllocationAgent:
                 buffer.append(m)
                 continue
             flush()
-            if ctx["managed"] and self._assistant is not False and (
-                    intent.intent in ASK_INTENTS or intent.intent in ("question", "other")):
+            if ctx["managed"] and self._assistant is not False and self._for_assistant(intent, m.text):
                 parts.append(self._pm_ask(store, teams, email, user, m, intent, ctx, before(m)))
             elif intent.intent in PM_INTENTS:
                 parts.append(self._pm_command(store, teams, email, user, m, intent, ctx))
@@ -513,6 +510,18 @@ class ChatAllocationAgent:
         return part
 
     # ------------------------------------------------------------ PM commands
+
+    @staticmethod
+    def _for_assistant(intent: Intent, text: str) -> bool:
+        """For a PM / management: every message goes to the assistant, except their own plan ("plan" is handled
+        before this), "my tasks", the actions remind / done, short greetings and thanks, and asking to be added
+        THEMSELVES to a project or task. So a misread question still reaches the lookups."""
+        if intent.intent in ("my_tasks", "remind", "done", "greeting", "thanks"):
+            return False
+        if intent.intent == "request":
+            words = set(normalize(text).split())
+            return not (words & {"me", "myself", "mine"})
+        return True
 
     def _get_assistant(self):
         if self._assistant is None:

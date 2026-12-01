@@ -69,6 +69,23 @@ class TaskRepository(BaseRepository[Task]):
         result = self.session.execute(query).fetchall()
         return [dict(row._mapping) for row in result]
 
+    def get_project_tasks(self, project_ids: List[int]) -> List[dict]:
+        """Tasks of some projects with estimate (raw unit), end dates, logged seconds and who is on them."""
+        if not project_ids:
+            return []
+        query = text("""
+            SELECT k.id, k.name, k.projectId, k.active, k.estimatedTime, k.estimatedEndDate, k.actualEndDate,
+                   (SELECT SUM(t.duration) FROM Timesheet t
+                    WHERE t.workspaceId = 3 AND t.taskId = k.id AND t.rejected = 0) AS loggedSeconds,
+                   (SELECT GROUP_CONCAT(u.name ORDER BY u.name SEPARATOR ', ') FROM TaskUser tu
+                    JOIN User u ON u.id = tu.userId AND u.workspaceId = 3
+                    WHERE tu.workspaceId = 3 AND tu.taskId = k.id) AS assignees
+            FROM Task k
+            WHERE k.workspaceId = 3 AND k.projectId IN :ids
+            ORDER BY k.projectId, k.name
+        """).bindparams(bindparam("ids", expanding=True))
+        return [dict(row._mapping) for row in self.session.execute(query, {"ids": list(project_ids)}).fetchall()]
+
     def get_active_tasks_in_projects(self, project_ids: List[int], user_id: int) -> List[dict]:
         """Active tasks of the given projects; `assigned` is 1 when the person is on the task (TaskUser)."""
         if not project_ids:

@@ -787,16 +787,21 @@ class PmCommandTests(unittest.TestCase):
         self.assertIn(("p1", "pm_question"), AgentTests.statuses(self.store))
         self.say("how many people worked on Protecta and for how long?", Intent("question"), assistant=a)
         self.assertEqual(len(a.asked), 2)                    # any question from a PM
+        self.say("get the description he added for ai ml traning", Intent("request"), assistant=a)
+        self.assertEqual(len(a.asked), 3)                    # misread as a request, still a question
+        self.say("anything odd in the data?", Intent("other"), assistant=a)
+        self.assertEqual(len(a.asked), 4)
         # actions stay fixed commands
         self.say("done", Intent("done"), assistant=a)
-        self.assertEqual(len(a.asked), 2)
+        self.say("add me to Apollo - Testing", Intent("request", "Apollo", "Testing"), assistant=a)
+        self.assertEqual(len(a.asked), 4)
         # OpenAI down: the fixed answer for the command
         reply = self.say("team today", Intent("team_today"), assistant=FakeAssistant(fail=True)).sent[0][1]
         self.assertIn("No plan yet (1): Poonam Shah", reply)
         # an employee never reaches it
         self.pm_of = set()
         self.say("which tasks do I have", Intent("question"), assistant=a)
-        self.assertEqual(len(a.asked), 2)
+        self.assertEqual(len(a.asked), 4)
 
     def test_dates_named_in_the_question(self):
         from services.chat_intent import parse_intent

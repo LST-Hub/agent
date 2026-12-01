@@ -105,7 +105,8 @@ class PmDataTests(unittest.TestCase):
                              [("Project Waypoint - Opportunity Portal", "note 0"),
                               ("Project Waypoint - Opportunity Portal", "note 1"),
                               ("Project Waypoint - Opportunity Portal", "note 2"), ("Idle", "note 4")])
-            self.assertIn("1 entries on other PMs' projects", r["not_shown"])      # CEMCO: no description
+            self.assertEqual((r["not_shown"]["entries"], r["not_shown"]["hours"]), (1, 6.0))   # CEMCO: no description
+            self.assertEqual(r["total_hours_including_not_shown"], r["total_hours"] + 6.0)
             self.assertNotIn("CEMCO", json.dumps(r["entries"]))
             one = self.data().timesheet_entries("2026-11-01", "2026-11-30", people=["Sanket Lokhande"],
                                                 tasks=["follow up"])
@@ -115,6 +116,52 @@ class PmDataTests(unittest.TestCase):
             self.assertIn("CEMCO", [e["project"] for e in everything["entries"]])
             self.assertIn("Name a person or a project",
                           self.data().call("timesheet_entries", {"start_date": "2026-11-01"})["error"])
+
+    def test_allocations_use_the_same_limits_as_hours(self):
+        from database.repositories.allocation_repo import ResourceAllocationRepository
+        alloc = [{"userId": 61, "userName": "Sanket Lokhande", "projectId": 1, "projectName": PROJECTS[1],
+                  "date": date(2026, 12, 2), "seconds": 4 * 3600},
+                 {"userId": 61, "userName": "Sanket Lokhande", "projectId": 2, "projectName": "CEMCO",
+                  "date": date(2026, 12, 2), "seconds": 4 * 3600},
+                 {"userId": 70, "userName": "Outside Person", "projectId": 2, "projectName": "CEMCO",
+                  "date": date(2026, 12, 2), "seconds": 8 * 3600}]
+        with mock.patch.object(ResourceAllocationRepository, "get_user_project_day_allocations", lambda s, a, b: alloc):
+            r = self.data().allocations("2026-12-01", "2026-12-05", group_by=["person", "project"])
+        self.assertEqual({(g["person"], g["project"]): g["hours"] for g in r["groups"]},
+                         {("Sanket Lokhande", PROJECTS[1]): 4, ("Sanket Lokhande", pa.OTHER): 4})
+
+    def test_projects_and_people(self):
+        from database.repositories.project_repo import ProjectRepository
+        from database.repositories.task_repo import TaskRepository
+        detail = {"id": 1, "name": PROJECTS[1], "active": 1, "billable": 1, "pmName": "Varad Khaire",
+                  "statusName": "Inprogress", "startDate": date(2026, 1, 5), "estimatedTime": 360000,
+                  "estimatedEndDate": date(2026, 6, 30), "actualEndDate": None, "loggedSeconds": 450000,
+                  "firstLog": date(2026, 1, 6), "lastLog": date(2026, 11, 26)}
+        task = {"id": 5, "name": "FS - Development", "projectId": 1, "active": 1, "estimatedTime": 36000,
+                "estimatedEndDate": None, "actualEndDate": None, "loggedSeconds": 30600, "assignees": "Sanket Lokhande"}
+        with mock.patch.object(ProjectRepository, "get_project_details", lambda s, ids: [detail] if 1 in ids else []),                 mock.patch.object(TaskRepository, "get_project_tasks", lambda s, ids: [task]),                 mock.patch.object(pa.settings, "estimated_time_unit", "seconds"):
+            r = self.data().projects(["opportunity portal"])
+            self.assertIn("not one of your projects", self.data().call("projects", {"projects": ["CEMCO"]})["error"])
+        p = r["projects"][0]
+        self.assertEqual((p["estimate_hours"], p["logged_hours_all_time"], p["estimated_end"]), (100.0, 125.0, "2026-06-30"))
+        self.assertEqual(p["members"], ["Sanket Bute", "Sanket Lokhande"])            # Igor (IGNORE_ID) left out
+        self.assertEqual(p["tasks"][0]["logged_hours"], 8.5)
+        people = self.data().people(projects=["opportunity portal"])
+        self.assertEqual([x["person"] for x in people["people"]], ["Sanket Lokhande", "Sanket Bute"])
+        self.assertEqual(people["people"][0]["member_of"], [PROJECTS[1]])
+
+    def test_forecast_keeps_a_pm_to_their_people_and_projects(self):
+        from mcp_server import tools
+        fake = {"per_person": [
+            {"person": "Sanket Lokhande", "capacity_hours": 120, "confirmed_hours": 40, "projected_hours": 20,
+             "free_hours": 60, "projects_hours": {PROJECTS[1]: 30, "CEMCO": 30}},
+            {"person": "Outside Person", "capacity_hours": 120, "confirmed_hours": 0, "projected_hours": 0,
+             "free_hours": 120, "projects_hours": {}}]}
+        with mock.patch.object(tools, "resource_forecast", lambda skill=None: json.loads(json.dumps(fake))):
+            r = self.data().forecast()
+        self.assertEqual([p["person"] for p in r["per_person"]], ["Sanket Lokhande"])
+        self.assertEqual(r["per_person"][0]["projects_hours"], {PROJECTS[1]: 30, pa.OTHER: 30})
+        self.assertEqual((r["capacity_hours"], r["free_hours"], r["utilisation_pct"]), (120, 60, 50))
 
     def test_similar_project_names_are_reported_not_counted(self):
         r = self.data().hours("2026-08-01", "2026-11-30", people=["Vasanth"], projects=["TrueCore"])

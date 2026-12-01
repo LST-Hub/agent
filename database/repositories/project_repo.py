@@ -55,6 +55,25 @@ class ProjectRepository(BaseRepository[Project]):
         result = self.session.execute(query).fetchall()
         return [self._map_row(row) for row in result]
 
+    def get_project_details(self, project_ids: List[int]) -> List[dict]:
+        """PM, status, dates, estimate (Project.estimatedTime, raw unit) and logged seconds of some projects."""
+        if not project_ids:
+            return []
+        from sqlalchemy import bindparam
+        query = text("""
+            SELECT p.id, p.name, p.active, p.billable, pm.name AS pmName,
+                   (SELECT s.name FROM Status s WHERE s.id = p.statusId AND s.workspaceId = 3 LIMIT 1) AS statusName,
+                   p.startDate, p.estimatedTime, p.estimatedEndDate, p.actualEndDate, p.createdAt,
+                   (SELECT SUM(t.duration) FROM Timesheet t
+                    WHERE t.workspaceId = 3 AND t.projectId = p.id AND t.rejected = 0) AS loggedSeconds,
+                   (SELECT MIN(t.date) FROM Timesheet t WHERE t.workspaceId = 3 AND t.projectId = p.id) AS firstLog,
+                   (SELECT MAX(t.date) FROM Timesheet t WHERE t.workspaceId = 3 AND t.projectId = p.id) AS lastLog
+            FROM Project p
+            LEFT JOIN User pm ON pm.id = p.pmId AND pm.workspaceId = 3
+            WHERE p.workspaceId = 3 AND p.id IN :ids
+        """).bindparams(bindparam("ids", expanding=True))
+        return [dict(row._mapping) for row in self.session.execute(query, {"ids": list(project_ids)}).fetchall()]
+
     def get_projects_for_matching(self) -> List[dict]:
         """All workspace projects (active and inactive) with their status name, for matching free-text names."""
         query = text("""

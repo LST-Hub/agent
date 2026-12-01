@@ -10,6 +10,10 @@ Lookups (all read-only, at most MAX_DAYS days):
                     day or week (Idle included)
   timesheet_entries - single entries with their descriptions (what someone did)
   timesheet_gaps  - per working day: nothing logged, only Draft, or under 8 h
+  allocations     - planned hours (TaskSprint allocations), filtered and grouped like hours
+  projects        - PM, status, dates, estimate vs logged, members, tasks
+  people          - designation, billable, project memberships, who is PM of what
+  forecast        - capacity, planned and projected hours, free time for the next 15 working days
   plans           - who has a plan for a day (TaskSprint allocation, Teams group, Agent chat) and who has not
   project_health  - delivery risks and data issues
 
@@ -39,6 +43,9 @@ CONTEXT_MESSAGES = 8
 OTHER = "Other projects"
 GROUPS = ("person", "project", "task", "day", "week")
 MAX_ENTRIES = 150
+MAX_PROJECTS = 80
+TASKS_FOR_PROJECTS = 5
+MAX_PEOPLE = 60
 DESCRIPTION_CHARS = 400
 GREETING = re.compile(r"^\s*(hi|hello|hey|dear|good (morning|afternoon|evening))\b[^,.!?\n]{0,40}[,!.]\s*", re.I)   # "Hi Sachin," at the start of the answer
 
@@ -94,7 +101,43 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {
             "project": {"type": "string", "description": "one project name; empty = all the asker may see"},
         }, "required": []}}},
+    {"type": "function", "function": {
+        "name": "allocations",
+        "description": "Planned (allocated) hours in TaskSprint resource allocations for any dates, people and "
+                       "projects, grouped like hours. Use it for planned vs logged, who is allocated where, "
+                       "allocation for next week.",
+        "parameters": {"type": "object", "properties": {
+            **_DATES, "people": _NAMES, "projects": _NAMES,
+            "group_by": {"type": "array", "items": {"type": "string", "enum": ["person", "project", "day", "week"]}},
+        }, "required": ["start_date", "end_date"]}}},
+    {"type": "function", "function": {
+        "name": "projects",
+        "description": "Project facts: PM, status, active, billable, start / estimated end / actual end dates, "
+                       "estimate hours vs logged hours (all time), first and last timesheet day, members, and for "
+                       "up to 5 projects their tasks (estimate, logged, end date, who is assigned).",
+        "parameters": {"type": "object", "properties": {
+            "projects": {**_NAMES, "description": "empty = all the asker's active projects"},
+            "include_inactive": {"type": "boolean"},
+        }, "required": []}}},
+    {"type": "function", "function": {
+        "name": "people",
+        "description": "People facts: designation, billable, which projects each person is a member of, who is PM "
+                       "of what. Give people, or projects to list their members.",
+        "parameters": {"type": "object", "properties": {"people": _NAMES, "projects": _NAMES}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "forecast",
+        "description": "Resource forecast for the next 15 working days: capacity, confirmed (allocated / planned) "
+                       "and projected hours, free hours and utilisation per person, by project. Use it for who is "
+                       "free / overloaded / available, capacity, utilisation.",
+        "parameters": {"type": "object", "properties": {
+            "people": _NAMES, "skill": {"type": "string", "description": "e.g. NetSuite, Salesforce"},
+            "projects": {**_NAMES, "description": "the members of these projects"},
+        }, "required": []}}},
 ]
+
+
+def _iso_day(value) -> Optional[str]:
+    return pmc._day(value).isoformat() if value else None
 
 
 class PmData:
@@ -201,13 +244,32 @@ class PmData:
         from database.repositories.timesheet_repo import TimesheetRepository
         first, last = self._dates(start_date, end_date)
         who, which = self._people(people), self._projects(projects)
-        tasks = [t for t in (tasks or []) if t and t.strip()]
-        keys = [g for g in (group_by or ["person"]) if g in GROUPS] or ["person"]
         session = self._session_factory()
         try:
             rows = TimesheetRepository(session).get_user_project_task_day_totals(first, last)
         finally:
             session.close()
+        return self._sum(rows, first, last, who, which, tasks, group_by)
+
+    def allocations(self, start_date=None, end_date=None, people=None, projects=None, group_by=None) -> Dict:
+        """Planned hours (TaskSprint resource allocations), with the same filters and limits as hours."""
+        from database.repositories.allocation_repo import ResourceAllocationRepository
+        first, last = self._dates(start_date, end_date)
+        who, which = self._people(people), self._projects(projects)
+        session = self._session_factory()
+        try:
+            rows = ResourceAllocationRepository(session).get_user_project_day_allocations(first, last)
+        finally:
+            session.close()
+        result = self._sum(rows, first, last, who, which, None, [g for g in (group_by or []) if g != "task"])
+        result["what"] = "allocated (planned) hours in TaskSprint, not logged time"
+        return result
+
+    def _sum(self, rows, first, last, who, which, tasks, group_by) -> Dict:
+        """Total and group rows of seconds per user / project (/ task) / day, limited to what the asker may see."""
+        tasks = [t for t in (tasks or []) if t and t.strip()]
+        keys = [g for g in (group_by or ["person"]) if g in GROUPS] or ["person"]
+        self._load()
         visible = self.visible_people()
         groups: Dict[tuple, int] = defaultdict(int)
         counted_tasks, total = set(), 0
@@ -256,6 +318,10 @@ class PmData:
             result["note"] = f"only the first {MAX_GROUPS} of {len(ordered)} groups are listed"
         if not self.manager:
             result["scope"] = f"time on other projects than the asker's shows as '{OTHER}'"
+        if last >= self.today and (self.today - first).days < 3:
+            days = (self.today - first).days + 1
+            result["period_just_started"] = (f"this period has only {days} day(s) so far, up to today; "
+                                             "offer the previous period too")
         return result
 
     def timesheet_entries(self, start_date=None, end_date=None, people=None, projects=None, tasks=None) -> Dict:
@@ -274,7 +340,7 @@ class PmData:
         finally:
             session.close()
         visible = self.visible_people()
-        entries, hidden, total = [], 0, 0
+        entries, hidden, total, hidden_seconds = [], 0, 0, 0
         for r in rows:
             uid, pid, project = r["userId"], r.get("projectId"), r.get("projectName") or "Idle"
             if uid not in self._users:
@@ -283,6 +349,7 @@ class PmData:
                 continue
             if not self.manager and pid not in self.managed and not (pmc.is_idle(project) and uid in visible):
                 hidden += 1                                     # other PMs' projects: no details
+                hidden_seconds += int(r["seconds"] or 0)
                 continue
             total += int(r["seconds"] or 0)
             if len(entries) < MAX_ENTRIES:
@@ -297,7 +364,138 @@ class PmData:
         if len(entries) == MAX_ENTRIES:
             result["note"] = f"only the first {MAX_ENTRIES} entries are listed; ask for fewer dates for the rest"
         if hidden:
-            result["not_shown"] = f"{hidden} entries on other PMs' projects (descriptions not shown)"
+            result["not_shown"] = {"entries": hidden, "hours": round(hidden_seconds / 3600, 2),
+                                   "why": f"on other PMs' projects ({OTHER}); descriptions not shown"}
+            result["total_hours_including_not_shown"] = round((total + hidden_seconds) / 3600, 2)
+        return result
+
+    def projects(self, projects=None, include_inactive=False) -> Dict:
+        """Project facts: PM, status, dates, estimate vs logged, members and (for a few projects) tasks."""
+        from database.repositories.project_repo import ProjectRepository
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        from database.repositories.task_repo import TaskRepository
+        from services.project_health_service import UNIT_TO_SECONDS
+        which = self._projects(projects)
+        if which is None:
+            ids = self.managed if not self.manager else set(self.ctx.get("active") or ())
+            if include_inactive and self.manager:
+                ids = set(self.ctx["names"])
+        else:
+            ids = set(which)
+        ids = sorted(ids)[:MAX_PROJECTS]
+        self._load()
+        session = self._session_factory()
+        try:
+            details = ProjectRepository(session).get_project_details(ids)
+            pairs = ProjectUserRepository(session).get_project_members(ids)
+            task_rows = TaskRepository(session).get_project_tasks(ids) if len(ids) <= TASKS_FOR_PROJECTS else []
+        finally:
+            session.close()
+        unit = UNIT_TO_SECONDS.get(settings.estimated_time_unit, 1)
+        members: Dict[int, List[str]] = defaultdict(list)
+        for pid, uid in pairs:
+            if uid in self._users:
+                members[pid].append(self._users[uid].name)
+        tasks: Dict[int, List[Dict]] = defaultdict(list)
+        for t in task_rows:
+            tasks[t["projectId"]].append({
+                "task": t["name"], "active": bool(t["active"]),
+                "estimate_hours": round(int(t["estimatedTime"] or 0) * unit / 3600, 1) or None,
+                "logged_hours": round(int(t["loggedSeconds"] or 0) / 3600, 1),
+                "end_date": _iso_day(t["estimatedEndDate"]), "assigned": t["assignees"] or ""})
+
+        out = []
+        for d in sorted(details, key=lambda d: d["name"].lower()):
+            if not include_inactive and not d["active"] and which is None:
+                continue
+            row = {"project": d["name"], "pm": d["pmName"], "status": d["statusName"], "active": bool(d["active"]),
+                   "billable": bool(d["billable"]), "start": _iso_day(d["startDate"]),
+                   "estimated_end": _iso_day(d["estimatedEndDate"]), "actual_end": _iso_day(d["actualEndDate"]),
+                   "estimate_hours": round(int(d["estimatedTime"] or 0) * unit / 3600, 1) or None,
+                   "logged_hours_all_time": round(int(d["loggedSeconds"] or 0) / 3600, 1),
+                   "first_log": _iso_day(d["firstLog"]), "last_log": _iso_day(d["lastLog"]),
+                   "members": sorted(members.get(d["id"], []))}
+            if d["id"] in tasks:
+                row["tasks"] = tasks[d["id"]]
+            out.append(row)
+        result = {"projects": out}
+        if len(ids) > TASKS_FOR_PROJECTS:
+            result["note"] = f"tasks are listed when you ask about at most {TASKS_FOR_PROJECTS} projects"
+        return result
+
+    def people(self, people=None, projects=None) -> Dict:
+        """Who is who: designation, billable, which (visible) projects each person is a member of and PMs."""
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        who, which = self._people(people), self._projects(projects)
+        self._load()
+        session = self._session_factory()
+        try:
+            scope_ids = sorted(which) if which else sorted(self.managed if not self.manager
+                                                           else set(self.ctx.get("active") or ()))
+            pairs = ProjectUserRepository(session).get_project_members(scope_ids)
+        finally:
+            session.close()
+        pairs = [(pid, uid) for pid, uid in pairs if pid in set(scope_ids)]
+        projects_of: Dict[int, List[str]] = defaultdict(list)
+        for pid, uid in pairs:
+            projects_of[uid].append(self.ctx["names"].get(pid, str(pid)))
+        if who:
+            ids = list(who)
+        elif which:
+            ids = sorted({uid for _, uid in pairs if uid in self._users})
+        else:
+            ids = sorted(self.visible_people())
+        pm_of: Dict[str, List[str]] = defaultdict(list)
+        for pid, p in (self.ctx.get("projects") or {}).items():
+            if pid in scope_ids and p.get("pmName"):
+                pm_of[p["pmName"]].append(p["name"])
+        out = []
+        for uid in ids[:MAX_PEOPLE]:
+            u = self._users.get(uid)
+            if u is None:
+                continue
+            out.append({"person": u.name, "designation": getattr(u, "designation", None) or "",
+                        "billable": bool(getattr(u, "billable", False)),
+                        "member_of": sorted(projects_of.get(uid, [])), "pm_of": sorted(pm_of.get(u.name, []))})
+        result = {"people": out, "count": len(ids)}
+        if len(ids) > MAX_PEOPLE:
+            result["note"] = f"only the first {MAX_PEOPLE} of {len(ids)} people are listed"
+        if not self.manager:
+            result["scope"] = "only the asker's projects are listed as memberships"
+        return result
+
+    def forecast(self, people=None, skill=None, projects=None) -> Dict:
+        """Capacity vs planned and projected work for the next 15 working days (the resource forecast)."""
+        from mcp_server import tools
+        who, which = self._people(people), self._projects(projects)
+        if which and not who:                                   # "who is free on Flatirons": its members
+            from database.repositories.projectuser_repo import ProjectUserRepository
+            session = self._session_factory()
+            try:
+                pairs = ProjectUserRepository(session).get_project_members(sorted(which))
+            finally:
+                session.close()
+            visible = self.visible_people()
+            who = {uid: visible[uid].name for pid, uid in pairs if pid in which and uid in visible}
+        result = tools.resource_forecast(skill=skill or None)
+        allowed = set((who or {uid: u.name for uid, u in self.visible_people().items()}).values())
+        result["per_person"] = [p for p in result.get("per_person", []) if p["person"] in allowed]
+        if not self.manager:
+            mine = {self.ctx["names"][i] for i in self.managed if i in self.ctx["names"]}
+            for p in result["per_person"]:
+                other = sum(h for n, h in p["projects_hours"].items() if n not in mine)
+                p["projects_hours"] = {n: h for n, h in p["projects_hours"].items() if n in mine}
+                if other:
+                    p["projects_hours"][OTHER] = round(other, 2)
+        cap = sum(p["capacity_hours"] for p in result["per_person"])
+        free = sum(p["free_hours"] for p in result["per_person"])
+        result.update(people=len(result["per_person"]), capacity_hours=round(cap, 2), free_hours=round(free, 2),
+                      utilisation_pct=round(100 * (cap - free) / cap) if cap else None)
+        for k in ("confirmed_hours", "projected_hours"):
+            result[k] = round(sum(p[k] for p in result["per_person"]), 2)
+        result["important"] = (f"every number is for the whole window {result.get('window')}, not for one week. "
+                               "For one week, say the numbers are for the window, or use allocations for that week "
+                               "as the confirmed part.")
         return result
 
     def timesheet_gaps(self, start_date=None, end_date=None, people=None) -> Dict:
@@ -368,15 +566,23 @@ class PmData:
 
     def call(self, name: str, args: Dict) -> Dict:
         """Run one lookup; a problem the asker can fix (unknown name, bad dates) comes back as {"error": ...}."""
-        fn = {"hours": self.hours, "timesheet_entries": self.timesheet_entries,
+        fn = {"hours": self.hours, "timesheet_entries": self.timesheet_entries, "allocations": self.allocations,
+              "projects": self.projects, "people": self.people, "forecast": self.forecast,
               "timesheet_gaps": self.timesheet_gaps, "plans": self.plans,
               "project_health": self.project_health}.get(name)
         if fn is None:
             return {"error": f"unknown lookup {name}"}
+        import inspect
+        accepted = set(inspect.signature(fn).parameters)
+        given = {k: v for k, v in (args or {}).items() if v not in (None, "", [])}
+        ignored = sorted(set(given) - accepted)              # a filter this lookup does not have: say so, run anyway
         try:
-            return fn(**{k: v for k, v in (args or {}).items() if v not in (None, "")})
+            result = fn(**{k: v for k, v in given.items() if k in accepted})
         except (ValueError, TypeError) as exc:
             return {"error": str(exc)}
+        if ignored:
+            result["ignored_filters"] = ignored
+        return result
 
 
 SYSTEM_PROMPT = """You answer questions from {who} in a Microsoft Teams chat with LST Consultancy's operations agent.
@@ -392,7 +598,16 @@ Which lookup:
 - what someone did / worked on / learned, timesheet descriptions, "summarise their work": timesheet_entries; then
   quote or summarise the descriptions (group similar ones, give topics and hours). Never say what someone did
   without reading their descriptions. When listing entries, start each line with its date (DD-MM) and hours.
+- planned / allocated hours, planned vs logged: allocations (and hours for the logged side).
+- PM, status, dates, estimate, budget used, members, tasks of a project: projects.
+- designation, billable, who is on which project, members of a project: people.
+- who is free / available / overloaded, capacity, utilisation, next weeks: forecast.
 - any other hours question: hours, with the people, projects, tasks and dates the question names.
+If a result has not_shown / Other projects, say the person also has that many hours on other projects (never
+present the visible part as all their time). If a result has ignored_filters, say which filter could not be applied.
+If the period asked for has only just started (e.g. "this month" on the 1st), say so and give last month too.
+Combine lookups when a question needs several (e.g. estimate vs logged this month = projects + hours). If none of
+the lookups has the data, say plainly what you cannot see instead of guessing.
 Pass names exactly as written in the message (first names are fine): never add, complete or guess letters.
 Answer only what was asked; do not add other lookups' results.
 Earlier chat messages are context: a short follow-up ("for sachin", "and last week?") repeats the earlier question with
