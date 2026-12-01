@@ -36,6 +36,16 @@ COLUMNS = ["Project Name", "Weekly Report", "Comments", "Rahul Remarks", "Pro. T
            "No of hours booked in TS", "Deliverables completed", "Blockers", "next milestone dates", "Agent checks"]
 
 
+WIDTHS = {"Project Name": 28, "Weekly Report": 50, "Deliverables completed": 50, "Blockers": 35,
+          "next milestone dates": 30, "Agent checks": 40, "PM": 18, "Current Status": 12,
+          "All Hours Approved/Rejected in TaskSprint?": 22}
+
+
+def week_tab(monday: date, friday: date) -> str:
+    """Tab name in the PM's style, e.g. '16Nov - 20Nov'."""
+    return f"{monday.day}{monday:%b} - {friday.day}{friday:%b}"
+
+
 def report_week(today: date, week_start: Optional[date] = None):
     """Monday and Friday of the week to report: this week from Friday on, otherwise last week."""
     if week_start is None:
@@ -213,11 +223,8 @@ def to_excel(rows: Sequence[StatusRow], title: str) -> bytes:
         cell.alignment = Alignment(wrap_text=True, vertical="top")
     for row in rows:
         ws.append([row.values.get(c, "") for c in COLUMNS])
-    widths = {"Project Name": 28, "Weekly Report": 50, "Deliverables completed": 50, "Blockers": 35,
-              "next milestone dates": 30, "Agent checks": 40, "PM": 18, "Current Status": 12,
-              "All Hours Approved/Rejected in TaskSprint?": 22}
     for i, c in enumerate(COLUMNS, start=1):
-        ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = widths.get(c, 14)
+        ws.column_dimensions[ws.cell(row=1, column=i).column_letter].width = WIDTHS.get(c, 14)
     for r in ws.iter_rows(min_row=2):
         for cell in r:
             cell.alignment = Alignment(wrap_text=True, vertical="top")

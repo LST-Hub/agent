@@ -137,6 +137,8 @@ class AppSettings:
     chat_manager_ids: str = field(default_factory=lambda: os.getenv("CHAT_MANAGER_IDS", ""))
     # Who gets the weekly project status draft (weekly-status); empty = PM_EMAIL
     weekly_status_to: str = field(default_factory=lambda: os.getenv("WEEKLY_STATUS_TO", ""))
+    # SharePoint link to the PM's status workbook: each week is added as a new tab (empty = Excel attachment only)
+    weekly_status_workbook_url: str = field(default_factory=lambda: os.getenv("WEEKLY_STATUS_WORKBOOK_URL", ""))
 
     def get_weekly_status_to(self) -> List[str]:
         emails = [e.strip() for e in self.weekly_status_to.split(",") if e.strip()]
