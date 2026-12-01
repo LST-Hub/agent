@@ -41,12 +41,14 @@ MAX_GROUPS = 60
 MAX_ROUNDS = 5
 CONTEXT_MESSAGES = 8
 OTHER = "Other projects"
-GROUPS = ("person", "project", "task", "day", "week")
+GROUPS = ("person", "project", "task", "day", "week", "status", "pm", "billable")
 MAX_ENTRIES = 150
 MAX_PROJECTS = 80
 TASKS_FOR_PROJECTS = 5
 MAX_PEOPLE = 60
 DESCRIPTION_CHARS = 400
+TEAM_ASK = re.compile(r"\bmy\s+(projects?|team|teams|people|resources|members|developers|engineers)\b", re.I)
+SELF_ASK = re.compile(r"\b(i|me|myself|my\s+(own\s+)?(hours|time|timesheets?|plan|tasks|work|idle))\b", re.I)
 GREETING = re.compile(r"^\s*(hi|hello|hey|dear|good (morning|afternoon|evening))\b[^,.!?\n]{0,40}[,!.]\s*", re.I)   # "Hi Sachin," at the start of the answer
 
 _DATES = {"start_date": {"type": "string", "description": "YYYY-MM-DD"},
@@ -59,7 +61,10 @@ TOOLS = [
         "description": "Hours logged in TaskSprint timesheets (rejected entries excluded; Draft included). Filter by "
                        "any mix of people, projects and tasks (names as written; empty = all the asker may see) and "
                        "group the totals. Idle time is the project 'Idle' (projects=['Idle']; any PM may ask it for "
-                       "their members). Use it for hours, idle time, who worked on what, comparisons.",
+                       "their members). Use it for hours, idle time, who worked on what, comparisons. Group by "
+                       "'status' (Approved / Pending / Draft) for approval questions, 'pm' for totals per PM, "
+                       "'billable' (billable / non-billable / idle) for billable share and "
+                       "past utilisation.",
         "parameters": {"type": "object", "properties": {
             **_DATES,
             "people": {**_NAMES, "description": "person names, e.g. ['Sanket Lokhande']"},
@@ -279,11 +284,13 @@ class PmData:
             if uid not in self._users:                          # IGNORE_ID / inactive
                 continue
             project, task = r.get("projectName") or "Idle", r.get("taskName") or "(no task)"
+            pm = r.get("pmName") or "-"
+            billable = "idle" if pmc.is_idle(project) else "billable" if r.get("billable") else "non-billable"
             if not self.manager and pid not in self.managed:
                 if uid not in visible:
                     continue
                 if not pmc.is_idle(project):                    # a member's other work: one line, no details
-                    pid, project, task = None, OTHER, "-"
+                    pid, project, task, pm = None, OTHER, "-", "-"
             if who is not None and uid not in who:
                 continue
             if tasks and not any(normalize(t) in normalize(task) for t in tasks):
@@ -295,7 +302,8 @@ class PmData:
             day = pmc._day(r["date"])
             values = {"person": r.get("userName") or str(uid), "project": project,
                       "task": task if "project" in keys else f"{project} / {task}",
-                      "day": day.isoformat(), "week": f"week of {(day - timedelta(days=day.weekday())).isoformat()}"}
+                      "day": day.isoformat(), "week": f"week of {(day - timedelta(days=day.weekday())).isoformat()}",
+                      "status": r.get("status") or "unknown", "pm": pm, "billable": billable}
             seconds = int(r["seconds"] or 0)
             groups[tuple(values[k] for k in keys)] += seconds
             counted_tasks.add(f"{project} / {task}")
@@ -309,6 +317,8 @@ class PmData:
             "total_hours": round(total / 3600, 2),
             "groups": [{**dict(zip(keys, k)), "hours": round(s / 3600, 2)} for k, s in ordered[:MAX_GROUPS]],
         }
+        if "billable" in keys and len(keys) > 1:
+            result["billable_share"] = billable_share(groups, keys)[:MAX_GROUPS]
         if tasks:
             result["tasks_counted"] = sorted(counted_tasks)
         if self._similar:
@@ -601,14 +611,28 @@ Which lookup:
 - planned / allocated hours, planned vs logged: allocations (and hours for the logged side).
 - PM, status, dates, estimate, budget used, members, tasks of a project: projects.
 - designation, billable, who is on which project, members of a project: people.
-- who is free / available / overloaded, capacity, utilisation, next weeks: forecast.
+- who is free / available / overloaded, capacity, utilisation in the coming weeks: forecast (it covers only the
+  next 15 working days; never use it for a past period).
+- utilisation, billable share, billable vs idle for a past period: hours with group_by ["person", "billable"]
+  (utilisation = billable hours / all logged hours, or / 8 h per working day if they ask against capacity; say which).
+- approved / unapproved / pending / draft hours: hours with group_by ["status"] (add "pm" or "project" to rank).
+  "Right now", "still pending", "sitting" or no dates = the last 90 days up to today ({approval_from} to {today});
+  say so.
+- with group_by including "billable", rank people by billable_share (already computed, lowest first).
 - any other hours question: hours, with the people, projects, tasks and dates the question names.
 If a result has not_shown / Other projects, say the person also has that many hours on other projects (never
 present the visible part as all their time). If a result has ignored_filters, say which filter could not be applied.
 If the period asked for has only just started (e.g. "this month" on the 1st), say so and give last month too.
+Compare and rank only from the numbers in the results: subtract carefully (a change is "new - old"; an increase is
+positive), and never call something the highest, lowest or "most" without checking every item.
 Combine lookups when a question needs several (e.g. estimate vs logged this month = projects + hours). If none of
 the lookups has the data, say plainly what you cannot see instead of guessing.
 Pass names exactly as written in the message (first names are fine): never add, complete or guess letters.
+"My projects", "my team", "my people", "my resources" = everyone in the asker's scope: leave people empty (the
+lookups already limit it). Pass the asker's own name only for their own time ("my hours", "what did I log").
+When asked which items meet a condition (past end date, over estimate, overdue, over 9 h a day, no description),
+check each item against the lookup result and list only those that meet it, with the value that proves it (the end
+date, estimate vs logged, the day and hours); say plainly when none do.
 Answer only what was asked; do not add other lookups' results.
 Earlier chat messages are context: a short follow-up ("for sachin", "and last week?") repeats the earlier question with
 the change.
@@ -632,6 +656,34 @@ Then "- " bullet lines if there is a list (at most 25). **bold** for key numbers
 (it is added), no tables, no markdown headings."""
 
 
+def billable_share(groups: Dict[tuple, int], keys: Sequence[str]) -> List[Dict]:
+    """Per value of the other group keys (e.g. per person): billable, idle and total hours and the billable share,
+    lowest share first, so the model never has to add up or divide."""
+    i = keys.index("billable")
+    other = [k for k in keys if k != "billable"]
+    sums: Dict[tuple, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for k, s in groups.items():
+        sums[tuple(v for j, v in enumerate(k) if j != i)][k[i]] += s
+    out = []
+    for k, by in sums.items():
+        total = sum(by.values())
+        out.append({**dict(zip(other, k)), "billable_hours": round(by["billable"] / 3600, 2),
+                    "idle_hours": round(by["idle"] / 3600, 2), "total_hours": round(total / 3600, 2),
+                    "billable_percent": round(100 * by["billable"] / total) if total else 0})
+    return sorted(out, key=lambda x: (x["billable_percent"], -x["total_hours"]))
+
+
+def team_not_self(question: str, args: Dict, asker: str) -> Dict:
+    """'my projects' / 'my team' means the asker's people, not the asker: drop their own name from people
+    (the model tends to add it), unless they also ask about their own time."""
+    people = args.get("people")
+    if not people or not TEAM_ASK.search(question) or SELF_ASK.search(TEAM_ASK.sub(" ", question)):
+        return args
+    me = {normalize(asker), normalize(asker.split()[0])}
+    kept = [p for p in people if normalize(str(p)) not in me]
+    return args if len(kept) == len(people) else {**args, "people": kept}
+
+
 def system_prompt(user, ctx: Dict, today: date) -> str:
     if ctx.get("manager"):
         who, scope = "management", "They may see all active projects and people."
@@ -640,7 +692,8 @@ def system_prompt(user, ctx: Dict, today: date) -> str:
         who = "a project manager"
         scope = ("They may see their own projects and the members of those projects (a member's time on other "
                  f"projects only as one '{OTHER}' total). Their projects: " + "; ".join(names[:60]) + ".")
-    return SYSTEM_PROMPT.format(who=who, today=today.isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope,
+    return SYSTEM_PROMPT.format(who=who, today=today.isoformat(),
+                                approval_from=(today - timedelta(days=90)).isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope,
                                 ranges=date_ranges(today))
 
 
@@ -718,6 +771,7 @@ class OpenAIPmAssistant:
                     args = json.loads(c.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
+                args = team_not_self(question, args, data.user.name)
                 result = data.call(c.function.name, args)
                 logger.info(f"PM question from {data.user.name}: {c.function.name}({args}) -> "
                             f"{'error: ' + result['error'] if 'error' in result else 'ok'}")

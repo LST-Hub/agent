@@ -526,7 +526,7 @@ class ChatAllocationAgent:
     def _get_assistant(self):
         if self._assistant is None:
             from services.pm_assistant import OpenAIPmAssistant
-            self._assistant = OpenAIPmAssistant(settings.ai.api_key, settings.ai.extraction_model)
+            self._assistant = OpenAIPmAssistant(settings.ai.api_key, settings.ai.assistant_model)
         return self._assistant
 
     def _pending_lines(self, store, day: date) -> Dict[int, List[str]]:

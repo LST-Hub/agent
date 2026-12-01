@@ -69,6 +69,23 @@ class PmDataTests(unittest.TestCase):
         self.assertEqual(r["tasks_counted"], ["Project Waypoint - Opportunity Portal / FS - Development"])
         self.assertEqual(r["filters"]["people"], ["Sanket Lokhande"])
 
+    def test_status_pm_and_billable_groups(self):
+        extra = [{**TASK_ROWS[0], "status": "Pending", "billable": 1, "pmName": "Varad Khaire"},
+                 {**TASK_ROWS[3], "status": "Approved", "billable": 1, "pmName": "Vinod Mahale"},
+                 {**TASK_ROWS[4], "status": "Draft", "billable": None, "pmName": None}]
+        from database.repositories.timesheet_repo import TimesheetRepository
+        with mock.patch.object(TimesheetRepository, "get_user_project_task_day_totals", lambda s, a, b: extra):
+            r = self.data(manager=True).hours("2026-11-01", "2026-11-30", group_by=["pm", "status"])
+            self.assertEqual({(g["pm"], g["status"]): g["hours"] for g in r["groups"]},
+                             {("Varad Khaire", "Pending"): 3, ("Vinod Mahale", "Approved"): 6, ("-", "Draft"): 2})
+            r = self.data(manager=True).hours("2026-11-01", "2026-11-30", group_by=["billable"])
+            self.assertEqual({g["billable"]: g["hours"] for g in r["groups"]}, {"billable": 9, "idle": 2})
+            r = self.data(manager=True).hours("2026-11-01", "2026-11-30", group_by=["person", "billable"])
+            self.assertEqual(r["billable_share"], [{"person": "Sanket Lokhande", "billable_hours": 9, "idle_hours": 2,
+                                                    "total_hours": 11, "billable_percent": 82}])
+            r = self.data().hours("2026-11-01", "2026-11-30", group_by=["pm"])        # a PM: other PMs hidden
+            self.assertEqual({g["pm"]: g["hours"] for g in r["groups"]}, {"Varad Khaire": 3, "-": 8})
+
     def test_dates_limit_the_rows(self):
         r = self.data().hours("2026-11-01", "2026-11-07", people=["Sanket Lokhande"], group_by=["project"])
         self.assertEqual({g["project"]: g["hours"] for g in r["groups"]},
@@ -271,3 +288,14 @@ class AssistantLoopTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TeamNotSelfTests(unittest.TestCase):
+    def test_my_team_drops_the_asker(self):
+        from services.pm_assistant import team_not_self
+        a = {"people": ["Varad Khaire"], "projects": ["X"]}
+        self.assertEqual(team_not_self("Which of my projects burned the most hours?", a, "Varad Khaire")["people"], [])
+        self.assertEqual(team_not_self("who on my team was idle", {"people": ["Varad", "Neha"]}, "Varad Khaire")["people"],
+                         ["Neha"])
+        self.assertEqual(team_not_self("my hours on my projects", a, "Varad Khaire"), a)        # their own time
+        self.assertEqual(team_not_self("what did Varad log", a, "Varad Khaire"), a)            # no "my projects"

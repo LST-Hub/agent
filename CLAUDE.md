@@ -88,6 +88,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
     `TENANT_ID` / `CLIENT_ID` / `CLIENT_SECRET` app, which needs write access to that file).
   - `PM_EMAIL`: summary report recipients.
   - Test recipients and email transport settings (`EMAIL_TRANSPORT` smtp|graph, `GRAPH_SENDER_MAILBOX`).
+  - `OPENAI_ASSISTANT_MODEL`: model for PM / management questions in the Agent chat (default gpt-4.1; the rest uses `OPENAI_EXTRACTION_MODEL`, default gpt-4.1-mini).
 - `data/teams_aliases.json`: Teams chat spelling -> exact TaskSprint person or project name.
 - `data/holidays.json`: company holidays, plus floaters `{"type": "floater", "employee_ids": [..]}`.
 - `data/employee_skills.json`: skills and roles for the forecast.

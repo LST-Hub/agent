@@ -143,20 +143,22 @@ class TimesheetRepository(BaseRepository[Timesheet]):
 
     def get_user_project_task_day_totals(self, start_date: date, end_date: date) -> List[dict]:
         """
-        Logged seconds per active user, project, task and date (rejected timesheets excluded).
+        Logged seconds per active user, project, task, date and approval status (rejected timesheets excluded),
+        with the project's billable flag and PM.
         """
         query = text("""
             SELECT t.createdById AS userId, u.name AS userName, t.projectId,
                    COALESCE(p.name, 'Idle') AS projectName, t.taskId, k.name AS taskName,
-                   t.date, SUM(t.duration) AS seconds
+                   t.date, t.status, p.billable, pm.name AS pmName, SUM(t.duration) AS seconds
             FROM Timesheet t
             INNER JOIN User u ON u.id = t.createdById AND u.workspaceId = 3 AND u.active = 1
             LEFT JOIN Project p ON p.id = t.projectId AND p.workspaceId = 3
+            LEFT JOIN User pm ON pm.id = p.pmId AND pm.workspaceId = 3
             LEFT JOIN Task k ON k.id = t.taskId AND k.workspaceId = 3
             WHERE t.workspaceId = 3
             AND t.rejected = 0
             AND t.date >= :start_date AND t.date <= :end_date
-            GROUP BY t.createdById, u.name, t.projectId, p.name, t.taskId, k.name, t.date
+            GROUP BY t.createdById, u.name, t.projectId, p.name, t.taskId, k.name, t.date, t.status, p.billable, pm.name
         """)
         result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
         return [dict(row._mapping) for row in result]

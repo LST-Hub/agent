@@ -64,6 +64,8 @@ class AIConfig:
     api_key: str | None = field(default_factory=lambda: os.getenv("OPENAI_API_KEY"))
     # Model used to extract allocations from Teams messages
     extraction_model: str = field(default_factory=lambda: (os.getenv("OPENAI_EXTRACTION_MODEL") or "gpt-4.1-mini").strip())
+    # PM / management questions in the Agent chat: lookups, comparisons and arithmetic need the larger model
+    assistant_model: str = field(default_factory=lambda: (os.getenv("OPENAI_ASSISTANT_MODEL") or "gpt-4.1").strip())
 
 @dataclass
 class AppSettings:
