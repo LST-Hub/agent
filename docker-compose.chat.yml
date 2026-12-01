@@ -5,7 +5,7 @@
 # Logs:            docker compose -f docker-compose.yml -f docker-compose.chat.yml logs --tail 100 chat
 # Stop:            docker compose -f docker-compose.yml -f docker-compose.chat.yml stop chat
 #
-# Settings in .env: CHAT_ALLOCATION_USERS, CHAT_PM_IDS, CHAT_POLL_SECONDS (default 10), CHAT_ACK (on/off), TASKSPRINT_*;
+# Settings in .env: CHAT_ALLOCATION_USERS, CHAT_PM_IDS, CHAT_POLL_SECONDS (default 10), CHAT_ACK (off by default; on = "one moment" note), TASKSPRINT_*;
 # .env is read when the container starts: after a change run  ... up -d --force-recreate chat
 
 services:

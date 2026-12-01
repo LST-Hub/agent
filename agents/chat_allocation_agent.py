@@ -18,7 +18,7 @@ CHAT_MANAGER_IDS see all projects.
   mode applies). PMs on IGNORE_ID get it only when they are in CHAT_PM_IDS.
 - --dry-run: reads and matches, prints the reply; saves, writes and sends nothing.
 - --watch: keeps running and checks the chats every CHAT_POLL_SECONDS (default 10) in office hours.
-- CHAT_ACK (default on): a short "one moment" message as soon as new messages are seen, then the answer.
+- CHAT_ACK (default off; "on" to enable): a short "one moment" message as soon as new messages are seen, then the answer.
 """
 
 import json
@@ -139,7 +139,7 @@ class ChatAllocationAgent:
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
                  remind=None, assistant=None):
         self.dry_run = dry_run
-        self.ack = ((os.getenv("CHAT_ACK") or "on").strip().lower() not in ("off", "0", "no", "false")
+        self.ack = ((os.getenv("CHAT_ACK") or "off").strip().lower() in ("on", "1", "yes", "true")
                     if ack is None else ack)
         self.today = today or office_today()
         self._teams, self._client, self._extractor, self._store = teams, client, extractor, store
