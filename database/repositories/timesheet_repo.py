@@ -163,6 +163,28 @@ class TimesheetRepository(BaseRepository[Timesheet]):
         result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
         return [dict(row._mapping) for row in result]
 
+    def get_pending_approval_totals(self, start_date: date, end_date: date) -> List[dict]:
+        """
+        Timesheet hours submitted and waiting for approval (status Pending, not rejected), per project and person,
+        with the project's PM and the oldest waiting date.
+        """
+        query = text("""
+            SELECT t.projectId, COALESCE(p.name, 'Idle') AS projectName, p.pmId, pm.name AS pmName,
+                   pm.email AS pmEmail, pm.active AS pmActive, t.createdById AS userId, u.name AS userName,
+                   MIN(t.date) AS oldest, COUNT(*) AS entries, SUM(t.duration) AS seconds
+            FROM Timesheet t
+            INNER JOIN User u ON u.id = t.createdById AND u.workspaceId = 3 AND u.active = 1
+            LEFT JOIN Project p ON p.id = t.projectId AND p.workspaceId = 3
+            LEFT JOIN User pm ON pm.id = p.pmId AND pm.workspaceId = 3
+            WHERE t.workspaceId = 3
+            AND t.rejected = 0
+            AND t.status = 'Pending'
+            AND t.date >= :start_date AND t.date <= :end_date
+            GROUP BY t.projectId, p.name, p.pmId, pm.name, pm.email, pm.active, t.createdById, u.name
+        """)
+        result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
+        return [dict(row._mapping) for row in result]
+
     def get_entries(self, start_date: date, end_date: date, user_ids: Optional[List[int]] = None,
                     project_ids: Optional[List[int]] = None, limit: int = 1000) -> List[dict]:
         """

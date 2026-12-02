@@ -64,6 +64,9 @@ Check it with `docker logs --tail 50 <name>`, then remove it with `docker rm -f 
 35 6 * * 1-5   cd /opt/agent && /usr/bin/docker compose run --rm agent forecast         >> /var/log/agent.log 2>&1
 # IST Fri 18:30 weekly project status draft (Excel to WEEKLY_STATUS_TO, default PM_EMAIL)
 0 13 * * 5     cd /opt/agent && /usr/bin/docker compose run --rm agent weekly-status    >> /var/log/agent.log 2>&1
+# IST Mon 10:45 PMs: timesheets waiting for approval; IST 19:00 people: entries without descriptions
+15 5 * * 1     cd /opt/agent && /usr/bin/docker compose run --rm agent approval-reminders    >> /var/log/agent.log 2>&1
+30 13 * * 1-5  cd /opt/agent && /usr/bin/docker compose run --rm agent description-reminders >> /var/log/agent.log 2>&1
 # IST 02:00 agent-db backup
 30 20 * * *    cd /opt/agent && /usr/bin/docker compose exec -T agent-db pg_dump -U ops_agent ops_agent | gzip > /opt/agent/backups/agent-db-$(date +\%F).sql.gz
 ```
@@ -71,6 +74,8 @@ Check it with `docker logs --tail 50 <name>`, then remove it with `docker rm -f 
 - Chat plans (1:1 chats with the agent) are not in cron: the `chat` service checks every 10 s in office hours.
   Start / update: `docker compose -f docker-compose.yml -f docker-compose.chat.yml up -d --build chat`
   (after a `.env` change add `--force-recreate`). Logs: `... logs --tail 100 chat`.
+- `approval-reminders` and `description-reminders` (services/nudges.py) send Teams messages from the agent
+  account too: once per person per day, email only if Teams fails, `TEAMS_DM_TEST_RECIPIENT` = test mode.
 - Both reminder jobs send Teams messages from the account signed in with `teams-signin` (the agent account).
   `daily` uses Teams when `TIMESHEET_REMINDER_CHANNEL=teams` (email only when Teams fails) or `both`.
 - The commands skip weekends and company holidays themselves where that matters.
