@@ -71,6 +71,15 @@ def _limited(rows: List[Dict], limit: int = MAX_ROWS) -> Dict:
             **({"note": f"only the first {limit} of {len(rows)} are listed"} if len(rows) > limit else {})}
 
 
+def _other(scope, rows) -> Dict:
+    """Members' total time on other PMs' projects, per person, no project names (see scope.other_projects)."""
+    if scope is None:
+        return {}
+    from mcp_server.scope import OTHER_NOTE
+    other = scope.other_projects(rows)
+    return {"other_projects": other, "other_projects_means": OTHER_NOTE} if other else {}
+
+
 def _scope_note(scope) -> Dict:
     if scope is None or scope.manager:
         return {}
@@ -153,11 +162,12 @@ def teams_allocations(day: str = None, person: str = None, project: str = None, 
         from agents.teams_allocation_agent import TeamsAllocationAgent
         TeamsAllocationAgent(save=True).run()    # reads the chat, saves today's plans to the agent-db
         rows, refreshed = load_plans_safe(d, d), True
+    other = _other(scope, [r for r in rows if _matches(r.get("userName"), person)])
     if scope is not None:
         rows = scope.rows(rows)
     return {"date": d.isoformat(), "read_from_chat_now": refreshed,
             "hours_none_means": "the person did not state hours",
-            **summarise_plans(rows, person, project), **_scope_note(scope)}
+            **summarise_plans(rows, person, project), **_scope_note(scope), **({} if project else other)}
 
 
 # ------------------------------------------------------------------ daily operations
@@ -304,9 +314,11 @@ def logged_hours(start: str, end: str = None, person: str = None, project: str =
                 else repo.get_user_project_day_totals(first, last))
     finally:
         session.close()
+    other = _other(scope, [r for r in rows if r["userId"] not in set(settings.get_ignore_id_list())
+                           and _matches(r.get("userName"), person) and _task_matches(r.get("taskName"), task)])
     if scope is not None:
         rows = scope.rows(rows)
-    return {"from": first.isoformat(), "to": last.isoformat(),
+    return {"from": first.isoformat(), "to": last.isoformat(), **({} if project else other),
             "note": "approved and pending timesheets of active people; rejected entries excluded",
             **summarise_hours(rows, person, project, group_by, task), **_scope_note(scope)}
 

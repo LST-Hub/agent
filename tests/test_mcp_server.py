@@ -275,7 +275,7 @@ class ScopeTests(unittest.TestCase):
         u.name = n
     PROJECTS = [{"id": 10, "name": "TrueCore", "active": 1, "pmId": 7},
                 {"id": 11, "name": "Old One", "active": 0, "pmId": 7},
-                {"id": 12, "name": "Protecta", "active": 1, "pmId": 70}]
+                {"id": 12, "name": "Protecta", "active": 1, "pmId": 70, "pmName": "Rutuja L"}]
 
     def scope(self, email, manager_ids=(), managers=()):
         from mcp_server.scope import build_scope
@@ -323,6 +323,8 @@ class ScopeTests(unittest.TestCase):
             out = tools.logged_hours("2026-11-02", scope=pm)
         self.assertEqual(out["groups"], [{"person": "Sanket L", "hours": 8,
                                           "by_project": {"TrueCore": 5, "Other projects": 3}}])
+        self.assertEqual(out["other_projects"], [{"person": "Sanket L", "hours": 3}])
+        self.assertNotIn("Protecta", str(out))
         self.assertIn("only your projects", out["scope"])
 
     def test_project_health_only_own_projects(self):

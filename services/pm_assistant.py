@@ -41,6 +41,8 @@ MAX_GROUPS = 60
 MAX_ROUNDS = 5
 CONTEXT_MESSAGES = 8
 OTHER = "Other projects"
+OTHER_NOTE = ("hours on projects the asker is not the PM of; which projects and the details are only visible to "
+              "those projects' PMs")
 GROUPS = ("person", "project", "task", "day", "week", "status", "pm", "billable")
 MAX_ENTRIES = 150
 MAX_PROJECTS = 80
@@ -141,6 +143,12 @@ TOOLS = [
 ]
 
 
+def _open_to_pm(project: str) -> bool:
+    """Idle and leave are nobody's project: a PM sees them for their members in full."""
+    from services.project_health_service import is_leave_project
+    return pmc.is_idle(project or "Idle") or is_leave_project(project)
+
+
 def _iso_day(value) -> Optional[str]:
     return pmc._day(value).isoformat() if value else None
 
@@ -167,6 +175,12 @@ class PmData:
     @property
     def managed(self) -> set:
         return set(self.ctx.get("managed") or ())
+
+    @staticmethod
+    def _other_list(other: Dict[str, int]) -> List[Dict]:
+        """{person: seconds} on other PMs' projects -> [{person, hours}] (no project names)."""
+        return [{"person": person, "hours": round(s / 3600, 2)} for person, s in sorted(other.items())
+                if s >= 36][:MAX_GROUPS]
 
     def _load(self):
         if self._users is not None:
@@ -280,8 +294,10 @@ class PmData:
         groups: Dict[tuple, int] = defaultdict(int)
         counted_tasks, total = set(), 0
         similar: Dict[str, int] = defaultdict(int)
+        other: Dict[str, int] = defaultdict(int)        # person -> seconds behind OTHER
         for r in rows:
             uid, pid = r["userId"], r.get("projectId")
+            hidden_as = None
             if uid not in self._users:                          # IGNORE_ID / inactive
                 continue
             project, task = r.get("projectName") or "Idle", r.get("taskName") or "(no task)"
@@ -290,7 +306,8 @@ class PmData:
             if not self.manager and pid not in self.managed:
                 if uid not in visible:
                     continue
-                if not pmc.is_idle(project):                    # a member's other work: one line, no details
+                if not _open_to_pm(project):                    # a member's other work: one line, no details
+                    hidden_as = r.get("userName") or str(uid)
                     pid, project, task, pm = None, OTHER, "-", "-"
             if who is not None and uid not in who:
                 continue
@@ -306,6 +323,8 @@ class PmData:
                       "day": day.isoformat(), "week": f"week of {(day - timedelta(days=day.weekday())).isoformat()}",
                       "status": r.get("status") or "unknown", "pm": pm, "billable": billable}
             seconds = int(r["seconds"] or 0)
+            if hidden_as:
+                other[hidden_as] += seconds
             groups[tuple(values[k] for k in keys)] += seconds
             counted_tasks.add(f"{project} / {task}")
             total += seconds
@@ -329,6 +348,9 @@ class PmData:
             result["note"] = f"only the first {MAX_GROUPS} of {len(ordered)} groups are listed"
         if not self.manager:
             result["scope"] = f"time on other projects than the asker's shows as '{OTHER}'"
+        if other:
+            result["other_projects"] = self._other_list(other)
+            result["other_projects_means"] = OTHER_NOTE
         if last >= self.today and (self.today - first).days < 3:
             days = (self.today - first).days + 1
             result["period_just_started"] = (f"this period has only {days} day(s) so far, up to today; "
@@ -352,15 +374,17 @@ class PmData:
             session.close()
         visible = self.visible_people()
         entries, hidden, total, hidden_seconds = [], 0, 0, 0
+        other: Dict[str, int] = defaultdict(int)
         for r in rows:
             uid, pid, project = r["userId"], r.get("projectId"), r.get("projectName") or "Idle"
             if uid not in self._users:
                 continue
             if tasks and not any(normalize(t) in normalize(r.get("taskName") or "") for t in tasks):
                 continue
-            if not self.manager and pid not in self.managed and not (pmc.is_idle(project) and uid in visible):
+            if not self.manager and pid not in self.managed and not (_open_to_pm(project) and uid in visible):
                 hidden += 1                                     # other PMs' projects: no details
                 hidden_seconds += int(r["seconds"] or 0)
+                other[r.get("userName") or str(uid)] += int(r["seconds"] or 0)
                 continue
             total += int(r["seconds"] or 0)
             if len(entries) < MAX_ENTRIES:
@@ -376,7 +400,8 @@ class PmData:
             result["note"] = f"only the first {MAX_ENTRIES} entries are listed; ask for fewer dates for the rest"
         if hidden:
             result["not_shown"] = {"entries": hidden, "hours": round(hidden_seconds / 3600, 2),
-                                   "why": f"on other PMs' projects ({OTHER}); descriptions not shown"}
+                                   "why": f"on other PMs' projects; descriptions not shown",
+                                   "by_person": self._other_list(other), "means": OTHER_NOTE}
             result["total_hours_including_not_shown"] = round((total + hidden_seconds) / 3600, 2)
         return result
 
@@ -498,6 +523,7 @@ class PmData:
                 p["projects_hours"] = {n: h for n, h in p["projects_hours"].items() if n in mine}
                 if other:
                     p["projects_hours"][OTHER] = round(other, 2)
+            result["other_projects_means"] = OTHER_NOTE
         cap = sum(p["capacity_hours"] for p in result["per_person"])
         free = sum(p["free_hours"] for p in result["per_person"])
         result.update(people=len(result["per_person"]), capacity_hours=round(cap, 2), free_hours=round(free, 2),
@@ -622,8 +648,10 @@ Which lookup:
   say so.
 - with group_by including "billable", rank people by billable_share (already computed, lowest first).
 - any other hours question: hours, with the people, projects, tasks and dates the question names.
-If a result has not_shown / Other projects, say the person also has that many hours on other projects (never
-present the visible part as all their time). If a result has ignored_filters, say which filter could not be applied.
+Other PMs' projects: results show them as "Other projects" (other_projects / not_shown.by_person: person and hours
+only). Whenever there is such time, end the answer with one short, simple line per person, e.g. "Rohan also logged
+34 h on projects you are not the PM of; those details are only visible to their PMs." and give the total with that
+time included. Do not name or guess those projects, and never present the visible part as all their time. If a result has ignored_filters, say which filter could not be applied.
 If the period asked for has only just started (e.g. "this month" on the 1st), say so and give last month too.
 Compare and rank only from the numbers in the results: subtract carefully (a change is "new - old"; an increase is
 positive), and never call something the highest, lowest or "most" without checking every item.
@@ -693,7 +721,7 @@ def system_prompt(user, ctx: Dict, today: date) -> str:
         names = sorted(ctx["names"][i] for i in ctx.get("managed") or () if i in ctx["names"])
         who = "a project manager"
         scope = ("They may see their own projects and the members of those projects (a member's time on other "
-                 f"projects only as one '{OTHER}' total). Their projects: " + "; ".join(names[:60]) + ".")
+                 f"PMs' projects only as one '{OTHER}' total). Their projects: " + "; ".join(names[:60]) + ".")
     return SYSTEM_PROMPT.format(who=who, today=today.isoformat(),
                                 approval_from=(today - timedelta(days=90)).isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope,
                                 ranges=date_ranges(today))

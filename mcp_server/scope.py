@@ -21,6 +21,8 @@ from config.settings import settings
 logger = logging.getLogger(__name__)
 
 OTHER = "Other projects"
+OTHER_NOTE = ("hours on projects the asker is not the PM of; which projects and the details are only visible to "
+              "those projects' PMs. Always say this time exists, in one simple line per person.")
 CACHE_SECONDS = 300
 _cache: Dict[str, tuple] = {}
 
@@ -106,6 +108,23 @@ class Scope:
                 r = {**r, "projects": self.project_dict(r["projects"])}
             out.append(r)
         return out
+
+    def other_projects(self, rows: Iterable[Dict]) -> List[Dict]:
+        """For a PM: members' total hours on projects outside the scope, per person (no project names), so the
+        answer can say the time exists."""
+        if self.manager:
+            return []
+        other: Dict[str, int] = {}
+        for r in rows:
+            uid = r.get("userId")
+            if not self.sees_person(uid) or uid == self.user_id:
+                continue
+            name = r.get("projectName")
+            if name is None or self.sees_project(r.get("projectId"), name):
+                continue
+            key = r.get("userName") or str(uid)
+            other[key] = other.get(key, 0) + int(r.get("seconds") or 0)
+        return [{"person": p, "hours": round(s / 3600, 2)} for p, s in sorted(other.items()) if s >= 36][:100]
 
     def project_dict(self, projects: Dict) -> Dict:
         """{project name: value} with projects outside the scope added up under OTHER (numbers or {k: number})."""

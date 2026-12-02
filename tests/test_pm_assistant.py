@@ -94,14 +94,25 @@ class PmDataTests(unittest.TestCase):
     def test_a_pm_sees_members_other_work_only_as_one_line(self):
         r = self.data().hours("2026-11-01", "2026-11-30", group_by=["person", "project"])
         got = {(g["person"], g["project"]): g["hours"] for g in r["groups"]}
-        self.assertEqual(got[("Sanket Lokhande", pa.OTHER)], 6)          # CEMCO hidden behind "Other projects"
+        self.assertEqual(got[("Sanket Lokhande", pa.OTHER)], 6)          # CEMCO grouped as "Other projects"
         self.assertEqual(got[("Sanket Lokhande", "Idle")], 2)
         self.assertEqual(got[("Outside Person", "Project Waypoint - Opportunity Portal")], 1)
         self.assertNotIn(("Outside Person", "CEMCO"), got)
+        # ...the PM is told the time exists, per person, without the project
+        self.assertEqual(r["other_projects"], [{"person": "Sanket Lokhande", "hours": 6.0}])
         self.assertNotIn("CEMCO", json.dumps(r))
+        self.assertNotIn("QA/Review", json.dumps(r))
         self.assertNotIn("Igor", json.dumps(r))
         everything = self.data(manager=True).hours("2026-11-01", "2026-11-30", group_by=["project"])
         self.assertIn("CEMCO", [g["project"] for g in everything["groups"]])
+
+    def test_leave_of_members_is_shown_not_hidden(self):
+        from database.repositories.timesheet_repo import TimesheetRepository
+        rows = [{**TASK_ROWS[4], "projectId": 30, "projectName": "Leave", "taskName": "Leave"}]
+        with mock.patch.object(TimesheetRepository, "get_user_project_task_day_totals", lambda s, a, b: rows):
+            r = self.data().hours("2026-11-01", "2026-11-30", group_by=["person", "project"])
+        self.assertEqual(r["groups"], [{"person": "Sanket Lokhande", "project": "Leave", "hours": 2.0}])
+        self.assertNotIn("other_projects", r)
 
     def test_any_pm_may_ask_idle_time_of_their_members(self):
         r = self.data().hours("2026-11-01", "2026-11-30", projects=["Idle"])
@@ -123,6 +134,9 @@ class PmDataTests(unittest.TestCase):
                               ("Project Waypoint - Opportunity Portal", "note 1"),
                               ("Project Waypoint - Opportunity Portal", "note 2"), ("Idle", "note 4")])
             self.assertEqual((r["not_shown"]["entries"], r["not_shown"]["hours"]), (1, 6.0))   # CEMCO: no description
+            self.assertEqual(r["not_shown"]["by_person"], [{"person": "Sanket Lokhande", "hours": 6.0}])
+            self.assertNotIn("CEMCO", json.dumps(r))
+            self.assertNotIn("note 3", json.dumps(r))
             self.assertEqual(r["total_hours_including_not_shown"], r["total_hours"] + 6.0)
             self.assertNotIn("CEMCO", json.dumps(r["entries"]))
             one = self.data().timesheet_entries("2026-11-01", "2026-11-30", people=["Sanket Lokhande"],
