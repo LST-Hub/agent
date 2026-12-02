@@ -2,6 +2,7 @@
 The connector's actions. Each one reads TaskSprint (read-only) and/or the agent-db and returns plain
 data that Claude turns into an answer. The summarise_* functions are pure so they can be unit tested.
 Hours are returned as decimal hours (the DB stores seconds).
+scope (mcp_server/scope.py) limits every answer to what the asker may see; None = everything (internal use).
 """
 
 import logging
@@ -70,6 +71,20 @@ def _limited(rows: List[Dict], limit: int = MAX_ROWS) -> Dict:
             **({"note": f"only the first {limit} of {len(rows)} are listed"} if len(rows) > limit else {})}
 
 
+def _scope_note(scope) -> Dict:
+    if scope is None or scope.manager:
+        return {}
+    from mcp_server.scope import OTHER
+    if scope.role == "pm":
+        return {"scope": f"only your projects and their members; time on other projects shows as '{OTHER}'"}
+    return {"scope": "only your own data"}
+
+
+def _check_scope(scope) -> None:
+    if scope is not None:
+        scope.require("management", "pm", "employee", what="LST Ops")
+
+
 def _pm_session():
     from database.connection import get_db_session
     return next(get_db_session())
@@ -98,8 +113,10 @@ def summarise_health(results, project: str = None, pm: str = None, include_data_
     }
 
 
-def project_health(project: str = None, pm: str = None, include_data_quality: bool = True) -> Dict:
+def project_health(project: str = None, pm: str = None, include_data_quality: bool = True, scope=None) -> Dict:
     from services.project_health_service import ProjectHealthService
+    if scope is not None:
+        scope.require("management", "pm", what="Project health")
     today = get_current_date()
     session = _pm_session()
     try:
@@ -107,7 +124,10 @@ def project_health(project: str = None, pm: str = None, include_data_quality: bo
                                        inactive_days=settings.health_inactive_days).check_all(today)
     finally:
         session.close()
-    return {"date": today.isoformat(), **summarise_health(results, project, pm, include_data_quality)}
+    if scope is not None:
+        results = [r for r in results if scope.sees_project(r.project_id)]
+    return {"date": today.isoformat(), **summarise_health(results, project, pm, include_data_quality),
+            **_scope_note(scope)}
 
 
 # ------------------------------------------------------------------ Teams allocations
@@ -121,8 +141,10 @@ def summarise_plans(rows: Iterable[Dict], person: str = None, project: str = Non
     return {"people": len({p["person"] for p in plans}), "plans": plans[:MAX_ROWS * 2]}
 
 
-def teams_allocations(day: str = None, person: str = None, project: str = None, refresh: bool = False) -> Dict:
+def teams_allocations(day: str = None, person: str = None, project: str = None, refresh: bool = False,
+                      scope=None) -> Dict:
     from services.teams_plans import load_plans_safe
+    _check_scope(scope)
     today = get_current_date()
     d = parse_day(day, today)
     rows = load_plans_safe(d, d)
@@ -131,9 +153,11 @@ def teams_allocations(day: str = None, person: str = None, project: str = None, 
         from agents.teams_allocation_agent import TeamsAllocationAgent
         TeamsAllocationAgent(save=True).run()    # reads the chat, saves today's plans to the agent-db
         rows, refreshed = load_plans_safe(d, d), True
+    if scope is not None:
+        rows = scope.rows(rows)
     return {"date": d.isoformat(), "read_from_chat_now": refreshed,
             "hours_none_means": "the person did not state hours",
-            **summarise_plans(rows, person, project)}
+            **summarise_plans(rows, person, project), **_scope_note(scope)}
 
 
 # ------------------------------------------------------------------ daily operations
@@ -147,13 +171,15 @@ def weekdays_between(start: date, end: date) -> List[date]:
     return days
 
 
-def summarise_daily_ops(result, person: str = None) -> Dict:
-    def keep(rows):
+def summarise_daily_ops(result, person: str = None, scope=None) -> Dict:
+    def keep(rows, drop_other=True):
+        if scope is not None:
+            rows = scope.rows(rows, drop_other=drop_other)
         return [r for r in rows if _matches(r.get("userName"), person)]
     return {
         "days": [d.isoformat() for d in result.window],
-        "overtime_over_8h": _limited(keep(result.overtime)),
-        "planned_over_8h": _limited(keep(result.over_allocations)),
+        "overtime_over_8h": _limited(keep(result.overtime, drop_other=False)),
+        "planned_over_8h": _limited(keep(result.over_allocations, drop_other=False)),
         "plan_vs_logged_gaps": _limited(keep(result.allocation_variances)),
         "entries_missing_ticket": _limited(keep(result.missing_tickets)),
         "billable_short_descriptions": _limited([dict(r, description=(r.get("description") or "")[:80])
@@ -161,9 +187,10 @@ def summarise_daily_ops(result, person: str = None) -> Dict:
     }
 
 
-def daily_operations(start: str = None, end: str = None, person: str = None) -> Dict:
+def daily_operations(start: str = None, end: str = None, person: str = None, scope=None) -> Dict:
     from services.daily_operations_service import DailyOperationsService, working_days_back
     from services.teams_plans import load_plans_safe
+    _check_scope(scope)
     today = get_current_date()
     if start or end:
         last = parse_day(end, today - timedelta(days=1))
@@ -181,13 +208,16 @@ def daily_operations(start: str = None, end: str = None, person: str = None) -> 
             days, load_plans_safe(days[0], days[-1]))
     finally:
         session.close()
-    return summarise_daily_ops(result, person)
+    return {**summarise_daily_ops(result, person, scope), **_scope_note(scope)}
 
 
 # ------------------------------------------------------------------ forecast
 
-def summarise_forecast(f, skill: str = None, person: str = None) -> Dict:
-    people = [p for p in f.people if _matches(p.skill, skill) and _matches(p.name, person)]
+def summarise_forecast(f, skill: str = None, person: str = None, scope=None) -> Dict:
+    people = [p for p in f.people if _matches(p.skill, skill) and _matches(p.name, person)
+              and (scope is None or scope.sees_person(p.user_id))]
+    def shown(p):                       # the asker's own projects in full, others' outside the scope as OTHER
+        return p.projects if scope is None or p.user_id == scope.user_id else scope.project_dict(p.projects)
     people.sort(key=lambda p: -(p.utilisation or 0))
     cap = sum(p.capacity for p in people)
     dem = sum(p.demand for p in people)
@@ -204,21 +234,22 @@ def summarise_forecast(f, skill: str = None, person: str = None) -> Dict:
                         "free_hours": hours(p.free),
                         "utilisation_pct": round(100 * p.utilisation) if p.utilisation is not None else None,
                         "projects_hours": {name: hours(v.get("confirmed", 0) + v.get("projected", 0))
-                                           for name, v in p.projects.items()}}
+                                           for name, v in shown(p).items()}}
                        for p in people[:MAX_ROWS]],
         "notes": "confirmed = PM-tool allocations and Teams day plans; projected = recent run rate",
     }
 
 
-def resource_forecast(skill: str = None, person: str = None) -> Dict:
+def resource_forecast(skill: str = None, person: str = None, scope=None) -> Dict:
     from services.forecast_service import ForecastService
     from services.teams_plans import load_plans_safe
+    _check_scope(scope)
     session = _pm_session()
     try:
         f = ForecastService(session, settings.get_ignore_id_list()).run(get_current_date(), teams_loader=load_plans_safe)
     finally:
         session.close()
-    return summarise_forecast(f, skill, person)
+    return {**summarise_forecast(f, skill, person, scope), **_scope_note(scope)}
 
 
 # ------------------------------------------------------------------ logged hours
@@ -257,8 +288,9 @@ def summarise_hours(rows: Iterable[Dict], person: str = None, project: str = Non
 
 
 def logged_hours(start: str, end: str = None, person: str = None, project: str = None, group_by: str = "person",
-                 task: str = None) -> Dict:
+                 task: str = None, scope=None) -> Dict:
     from database.repositories.timesheet_repo import TimesheetRepository
+    _check_scope(scope)
     first = parse_day(start, get_current_date())
     last = parse_day(end, first)
     if last < first:
@@ -272,9 +304,11 @@ def logged_hours(start: str, end: str = None, person: str = None, project: str =
                 else repo.get_user_project_day_totals(first, last))
     finally:
         session.close()
+    if scope is not None:
+        rows = scope.rows(rows)
     return {"from": first.isoformat(), "to": last.isoformat(),
             "note": "approved and pending timesheets of active people; rejected entries excluded",
-            **summarise_hours(rows, person, project, group_by, task)}
+            **summarise_hours(rows, person, project, group_by, task), **_scope_note(scope)}
 
 
 # ------------------------------------------------------------------ email a report to the asker
@@ -282,9 +316,13 @@ def logged_hours(start: str, end: str = None, person: str = None, project: str =
 REPORTS = ("project-health", "daily-ops", "forecast")
 
 
-def email_report(report: str, to_email: str) -> str:
-    """Build one of the standard HTML reports and email it to the person asking (only to them)."""
+def email_report(report: str, to_email: str, scope=None) -> str:
+    """Build one of the standard HTML reports and email it to the person asking (only to them). The reports
+    cover every project and person, so only management may ask for them."""
     from services.email_service import EmailService
+    if scope is not None and not scope.manager:
+        raise ValueError("The full reports cover every project and person, so only management can email them. "
+                         "Ask here about your own projects instead.")
     report = (report or "").strip().lower()
     today = get_current_date()
     session = _pm_session()
@@ -353,7 +391,7 @@ def resolve_person(query: str, users: List) -> object:
 
 
 def remind_to_post_plan(people: List[str], asker_email: str, even_if_posted: bool = False,
-                        store_factory=None, sender_factory=None, users=None) -> Dict:
+                        store_factory=None, sender_factory=None, users=None, scope=None) -> Dict:
     """Teams message from the agent account asking each person to post today's plan: the same fixed text as
     the 11:00 reminder, without the name of who asked (that is only in the server log)."""
     from utils.date_utils import is_holiday, is_weekend
@@ -380,6 +418,9 @@ def remind_to_post_plan(people: List[str], asker_email: str, even_if_posted: boo
         if u.id in ignored:                            # IGNORE_ID people never get a message
             if u.name not in {r["person"] for r in results}:
                 results.append({"person": u.name, "status": "not sent: on the ignore list (IGNORE_ID)"})
+        elif scope is not None and not scope.sees_person(u.id):
+            if u.name not in {r["person"] for r in results}:
+                results.append({"person": u.name, "status": "not sent: not a member of your projects"})
         elif u.id not in {t.id for t in targets}:
             targets.append(u)
     from agents.teams_plan_check_agent import _office_emails
@@ -431,3 +472,24 @@ def remind_to_post_plan(people: List[str], asker_email: str, even_if_posted: boo
                 "results": results}
     finally:
         store.close()
+
+
+# ------------------------------------------------------------------ audit log (management only)
+
+def audit_log(start: str = None, end: str = None, person: str = None, action: str = None, scope=None,
+              search=None) -> Dict:
+    """What the agent did and who asked: connector calls, PM questions, TaskSprint writes, messages, emails."""
+    if scope is not None and not scope.manager:
+        raise ValueError("The audit log is only for management.")
+    if search is None:
+        from services.audit import search
+    today = get_current_date()
+    last = parse_day(end, today)
+    first = parse_day(start, last - timedelta(days=6))
+    if last < first:
+        first, last = last, first
+    if (last - first).days > MAX_RANGE_DAYS:
+        raise ValueError(f"Use at most {MAX_RANGE_DAYS} days.")
+    rows = search(first, last, who=person, action=action, limit=MAX_ROWS * 2)
+    return {"from": first.isoformat(), "to": last.isoformat(), "times": "UTC",
+            "count": len(rows), "rows": rows}

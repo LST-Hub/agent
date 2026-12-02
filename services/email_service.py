@@ -72,6 +72,17 @@ class EmailService:
         return self.test_recipient, f"[TEST] {subject}", body, None
 
     def send_alert(self, to_email: Union[str, List[str]], subject: str, body: str, cc_email: Union[str, List[str]] = None, is_html: bool = False, attachments: List[dict] = None) -> bool:
+        """Send, and write who got what to the audit log (subject and recipients only)."""
+        from services import audit
+        ok = self._send_alert(to_email, subject, body, cc_email=cc_email, is_html=is_html, attachments=attachments)
+        as_text = lambda v: ", ".join(v) if isinstance(v, list) else (v or "")  # noqa: E731
+        audit.record("email", target=as_text(to_email), ok=bool(ok), result="sent" if ok else "failed",
+                     params={"subject": subject, **({"cc": as_text(cc_email)} if cc_email else {}),
+                             **({"test_mode_to": self.test_recipient} if getattr(self, "test_recipient", "") else {}),
+                             **({"attachments": [a.get("filename") for a in attachments]} if attachments else {})})
+        return ok
+
+    def _send_alert(self, to_email: Union[str, List[str]], subject: str, body: str, cc_email: Union[str, List[str]] = None, is_html: bool = False, attachments: List[dict] = None) -> bool:
         """
         Sends an email alert with optional CC and attachments.
         

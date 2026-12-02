@@ -146,6 +146,21 @@ class ChatPmRequest(Base):
     sent_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class AuditLog(Base):
+    """Who did what through the agent: connector calls, PM questions, TaskSprint writes, Teams messages, emails."""
+    __tablename__ = "audit_log"
+
+    id = Column(Integer, primary_key=True)
+    at = Column(DateTime, nullable=False, default=_utcnow, index=True)
+    actor = Column(String(255), nullable=False, index=True)   # email of who asked, or agent:<command>
+    channel = Column(String(32), nullable=False)              # connector, chat, agent
+    action = Column(String(64), nullable=False, index=True)   # tool / lookup name, teams_message, email, ...
+    target = Column(Text)                                     # recipient, project, ...
+    params = Column(Text)                                     # JSON
+    result = Column(Text)                                     # short summary or the error
+    ok = Column(Boolean, nullable=False, default=True)
+
+
 _session_factory = None
 
 

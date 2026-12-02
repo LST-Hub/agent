@@ -254,7 +254,9 @@ class ChatAllocationAgent:
             _ACKED.update(ids)             # once per message, even if handling fails and is tried again
             teams.send(email, ACK_HTML)    # Teams shows no typing for a user account; this says we are on it
         try:
-            return self._reply(store, teams, email, user, today, new)
+            from services import audit
+            with audit.acting_as(email, "chat"):    # messages sent while handling this person are theirs
+                return self._reply(store, teams, email, user, today, new)
         except Exception:
             # Never retry the same message forever: mark it handled, say sorry once, keep the details in the log
             logger.exception(f"chat-allocations failed for {email}; messages marked as error")
@@ -553,6 +555,9 @@ class ChatAllocationAgent:
             logger.exception(f"PM question from {user.name} failed; using the fixed answer")
             return self._pm_command(store, teams, email, user, message, intent, ctx)
         self._mark(store, [message], user.id, "pm_question", part)
+        from services import audit
+        audit.record("pm_question", params={"question": message.text[:500], "lookups": data.calls},
+                     result=audit.plain(part, 1000))
         logger.info(f"{user.name} (PM question, {intent.intent}) answered")
         return part
 

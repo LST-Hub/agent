@@ -33,6 +33,8 @@ from starlette.responses import PlainTextResponse
 
 from mcp_server import tools
 from mcp_server.access import allowed_rules, is_allowed, sender_rules, user_email
+from mcp_server.scope import load_scope
+from services import audit
 
 logger = logging.getLogger("mcp_server")
 
@@ -41,7 +43,9 @@ DEFAULT_REDIRECTS = "https://claude.ai/api/mcp/auth_callback,https://claude.com/
 INSTRUCTIONS = """LST Consultancy operations data from TaskSprint (the PM tool) and the Teams allocation chat.
 All tools only read data, except email_me_report (emails the asker) and remind_to_post_plan (sends Teams
 messages; confirm the names first). Hours are decimal hours. Dates are YYYY-MM-DD; 'today' and 'yesterday' also work.
-Answer in short tables. Names can be partial (e.g. 'poonam'). TaskSprint is the system PMs update to fix issues."""
+Answer in short tables. Names can be partial (e.g. 'poonam'). TaskSprint is the system PMs update to fix issues.
+Each person sees only what they may: management everything, a PM their projects and those projects' members
+(a member's time elsewhere shows as 'Other projects'), anyone else their own data. Call whoami to see the scope."""
 
 
 def _auth():
@@ -71,17 +75,35 @@ def current_user() -> str:
 CURRENT_EMAIL: contextvars.ContextVar[str] = contextvars.ContextVar("current_email", default="")
 
 
+def scope():
+    """What the asker may see (mcp_server/scope.py); call inside a tool."""
+    return load_scope(CURRENT_EMAIL.get())
+
+
 def guarded(fn):
-    """Check access, log who asked for what, run the (blocking DB) work in a worker thread so other people
-    are not kept waiting, and turn errors into a readable message. Inside fn, CURRENT_EMAIL is the asker."""
+    """Check access, log who asked for what (server log and audit log), run the (blocking DB) work in a worker
+    thread so other people are not kept waiting, and turn errors into a readable message. Inside fn,
+    CURRENT_EMAIL is the asker."""
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
         email = current_user()
         CURRENT_EMAIL.set(email)
+        audit.ACTOR.set(email)
+        audit.CHANNEL.set("connector")
         logger.info(f"{email} -> {fn.__name__} {kwargs}")
+
+        def run():
+            try:
+                result = fn(*args, **kwargs)
+            except Exception as exc:
+                audit.record(fn.__name__, params=kwargs, result=str(exc)[:500] or type(exc).__name__, ok=False)
+                raise
+            audit.record(fn.__name__, params=kwargs, result=audit.summary(result))
+            return result
+
         try:
             context = contextvars.copy_context()
-            return await anyio.to_thread.run_sync(lambda: context.run(fn, *args, **kwargs))
+            return await anyio.to_thread.run_sync(lambda: context.run(run))
         except ToolError:
             raise
         except ValueError as exc:
@@ -103,8 +125,8 @@ def build(auth=True) -> FastMCP:
     @mcp.tool(annotations=read_only)
     @guarded
     def whoami() -> dict:
-        """Who is signed in to LST Ops."""
-        return {"email": CURRENT_EMAIL.get()}
+        """Who is signed in to LST Ops, and what they may see (management, PM or own data)."""
+        return scope().describe()
 
     @mcp.tool(annotations={**read_only, "idempotentHint": True})
     @guarded
@@ -113,7 +135,7 @@ def build(auth=True) -> FastMCP:
         """Day plans people posted in the Teams allocation chat (who works on which project, hours, task).
         day: YYYY-MM-DD, 'today' (default) or 'yesterday'. refresh=True re-reads today's chat (takes up to a minute);
         today's chat is also read automatically when nothing is saved yet."""
-        return tools.teams_allocations(day=day, person=person, project=project, refresh=refresh)
+        return tools.teams_allocations(day=day, person=person, project=project, refresh=refresh, scope=scope())
 
     @mcp.tool(annotations=read_only)
     @guarded
@@ -121,21 +143,21 @@ def build(auth=True) -> FastMCP:
                        include_data_quality: bool = True) -> dict:
         """Delivery risks (schedule, effort overrun, no activity) and data-quality issues for active projects.
         Filter by part of a project name or PM name."""
-        return tools.project_health(project=project, pm=pm, include_data_quality=include_data_quality)
+        return tools.project_health(project=project, pm=pm, include_data_quality=include_data_quality, scope=scope())
 
     @mcp.tool(annotations=read_only)
     @guarded
     def daily_operations(start: Optional[str] = None, end: Optional[str] = None, person: Optional[str] = None) -> dict:
         """Timesheet checks: overtime over 8h, plans over 8h, plan vs logged gaps, entries without a ticket,
         billable entries with short descriptions. Default: the last few working days. Max 31 days."""
-        return tools.daily_operations(start=start, end=end, person=person)
+        return tools.daily_operations(start=start, end=end, person=person, scope=scope())
 
     @mcp.tool(annotations=read_only)
     @guarded
     def resource_forecast(skill: Optional[str] = None, person: Optional[str] = None) -> dict:
         """Capacity vs demand for the next 15 working days per person (confirmed allocations and Teams plans,
         plus projected run rate), utilisation and free hours. Filter by skill (e.g. 'NetSuite') or person."""
-        return tools.resource_forecast(skill=skill, person=person)
+        return tools.resource_forecast(skill=skill, person=person, scope=scope())
 
     @mcp.tool(annotations=read_only)
     @guarded
@@ -146,13 +168,14 @@ def build(auth=True) -> FastMCP:
         and/or task (e.g. 'FS - Development'), grouped by person, project or day. With a task, `tasks` lists the
         task names that were counted."""
         return tools.logged_hours(start=start, end=end, person=person, project=project, group_by=group_by,
-                                  task=task)
+                                  task=task, scope=scope())
 
     @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True})
     @guarded
     def email_me_report(report: Literal["project-health", "daily-ops", "forecast"]) -> str:
-        """Email the full standard report (HTML) to the signed-in person only."""
-        return tools.email_report(report, CURRENT_EMAIL.get())
+        """Email the full standard report (HTML) to the signed-in person only. Management only (the reports
+        cover every project and person)."""
+        return tools.email_report(report, CURRENT_EMAIL.get(), scope=scope())
 
     @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True})
     @guarded
@@ -165,7 +188,17 @@ def build(auth=True) -> FastMCP:
         email = CURRENT_EMAIL.get()
         if not is_allowed(email, sender_rules()):
             raise ToolError(f"{email} may read LST Ops but not send reminders. Ask the operations team.")
-        return tools.remind_to_post_plan(people, email, even_if_posted=even_if_posted)
+        return tools.remind_to_post_plan(people, email, even_if_posted=even_if_posted, scope=scope())
+
+    @mcp.tool(annotations=read_only)
+    @guarded
+    def audit_log(start: Optional[str] = None, end: Optional[str] = None, person: Optional[str] = None,
+                  action: Optional[str] = None) -> dict:
+        """Management only. What the agent did and who asked for it: LST Ops calls, PM questions in the Agent chat,
+        TaskSprint allocations it saved, Teams messages and emails it sent. Default: the last 7 days.
+        person: part of an email (who asked or who received). action: e.g. logged_hours, pm_question,
+        tasksprint_allocation, teams_message, email. Times are UTC."""
+        return tools.audit_log(start=start, end=end, person=person, action=action, scope=scope())
 
     return mcp
 

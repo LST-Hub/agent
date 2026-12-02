@@ -192,6 +192,13 @@ class TeamsSender:
                                    timezone(timedelta(minutes=settings.teams_utc_offset_minutes)))
 
     def send(self, recipient_email: str, html_text: str) -> SendResult:
+        from services import audit
+        result = self._send(recipient_email, html_text)
+        audit.record("teams_message", target=recipient_email, params={"text": audit.plain(html_text)},
+                     result=result.error or "sent", ok=result.ok)
+        return result
+
+    def _send(self, recipient_email: str, html_text: str) -> SendResult:
         try:
             chat_id = self.open_chat(recipient_email)
         except ValueError as exc:

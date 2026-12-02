@@ -112,4 +112,13 @@ class TaskSprintClient:
             "tasksData": [{"employeeId": int(t["employeeId"]), "taskId": int(t["taskId"]),
                            "duration": int(t["seconds"])} for t in tasks],
         }
-        self._call("POST", "/resource-allocation", json=body)
+        from services import audit
+        employees = sorted({t["employeeId"] for t in body["tasksData"]})
+        try:
+            self._call("POST", "/resource-allocation", json=body)
+        except Exception as exc:
+            audit.record("tasksprint_allocation", target=f"project {project_id}, employee(s) {employees}",
+                         params=body, result=str(exc), ok=False)
+            raise
+        audit.record("tasksprint_allocation", target=f"project {project_id}, employee(s) {employees}",
+                     params=body, result="saved")

@@ -156,6 +156,7 @@ class PmData:
         self._users = None
         self._similar: Dict[int, str] = {}     # projects whose names contain the one asked for (not counted)
         self._members = None
+        self.calls: List[Dict] = []            # lookups used (for the audit log)
 
     # ------------------------------------------------------------ who / what the asker may see
 
@@ -585,6 +586,7 @@ class PmData:
         import inspect
         accepted = set(inspect.signature(fn).parameters)
         given = {k: v for k, v in (args or {}).items() if v not in (None, "", [])}
+        self.calls.append({"lookup": name, **given})
         ignored = sorted(set(given) - accepted)              # a filter this lookup does not have: say so, run anyway
         try:
             result = fn(**{k: v for k, v in given.items() if k in accepted})

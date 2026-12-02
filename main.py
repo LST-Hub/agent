@@ -19,6 +19,7 @@ Usage:
     python main.py teams-signin [--status] [--send-only]
     python main.py chat-allocations [--dry-run | --watch]   (plans from 1:1 chats with the agent -> TaskSprint)
     python main.py tasksprint-check [--user ID]   (log in to the TaskSprint API, read only)
+    python main.py audit [--days N] [--who TEXT] [--action TEXT]   (audit log: who asked the agent what, what it sent)
     python main.py teams-signout
 
 """
@@ -122,12 +123,34 @@ def run_monday_summary():
     if not ok:
         raise RuntimeError("Failed to send Monday summary email")
 
+def arg_value(flag: str):
+    return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv and sys.argv.index(flag) + 1 < len(sys.argv) else None
+
+
+def print_audit(days: int = 7, who: str = None, action: str = None):
+    """Audit log rows of the last N days (UTC), newest first."""
+    from datetime import timedelta
+    from services.audit import search
+    from utils.date_utils import get_current_date
+    end = get_current_date()
+    rows = search(end - timedelta(days=days - 1), end, who=who, action=action, limit=500)
+    for r in rows:
+        mark = "" if r["ok"] else "  FAILED"
+        print(f"{r['at']}  {r['channel']:<9} {r['actor']:<34} {r['action']:<22} {r['target'][:40]:<40} "
+              f"{r['result'][:70]}{mark}")
+        if r["params"]:
+            print(f"{'':>20}{r['params'][:200]}")
+    print(f"{len(rows)} row(s).")
+
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: python main.py [daily|weekly|weekly-report|weekly-billable-report|project-health [--dry-run]|daily-ops [--dry-run]|followups [--dry-run]|followups-list|followups-close <id> [note]|forecast [--dry-run]|forecast-skills-template|teams-allocations [--sample FILE] [--no-save]|monday-summary|tree]")
         sys.exit(1)
 
     command = sys.argv[1].lower()
+    from services import audit
+    audit.set_actor(f"agent:{command}")
 
     try:
         if command == "daily":
@@ -227,6 +250,8 @@ def main():
         elif command == "tasksprint-check":
             from agents.chat_allocation_agent import tasksprint_check
             tasksprint_check(int(sys.argv[sys.argv.index("--user") + 1]) if "--user" in sys.argv else None)
+        elif command == "audit":
+            print_audit(days=int(arg_value("--days") or 7), who=arg_value("--who"), action=arg_value("--action"))
         elif command == "monday-summary":
             logger.info("Running Monday Summary Orchestrator...")
             run_monday_summary()
@@ -234,7 +259,7 @@ def main():
             print_tree(".")
         else:
             print(f"Unknown command: {command}")
-            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, chat-allocations, tasksprint-check, weekly-status, monday-summary, tree")
+            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, chat-allocations, tasksprint-check, audit, weekly-status, monday-summary, tree")
             sys.exit(1)
     except Exception as e:
         logger.error(f"Error executing {command} agent: {e}", exc_info=True)

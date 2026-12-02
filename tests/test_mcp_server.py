@@ -110,9 +110,11 @@ class SummaryTests(unittest.TestCase):
 class ToolWiringTests(unittest.TestCase):
     """The MCP tools through an in-memory client, with sign-in replaced by a fixed user."""
 
-    def call(self, name, args=None, user="pm@lst.com"):
+    def call(self, name, args=None, user="pm@lst.com", scope=None):
         from fastmcp import Client
         from mcp_server import server
+        from mcp_server.scope import Scope
+        scope = scope or Scope(user or "", user_id=1, name="Boss", manager=True)
 
         async def go():
             async with Client(server.build(auth=False)) as client:
@@ -126,18 +128,20 @@ class ToolWiringTests(unittest.TestCase):
                 raise ToolError("not allowed")
             return user
 
-        with mock.patch.object(server, "current_user", side_effect=fake_user):
+        with mock.patch.object(server, "current_user", side_effect=fake_user), \
+                mock.patch.object(server, "load_scope", lambda email: scope):
             return asyncio.run(go())
 
     def test_tools_are_listed(self):
         self.assertEqual(sorted(self.call("__list__")),
-                         ["daily_operations", "email_me_report", "logged_hours", "project_health",
+                         ["audit_log", "daily_operations", "email_me_report", "logged_hours", "project_health",
                           "remind_to_post_plan", "resource_forecast", "teams_allocations", "whoami"])
 
     def test_whoami_returns_the_signed_in_person(self):
         result = self.call("whoami")
         self.assertFalse(result.is_error)
-        self.assertEqual(result.data, {"email": "pm@lst.com"})
+        self.assertEqual(result.data["email"], "pm@lst.com")
+        self.assertEqual(result.data["role"], "management")
 
     def test_refused_user_gets_an_error_and_no_data(self):
         with mock.patch.object(tools, "logged_hours") as lookup:
@@ -154,7 +158,7 @@ class ToolWiringTests(unittest.TestCase):
         with mock.patch.object(tools, "email_report", return_value="Sent") as send:
             result = self.call("email_me_report", {"report": "forecast"}, user="boss@lst.com")
         self.assertFalse(result.is_error)
-        send.assert_called_once_with("forecast", "boss@lst.com")
+        send.assert_called_once_with("forecast", "boss@lst.com", scope=mock.ANY)
 
     def test_reminder_needs_mcp_senders(self):
         with mock.patch.object(tools, "remind_to_post_plan", return_value={}) as send,                 mock.patch.dict("os.environ", {"MCP_SENDERS": "boss@lst.com"}):
@@ -163,7 +167,37 @@ class ToolWiringTests(unittest.TestCase):
         self.assertTrue(refused.is_error)
         self.assertIn("not send reminders", refused.content[0].text)
         self.assertFalse(allowed.is_error)
-        send.assert_called_once_with(["sachin"], "boss@lst.com", even_if_posted=False)
+        send.assert_called_once_with(["sachin"], "boss@lst.com", even_if_posted=False, scope=mock.ANY)
+
+    def test_pm_cannot_email_full_reports_or_read_the_audit(self):
+        from mcp_server.scope import Scope
+        pm = Scope("pm@lst.com", user_id=7, name="Varad", projects={10: "TrueCore"}, people={7, 61})
+        report = self.call("email_me_report", {"report": "forecast"}, scope=pm)
+        self.assertTrue(report.is_error)
+        self.assertIn("only management", report.content[0].text)
+        self.assertIn("only for management", self.call("audit_log", {}, scope=pm).content[0].text)
+        self.assertEqual(self.call("whoami", scope=pm).data["projects"], ["TrueCore"])
+
+    def test_unknown_person_gets_no_data(self):
+        from mcp_server.scope import Scope
+        with mock.patch.object(tools, "_pm_session") as session:
+            result = self.call("logged_hours", {"start": "2026-11-01"}, scope=Scope("x@lst.com"))
+        self.assertTrue(result.is_error)
+        self.assertIn("not linked to an active TaskSprint person", result.content[0].text)
+        session.assert_not_called()
+
+    def test_every_call_is_audited(self):
+        from services import audit
+        calls = []
+        with mock.patch.object(audit, "record", lambda action, **kw: calls.append((action, audit.ACTOR.get(),
+                                                                                    audit.CHANNEL.get(), kw))):
+            self.call("whoami", user="boss@lst.com")
+            self.call("logged_hours", {"start": "someday"}, user="boss@lst.com")
+        self.assertEqual([(c[0], c[1], c[2], c[3]["ok"] if "ok" in c[3] else True) for c in calls],
+                         [("whoami", "boss@lst.com", "connector", True),
+                          ("logged_hours", "boss@lst.com", "connector", False)])
+        self.assertEqual(calls[1][3]["params"], {"start": "someday", "end": None, "person": None, "project": None,
+                                                 "group_by": "person", "task": None})
 
 
 class PlanReminderTests(unittest.TestCase):
@@ -232,6 +266,143 @@ class PlanReminderTests(unittest.TestCase):
     def test_limits(self):
         with self.assertRaisesRegex(ValueError, "At most"):
             tools.remind_to_post_plan(["a"] * 11, "x@lst.com", users=self.users)
+
+
+class ScopeTests(unittest.TestCase):
+    USERS = [mock.Mock(id=7, email="varad@tasksprint.com"), mock.Mock(id=61, email="sanket@x.com"),
+             mock.Mock(id=62, email="rushi@x.com"), mock.Mock(id=99, email="boss@x.com")]
+    for u, n in zip(USERS, ["Varad K", "Sanket L", "Rushi S", "Boss B"]):
+        u.name = n
+    PROJECTS = [{"id": 10, "name": "TrueCore", "active": 1, "pmId": 7},
+                {"id": 11, "name": "Old One", "active": 0, "pmId": 7},
+                {"id": 12, "name": "Protecta", "active": 1, "pmId": 70}]
+
+    def scope(self, email, manager_ids=(), managers=()):
+        from mcp_server.scope import build_scope
+        with mock.patch.object(tools.settings, "get_ignore_id_list", return_value=[]):
+            return build_scope(email, self.USERS, self.PROJECTS, lambda ids: [(10, 61), (10, 7)],
+                               {7: "varad@lstconsultancy.com"}, manager_ids, list(managers))
+
+    def test_roles(self):
+        pm = self.scope("Varad@LSTconsultancy.com")             # office email from active_emp.json
+        self.assertEqual((pm.role, pm.user_id, pm.projects, pm.people), ("pm", 7, {10: "TrueCore"}, {7, 61}))
+        self.assertEqual(self.scope("rushi@x.com").role, "employee")
+        self.assertEqual(self.scope("rushi@x.com").people, {62})
+        self.assertEqual(self.scope("boss@x.com", manager_ids=[99]).role, "management")
+        self.assertEqual(self.scope("ceo@lst.com", managers=allowed_rules("ceo@lst.com")).role, "management")
+        self.assertEqual(self.scope("stranger@lst.com").role, "none")
+
+    def test_rows_hide_other_people_and_projects(self):
+        pm = self.scope("varad@lstconsultancy.com")
+        rows = [{"userId": 61, "userName": "Sanket L", "projectId": 10, "projectName": "TrueCore", "task": "Dev"},
+                {"userId": 61, "userName": "Sanket L", "projectId": 12, "projectName": "Protecta", "task": "Fix"},
+                {"userId": 61, "userName": "Sanket L", "projectId": None, "projectName": "Idle", "task": ""},
+                {"userId": 62, "userName": "Rushi S", "projectId": 10, "projectName": "TrueCore", "task": "QA"}]
+        shown = pm.rows(rows)
+        self.assertEqual([(r["userName"], r["projectName"], r["task"]) for r in shown],
+                         [("Sanket L", "TrueCore", "Dev"), ("Sanket L", "Other projects", ""), ("Sanket L", "Idle", "")])
+        self.assertEqual(len(pm.rows(rows, drop_other=True)), 2)
+        own = self.scope("rushi@x.com").rows([{"userId": 62, "projectId": 12, "projectName": "Protecta", "task": "QA"}])
+        self.assertEqual(own[0]["projectName"], "Protecta")            # your own rows in full
+        self.assertEqual(pm.project_dict({"TrueCore": 3, "Protecta": 2, "Apollo": 1}),
+                         {"TrueCore": 3, "Other projects": 3})
+        self.assertEqual(self.scope("boss@x.com", manager_ids=[99]).rows(rows), rows)
+
+    def test_logged_hours_for_a_pm(self):
+        pm = self.scope("varad@lstconsultancy.com")
+        rows = [{"userId": 61, "userName": "Sanket L", "projectId": 10, "projectName": "TrueCore",
+                 "date": date(2026, 11, 2), "seconds": 3600 * 5},
+                {"userId": 61, "userName": "Sanket L", "projectId": 12, "projectName": "Protecta",
+                 "date": date(2026, 11, 2), "seconds": 3600 * 3},
+                {"userId": 62, "userName": "Rushi S", "projectId": 10, "projectName": "TrueCore",
+                 "date": date(2026, 11, 2), "seconds": 3600 * 8}]
+        with mock.patch.object(tools, "_pm_session"), \
+                mock.patch("database.repositories.timesheet_repo.TimesheetRepository.get_user_project_day_totals",
+                           lambda self, a, b: rows), \
+                mock.patch.object(tools.settings, "get_ignore_id_list", return_value=[]):
+            out = tools.logged_hours("2026-11-02", scope=pm)
+        self.assertEqual(out["groups"], [{"person": "Sanket L", "hours": 8,
+                                          "by_project": {"TrueCore": 5, "Other projects": 3}}])
+        self.assertIn("only your projects", out["scope"])
+
+    def test_project_health_only_own_projects(self):
+        pm = self.scope("varad@lstconsultancy.com")
+        results = [ProjectHealth(10, "TrueCore", 7, "Varad", "In Progress", flags=[HealthFlag("effort", "high", "Over", "")]),
+                   ProjectHealth(12, "Protecta", 70, "Rutuja", "In Progress", flags=[HealthFlag("effort", "high", "Over", "")])]
+        with mock.patch.object(tools, "_pm_session"), \
+                mock.patch("services.project_health_service.ProjectHealthService.check_all", lambda self, d: results):
+            out = tools.project_health(scope=pm)
+            with self.assertRaises(ValueError):
+                tools.project_health(scope=self.scope("rushi@x.com"))
+        self.assertEqual([p["project"] for p in out["projects"]], ["TrueCore"])
+
+    def test_pm_reminds_only_members(self):
+        from mcp_server.scope import Scope
+        users = [mock.Mock(id=61, email="s@x.com", firstName="Sanket"), mock.Mock(id=62, email="r@x.com", firstName="Rushi")]
+        users[0].name, users[1].name = "Sanket L", "Rushi S"
+        sender = mock.Mock(sender_name="Agent")
+        sender.send.return_value = mock.Mock(ok=True, error="")
+        store = mock.MagicMock()
+        store.query.return_value.filter_by.return_value.first.return_value = None
+        with mock.patch.object(tools, "get_current_date", return_value=date(2026, 11, 25)), \
+                mock.patch("utils.date_utils.is_holiday", return_value=False), \
+                mock.patch("agents.teams_plan_check_agent._office_emails", return_value={}), \
+                mock.patch("services.teams_plans.load_plans_safe", return_value=[]), \
+                mock.patch.object(tools.settings, "teams_dm_test_recipient", ""), \
+                mock.patch.object(tools.settings, "get_ignore_id_list", return_value=[]):
+            out = tools.remind_to_post_plan(["sanket", "rushi"], "pm@x.com", users=users,
+                                            store_factory=lambda: store, sender_factory=lambda s: sender,
+                                            scope=Scope("pm@x.com", 7, "Varad", projects={10: "T"}, people={7, 61}))
+        self.assertEqual({r["person"]: r["status"] for r in out["results"]},
+                         {"Rushi S": "not sent: not a member of your projects", "Sanket L": "sent"})
+
+
+class AuditTests(unittest.TestCase):
+    def session_factory(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from database.agent_store import Base
+        engine = create_engine("sqlite://")
+        Base.metadata.create_all(engine)
+        return sessionmaker(bind=engine)
+
+    def test_record_and_search(self):
+        from services import audit
+        factory = self.session_factory()
+        with audit.acting_as("varad@lst.com", "chat"):
+            audit.record("pm_question", params={"question": "hours of sanket", "lookups": [{"lookup": "hours"}]},
+                         result="Sanket logged 8 h", session_factory=factory)
+        audit.record("teams_message", target="sanket@x.com", params={"text": "hi"}, result="not found", ok=False,
+                     session_factory=factory)
+        from datetime import timedelta
+        today, a, b = date.today(), date.today() - timedelta(days=1), date.today() + timedelta(days=1)   # UTC times
+        rows = audit.search(a, b, session_factory=factory)
+        self.assertEqual([(r["action"], r["actor"], r["channel"], r["ok"]) for r in rows],
+                         [("teams_message", "agent", "agent", False), ("pm_question", "varad@lst.com", "chat", True)])
+        self.assertEqual(len(audit.search(a, b, who="sanket", session_factory=factory)), 1)
+        self.assertEqual(len(audit.search(a, b, action="pm_", session_factory=factory)), 1)
+
+    def test_record_never_raises(self):
+        from services import audit
+        def broken():
+            raise RuntimeError("db down")
+        audit.record("email", session_factory=broken)          # logged, not raised
+
+    def test_off_in_tests(self):
+        from services import audit
+        self.assertFalse(audit.enabled())
+
+    def test_summary_and_plain(self):
+        from services import audit
+        self.assertEqual(audit.summary({"count": 3, "rows": [1, 2], "note": "x"}), "count: 3, rows: 2, note: x")
+        self.assertEqual(audit.plain("<p>Hi <b>Sanket</b>,</p><p>please &amp; thanks</p>"), "Hi Sanket, please & thanks")
+
+    def test_audit_log_tool(self):
+        seen = []
+        out = tools.audit_log(start="2026-11-01", end="2026-11-07", person="varad",
+                              search=lambda a, b, who, action, limit: seen.append((a, b, who)) or [{"action": "x"}])
+        self.assertEqual(seen, [(date(2026, 11, 1), date(2026, 11, 7), "varad")])
+        self.assertEqual(out["count"], 1)
 
 
 if __name__ == "__main__":

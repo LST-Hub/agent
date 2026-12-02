@@ -20,6 +20,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
 | `weekly-status [--dry-run] [--week-start YYYY-MM-DD] [--check-workbook]` | Weekly Project Status Report draft (the sheet PMs send to management). With `WEEKLY_STATUS_WORKBOOK_URL` it is added as a new tab ("23Nov - 27Nov") to the PM's SharePoint workbook in place (Graph Excel API; existing tabs never changed) and the email to `WEEKLY_STATUS_TO` links to it; otherwise as an Excel attachment. TaskSprint fills PM, type, status, hours booked, approved billable hours, approval state, upcoming task end dates and data checks; AI drafts Weekly Report / Deliverables / Blockers from the week's descriptions (marked "Draft:"). Projects: client projects + `data/weekly_status.json` include / exclude. Fridays |
 | `approval-reminders [--dry-run] [--dm-to EMAIL]` | Mondays: each PM gets a Teams message with the hours on their projects submitted but not approved (last 90 days, older than 2 days; their own hours and IGNORE_ID people not counted), per project with who and since when, and a link to TaskSprint approvals; PM_EMAIL gets a summary of every PM's backlog. PMs in `FOLLOWUP_IGNORE_PM_IDS`, or on IGNORE_ID and not in `CHAT_PM_IDS`, get no message (still in the summary) |
 | `description-reminders [--dry-run] [--dm-to EMAIL] [--day YYYY-MM-DD] [--include-idle]` | Weekday evenings: each person whose entries for the day have no or a very short description (under 10 characters; leave and Idle left out) gets one Teams message listing them |
+| `audit [--days N] [--who TEXT] [--action TEXT]` | Audit log (agent-db `audit_log`): every connector call, PM question in the Agent chat (question, lookups, answer), TaskSprint allocation write, Teams message and email, with who asked, when and the result. `services/audit.py`; never stops the real work; `AUDIT_LOG=off` turns it off |
 | `tasksprint-check [--user ID]` | Log in to the TaskSprint API as the agent account (user 116) and list today's allocations; read only |
 | `daily [--dry-run] [--dm-to EMAIL]` | 10:00 missing/incomplete timesheet reminders; `TIMESHEET_REMINDER_CHANNEL` email, teams or both |
 | `weekly`, `weekly-report`, `weekly-billable-report`, `monday-summary` | Older weekly reminders and Excel reports (SharePoint upload) |
@@ -51,12 +52,16 @@ Teams login) lives in its own PostgreSQL `agent-db`.
 ## LST Ops connector (claude.ai)
 - `mcp_server/` is a remote MCP server: PMs and management add it in claude.ai and ask in plain words.
   Tools: `teams_allocations`, `project_health`, `daily_operations`, `resource_forecast`, `logged_hours`,
-  `email_me_report` (to the asker only), `remind_to_post_plan`, `whoami`. All read TaskSprint read-only.
+  `email_me_report` (to the asker only), `remind_to_post_plan`, `audit_log`, `whoami`. All read TaskSprint read-only.
+- Scope (`mcp_server/scope.py`, same rules as the Agent chat): management (`CHAT_MANAGER_IDS` or `MCP_MANAGERS`
+  emails) sees everything; a PM sees their active projects and those projects' members (a member's time elsewhere
+  shows as "Other projects"); anyone else only their own data; an email not linked to a TaskSprint person sees
+  nothing. `email_me_report` and `audit_log` are management only; a PM's `remind_to_post_plan` only reaches members.
 - `remind_to_post_plan` sends a Teams message from the agent account (teams-signin) asking named people to post today's
   plan (the 11:00 reminder text; it does not say who asked). Only `MCP_SENDERS` may use it (same format, empty = nobody). It follows `TEAMS_DM_TEST_RECIPIENT`,
   and sends at most one per person per day.
 - Sign-in is Microsoft Entra (separate app registration, `MCP_AZURE_*`). Who may use it: `MCP_ALLOWED_USERS`
-  (emails, `@domain` or `*`) and `MCP_SENDERS`, editable with `env_list.py`; then restart the `mcp` service.
+  (emails, `@domain` or `*`), `MCP_SENDERS` and `MCP_MANAGERS`, editable with `env_list.py`; then restart the `mcp` service.
 - On the VPS: `docker compose -f docker-compose.yml -f docker-compose.mcp.yml up -d --build mcp`
   (also after `git pull`). Logs show who asked for what: `... logs --tail 100 mcp`.
 
