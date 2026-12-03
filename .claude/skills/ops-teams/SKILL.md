@@ -20,6 +20,13 @@ description: Manage the Teams side of the operations agent - sign in the account
 6. **On the VPS** the person signs in there instead: `docker compose run --rm agent teams-signin`.
    The local login is not copied to the server.
 
+## The LST Ops Teams app (bot)
+- Who installed it and how reminders go out: `teams-bot --status`.
+- `TEAMS_SEND_VIA=auto`: reminders go through the app to people who installed it, the signed-in account for the rest.
+  The app can message the user too (no "can't message itself" limit).
+- New package after a manifest change: `teams-app-package --version 1.0.1`, then upload it again.
+- Setup and deploy: ops-deploy skill, "LST Ops Teams app".
+
 ## Status / sign out
 - `scripts\local_run.py teams-signin --status`
 - `scripts\local_run.py teams-signout`

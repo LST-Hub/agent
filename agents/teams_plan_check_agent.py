@@ -113,18 +113,19 @@ class TeamsPlanCheckAgent:
         if not result.missing:
             return
         from database.agent_store import NotificationLog, get_agent_session
-        from services.teams_sender import TeamsSender, TeamsSignInError
+        from services.teams_bot import make_sender, sender_label
+        from services.teams_sender import TeamsSignInError
         store = get_agent_session()
         try:
             try:
-                sender = TeamsSender(store)
+                sender = make_sender(store)
             except TeamsSignInError as exc:
                 result.note = str(exc)
                 logger.error(f"Teams reminders not sent: {exc}")
                 for m in result.missing:
                     m.status = "not sent (Teams login problem)"
                 return
-            result.note = f"Reminders sent from the Teams account of {sender.sender_name}" + (
+            result.note = f"Reminders sent from {sender_label(sender)}" + (
                 f" (TEST MODE: all to {self.test_recipient}, at most {TEST_MESSAGE_LIMIT})" if self.test_recipient else "") + "."
             day = result.day.isoformat()
             test_sent = 0

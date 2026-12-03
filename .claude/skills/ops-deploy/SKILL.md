@@ -50,6 +50,19 @@ Check it with `docker logs --tail 50 <name>`, then remove it with `docker rm -f 
 ## Teams sender on the VPS
 `docker compose run --rm agent teams-signin`. Forward the code to the sender (see the ops-teams skill).
 
+## LST Ops Teams app (bot service)
+- Azure (the user, once): an **Azure Bot** resource, type **Single Tenant**, with its own app registration; channel
+  **Microsoft Teams** on; messaging endpoint `https://<BOT_HOST>/api/messages`. The user puts `BOT_APP_ID`,
+  `BOT_APP_PASSWORD` (secret) and `BOT_HOST` in `.env`; DNS of `BOT_HOST` points at the VPS (Traefik gets the cert).
+- Start / update: `docker compose -f docker-compose.yml -f docker-compose.bot.yml up -d --build bot`
+  (also after `git pull`). Logs: `... logs --tail 100 bot`. Who installed it: `docker compose run --rm agent teams-bot --status`.
+- Package for people to install: `docker compose run --rm -v ./out:/app/out agent teams-app-package`
+  -> `out/lst-ops-teams-app.zip` (Teams > Apps > Manage your apps > Upload an app, or the admin adds it to the org catalog).
+- `TEAMS_SEND_VIA=auto` sends reminders through the app to people who installed it (others: the signed-in account);
+  rebuild not needed, but recreate the services that send (`bot`, `chat`, `mcp`) after the change.
+- With the app live, the `chat` service (polling the signed-in account's chats) can stay for people who have not
+  installed it; both use their own lock, so they never block each other.
+
 ## Crontab (root's crontab, `sudo crontab -e`; **the server clock is UTC**, IST = UTC + 5:30)
 ```
 # IST 10:00 missing-timesheet reminders (Teams/email per TIMESHEET_REMINDER_CHANNEL), 18:00 Wed/Fri weekly, 16:00 Mon summary

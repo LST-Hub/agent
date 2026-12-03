@@ -161,6 +161,37 @@ class AuditLog(Base):
     ok = Column(Boolean, nullable=False, default=True)
 
 
+class BotConversation(Base):
+    """A person who installed the LST Ops Teams app: where the bot writes to them (services/teams_bot.py)."""
+    __tablename__ = "bot_conversations"
+
+    id = Column(Integer, primary_key=True)
+    email = Column(String(255), nullable=False, unique=True)     # lower-case email (or UPN) from Teams
+    upn = Column(String(255))
+    name = Column(String(255))
+    aad_object_id = Column(String(64), index=True)
+    teams_user_id = Column(String(255))                          # "29:..." id in the bot conversation
+    conversation_id = Column(Text, nullable=False)
+    service_url = Column(String(255), nullable=False)
+    tenant_id = Column(String(64))
+    active = Column(Boolean, nullable=False, default=True)       # False after the person removes the app
+    installed_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
+class BotMessage(Base):
+    """Messages in a person's chat with the bot, both ways (the chat agent reads today's as context)."""
+    __tablename__ = "bot_messages"
+
+    id = Column(Integer, primary_key=True)
+    message_id = Column(String(64), nullable=False, unique=True)   # "bot:<activity id>" or "out:<uuid>"
+    email = Column(String(255), nullable=False, index=True)
+    incoming = Column(Boolean, nullable=False)                     # True: from the person
+    sender = Column(String(255))
+    text = Column(Text)
+    sent_at = Column(DateTime, nullable=False, default=_utcnow, index=True)   # UTC
+
+
 _session_factory = None
 
 

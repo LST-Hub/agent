@@ -444,7 +444,7 @@ def remind_to_post_plan(people: List[str], asker_email: str, even_if_posted: boo
     if store_factory is None:
         from database.agent_store import get_agent_session as store_factory
     if sender_factory is None:
-        from services.teams_sender import TeamsSender as sender_factory
+        from services.teams_bot import make_sender as sender_factory
     from database.agent_store import NotificationLog
     from services.teams_sender import TeamsSignInError
 

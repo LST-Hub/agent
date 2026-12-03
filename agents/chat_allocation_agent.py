@@ -135,8 +135,9 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
-                 remind=None, assistant=None):
+                 remind=None, assistant=None, lock_key: int = None):
         self.dry_run = dry_run
+        self.lock_key = lock_key or LOCK_KEY   # the Teams app (bot) uses its own, so it never waits for the chat service
         self.ack = ((os.getenv("CHAT_ACK") or "off").strip().lower() in ("on", "1", "yes", "true")
                     if ack is None else ack)
         self.today = today or office_today()
@@ -152,15 +153,14 @@ class ChatAllocationAgent:
         from database.agent_store import get_agent_session
         return get_agent_session()
 
-    @staticmethod
-    def _lock(store, take: bool = True) -> bool:
+    def _lock(self, store, take: bool = True) -> bool:
         """Postgres advisory lock so two runs never handle the same message twice (take=False releases it)."""
         try:
             if store.bind.dialect.name != "postgresql":
                 return True
             from sqlalchemy import text
             sql = "SELECT pg_try_advisory_lock(:k)" if take else "SELECT pg_advisory_unlock(:k)"
-            return bool(store.execute(text(sql), {"k": LOCK_KEY}).scalar())
+            return bool(store.execute(text(sql), {"k": self.lock_key}).scalar())
         except AttributeError:
             return True   # test store
 
@@ -190,15 +190,17 @@ class ChatAllocationAgent:
 
     # ------------------------------------------------------------ run
 
-    def run(self) -> List[Dict]:
+    def run(self, people: Optional[List[tuple]] = None) -> List[Dict]:
+        """Handle new messages of CHAT_ALLOCATION_USERS, or only of `people` ([(email, user)], from the Teams app)."""
         if is_weekend(self.today) or is_holiday(self.today):
             logger.info(f"{self.today}: weekend or company holiday, chat plans not read.")
             return []
-        emails = settings.get_chat_allocation_users()
-        if not emails:
-            logger.info("CHAT_ALLOCATION_USERS is empty: nobody's chat is read.")
-            return []
-        people = self._load_people(emails)
+        if people is None:
+            emails = settings.get_chat_allocation_users()
+            if not emails:
+                logger.info("CHAT_ALLOCATION_USERS is empty: nobody's chat is read.")
+                return []
+            people = self._load_people(emails)
         if not people:
             return []
 

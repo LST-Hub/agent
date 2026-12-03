@@ -1,0 +1,44 @@
+# LST Ops Teams app (bot endpoint), VPS only. Teams posts every message to https://${BOT_HOST}/api/messages.
+#
+# Start / update:  docker compose -f docker-compose.yml -f docker-compose.bot.yml up -d --build bot
+# Logs:            docker compose -f docker-compose.yml -f docker-compose.bot.yml logs --tail 100 bot
+# Stop:            docker compose -f docker-compose.yml -f docker-compose.bot.yml stop bot
+# Who installed:   docker compose run --rm agent teams-bot --status
+#
+# Needs in .env: BOT_APP_ID, BOT_APP_PASSWORD (secret), BOT_TENANT_ID (default TENANT_ID), BOT_HOST
+# (e.g. ops-bot.lstconsultancy.com, DNS pointing at this server), plus TRAEFIK_NETWORK / TRAEFIK_CERTRESOLVER
+# as for the mcp service. TEAMS_SEND_VIA=auto sends reminders through the app to people who installed it.
+# .env is read when the container starts: after a change run  ... up -d --force-recreate bot
+
+services:
+  bot:
+    image: agent:latest
+    build: .
+    command: ["teams-bot"]
+    env_file:
+      - .env
+    depends_on:
+      agent-db:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3978/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - default
+      - traefik
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${TRAEFIK_NETWORK:?Set TRAEFIK_NETWORK in .env}
+      - traefik.http.routers.lst-ops-bot.rule=Host(`${BOT_HOST:?Set BOT_HOST in .env}`) && PathPrefix(`/api/messages`)
+      - traefik.http.routers.lst-ops-bot.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}
+      - traefik.http.routers.lst-ops-bot.tls=true
+      - traefik.http.routers.lst-ops-bot.tls.certresolver=${TRAEFIK_CERTRESOLVER:?Set TRAEFIK_CERTRESOLVER in .env}
+      - traefik.http.services.lst-ops-bot.loadbalancer.server.port=3978
+
+networks:
+  traefik:
+    external: true
+    name: ${TRAEFIK_NETWORK:?Set TRAEFIK_NETWORK in .env}

@@ -17,6 +17,8 @@ Usage:
     python main.py approval-reminders [--dry-run] [--dm-to EMAIL]   (PMs: timesheets waiting for approval)
     python main.py description-reminders [--dry-run] [--dm-to EMAIL] [--day YYYY-MM-DD] [--include-idle]
     python main.py teams-signin [--status] [--send-only]
+    python main.py teams-bot [--status]           # the LST Ops Teams app endpoint (or who installed it)
+    python main.py teams-app-package [--out FILE] [--version X.Y.Z]
     python main.py chat-allocations [--dry-run | --watch]   (plans from 1:1 chats with the agent -> TaskSprint)
     python main.py tasksprint-check [--user ID]   (log in to the TaskSprint API, read only)
     python main.py audit [--days N] [--who TEXT] [--action TEXT]   (audit log: who asked the agent what, what it sent)
@@ -127,6 +129,24 @@ def arg_value(flag: str):
     return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv and sys.argv.index(flag) + 1 < len(sys.argv) else None
 
 
+def print_bot_status():
+    """Is the LST Ops Teams app set up, how reminders go out, and who installed it."""
+    from database.agent_store import get_agent_session
+    from services import teams_bot as tb
+    print(f"LST Ops app: {'set up' if tb.bot_configured() else 'NOT set up (BOT_APP_ID / BOT_APP_PASSWORD)'}; "
+          f"TEAMS_SEND_VIA={tb.send_mode()}")
+    store = get_agent_session()
+    try:
+        rows = tb.installs(store)
+        active = [r for r in rows if r.active]
+        print(f"Installed by {len(active)} person(s)" + (f", removed by {len(rows) - len(active)}" if len(rows) > len(active) else "") + ":")
+        for r in rows:
+            print(f"  {r.name or '?'} <{r.email}>  installed {r.installed_at:%d-%m-%Y %H:%M} UTC"
+                  + ("" if r.active else "  (removed)"))
+    finally:
+        store.close()
+
+
 def print_audit(days: int = 7, who: str = None, action: str = None):
     """Audit log rows of the last N days (UTC), newest first."""
     from datetime import timedelta
@@ -233,6 +253,15 @@ def main():
                     print(f"Teams reminders will be sent as {who}.")
             finally:
                 store.close()
+        elif command == "teams-bot":
+            if "--status" in sys.argv:
+                print_bot_status()
+            else:
+                from bot_server.app import serve
+                serve()
+        elif command == "teams-app-package":
+            from bot_server.package import build
+            print("Teams app package: " + build(out=arg_value("--out"), version=arg_value("--version") or "1.0.0"))
         elif command == "chat-allocations":
             from agents.chat_allocation_agent import ChatAllocationAgent, watch
             if "--watch" in sys.argv:
@@ -259,7 +288,7 @@ def main():
             print_tree(".")
         else:
             print(f"Unknown command: {command}")
-            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, chat-allocations, tasksprint-check, audit, weekly-status, monday-summary, tree")
+            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, tasksprint-check, audit, weekly-status, monday-summary, tree")
             sys.exit(1)
     except Exception as e:
         logger.error(f"Error executing {command} agent: {e}", exc_info=True)
