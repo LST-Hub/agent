@@ -352,6 +352,17 @@ def pm_message_html(pm_name: str, person_name: str, day: date, request: PmReques
             "they will then post it again. Thanks!")
 
 
+SELF_WORDS = {"me", "myself"}
+ADD_WORDS = {"add", "assign", "put", "include", "allocate", "attach", "map"}
+
+
+def self_request(text: str) -> bool:
+    """'add me to X', 'assign myself to Y': asking to be put on a project or task. "Give me / show me / tell me
+    the resources ..." is a question, not that."""
+    words = normalize(text).split()
+    return bool(set(words) & SELF_WORDS) and bool(set(words) & ADD_WORDS)
+
+
 def requested_html(asked: Sequence[Tuple[str, str]]) -> str:
     """Answer to "add this task to me": what the PMs were already asked today. asked: [(pm name, describe())]."""
     e = _esc

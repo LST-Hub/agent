@@ -155,6 +155,13 @@ class BuildPlanTests(unittest.TestCase):
 
     def test_requested_html(self):
         self.assertIn("Tell me the project and the task", requested_html([]))
+
+    def test_self_request_is_only_asking_to_be_added(self):
+        from services.chat_allocations import self_request
+        self.assertTrue(self_request("add me to Archival - Data Validation Testing"))
+        self.assertTrue(self_request("please assign myself to CEMCO QA"))
+        self.assertFalse(self_request("give me resource and there projects"))
+        self.assertFalse(self_request("show me who is on Flatirons"))
         self.assertIn("Asha K: add you to project Apollo", requested_html([("Asha K", "add you to project Apollo")]))
 
 

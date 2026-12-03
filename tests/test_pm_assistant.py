@@ -181,6 +181,16 @@ class PmDataTests(unittest.TestCase):
         self.assertEqual([x["person"] for x in people["people"]], ["Sanket Lokhande", "Sanket Bute"])
         self.assertEqual(people["people"][0]["member_of"], [PROJECTS[1]])
 
+    def test_people_list_billable_projects(self):
+        d = self.data(manager=True)
+        d.ctx["projects"] = {1: {"name": PROJECTS[1], "billable": 1, "pmName": "Varad Khaire"},
+                             9: {"name": PROJECTS[9], "billable": 0, "pmName": "Varad Khaire"}}
+        r = d.people(projects=["opportunity portal", "TrueCore"])
+        by = {x["person"]: x for x in r["people"]}
+        self.assertEqual(by["Sanket Lokhande"]["billable_projects"], [PROJECTS[1]])
+        self.assertEqual(by["PV Vasanth"]["billable_projects"], [])
+        self.assertIn("billable_resource", by["PV Vasanth"])
+
     def test_forecast_keeps_a_pm_to_their_people_and_projects(self):
         from mcp_server import tools
         fake = {"per_person": [

@@ -41,7 +41,7 @@ from services.allocation_matching import NameMatcher, load_aliases, normalize
 from services.chat_allocations import (
     ADD_TO_PROJECT, CANCELLED_HTML, GREETING_HTML, HELP_HTML, NOTHING_WAITING_HTML, THANKS_HTML, AllocationRow,
     ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
-    pick_task, pm_message_html, reply_html, requested_html, rows_from_json, rows_to_json,
+    pick_task, pm_message_html, reply_html, requested_html, self_request, rows_from_json, rows_to_json,
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
 from services import pm_commands as pmc
@@ -523,8 +523,7 @@ class ChatAllocationAgent:
         if intent.intent in ("my_tasks", "remind", "done", "greeting", "thanks"):
             return False
         if intent.intent == "request":
-            words = set(normalize(text).split())
-            return not (words & {"me", "myself", "mine"})
+            return not self_request(text)
         return True
 
     def _get_assistant(self):

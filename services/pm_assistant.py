@@ -128,8 +128,9 @@ TOOLS = [
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "people",
-        "description": "People facts: designation, billable, which projects each person is a member of, who is PM "
-                       "of what. Give people, or projects to list their members.",
+        "description": "People facts: designation, billable_resource (the person's own HR flag), which projects "
+                       "each person is a member of, which of those are billable projects, who is PM of what. "
+                       "Give people, or projects to list their members.",
         "parameters": {"type": "object", "properties": {"people": _NAMES, "projects": _NAMES}, "required": []}}},
     {"type": "function", "function": {
         "name": "forecast",
@@ -481,6 +482,8 @@ class PmData:
             ids = sorted({uid for _, uid in pairs if uid in self._users})
         else:
             ids = sorted(self.visible_people())
+        billable_names = {p["name"] for pid, p in (self.ctx.get("projects") or {}).items()
+                          if pid in scope_ids and p.get("billable")}
         pm_of: Dict[str, List[str]] = defaultdict(list)
         for pid, p in (self.ctx.get("projects") or {}).items():
             if pid in scope_ids and p.get("pmName"):
@@ -490,9 +493,12 @@ class PmData:
             u = self._users.get(uid)
             if u is None:
                 continue
+            member_of = sorted(projects_of.get(uid, []))
             out.append({"person": u.name, "designation": getattr(u, "designation", None) or "",
-                        "billable": bool(getattr(u, "billable", False)),
-                        "member_of": sorted(projects_of.get(uid, [])), "pm_of": sorted(pm_of.get(u.name, []))})
+                        "billable_resource": bool(getattr(u, "billable", False)),
+                        "member_of": member_of,
+                        "billable_projects": [p for p in member_of if p in billable_names],
+                        "pm_of": sorted(pm_of.get(u.name, []))})
         result = {"people": out, "count": len(ids)}
         if len(ids) > MAX_PEOPLE:
             result["note"] = f"only the first {MAX_PEOPLE} of {len(ids)} people are listed"
@@ -638,7 +644,12 @@ Which lookup:
   without reading their descriptions. When listing entries, start each line with its date (DD-MM) and hours.
 - planned / allocated hours, planned vs logged: allocations (and hours for the logged side).
 - PM, status, dates, estimate, budget used, members, tasks of a project: projects.
-- designation, billable, who is on which project, members of a project: people.
+- designation, who is on which project, members of a project: people.
+- "billable projects" = projects whose billable flag is true (projects lookup: billable; people lookup:
+  billable_projects per person). billable_resource is a flag on the person, not on projects: never conclude
+  there are no billable projects from it. "Resources on billable projects" = people's billable_projects
+  (leave out people with none).
+- "allocated to a project" with no dates = project members (say so); with dates or "today" = allocations.
 - who is free / available / overloaded, capacity, utilisation in the coming weeks: forecast (it covers only the
   next 15 working days; never use it for a past period).
 - utilisation, billable share, billable vs idle for a past period: hours with group_by ["person", "billable"]
