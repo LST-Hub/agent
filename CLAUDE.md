@@ -98,7 +98,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
   - `PM_EMAIL`: summary report recipients.
   - Test recipients and email transport settings (`EMAIL_TRANSPORT` smtp|graph, `GRAPH_SENDER_MAILBOX`).
   - Teams app: `BOT_APP_ID`, `BOT_APP_PASSWORD` (secret), `BOT_TENANT_ID` (default `TENANT_ID`), `BOT_HOST`,
-    `TEAMS_SEND_VIA` (user | auto | bot).
+    `TEAMS_SEND_VIA` (user | auto | bot), `BOT_APP_TYPE` (MultiTenant for a bot made in the Teams Developer Portal).
   - `OPENAI_ASSISTANT_MODEL`: model for PM / management questions in the Agent chat (default gpt-4.1; the rest uses `OPENAI_EXTRACTION_MODEL`, default gpt-4.1-mini).
 - `data/teams_aliases.json`: Teams chat spelling -> exact TaskSprint person or project name.
 - `data/holidays.json`: company holidays, plus floaters `{"type": "floater", "employee_ids": [..]}`.

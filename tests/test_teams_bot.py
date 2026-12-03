@@ -268,6 +268,17 @@ class WorkerTests(Base):
         self.assertEqual(w._client, "client")                          # TaskSprint login kept for the next message
 
 
+class ConnectorTests(unittest.TestCase):
+    def test_token_tenant(self):
+        http = mock.Mock()
+        http.post.return_value = mock.Mock(status_code=200, json=lambda: {"access_token": "t", "expires_in": 3600})
+        for kind, tenant in (("", TENANT), ("SingleTenant", TENANT), ("MultiTenant", "botframework.com")):
+            with self.subTest(kind), mock.patch.dict("os.environ", {"BOT_APP_ID": APP_ID, "BOT_APP_PASSWORD": "pw",
+                                                                   "BOT_TENANT_ID": TENANT, "BOT_APP_TYPE": kind}):
+                self.assertEqual(tb.BotConnector(http=http).token(), "t")
+                self.assertIn(f"/{tenant}/oauth2", http.post.call_args[0][0])
+
+
 class AppTests(Base):
     def setUp(self):
         import os

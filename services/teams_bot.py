@@ -13,7 +13,9 @@ How it fits:
         auto  the LST Ops app for people who installed it, the signed-in account for the rest
         bot   only the LST Ops app (people without it get nothing on Teams)
 
-Settings (.env): BOT_APP_ID, BOT_APP_PASSWORD (secret), BOT_TENANT_ID (default TENANT_ID), TEAMS_SEND_VIA.
+Settings (.env): BOT_APP_ID, BOT_APP_PASSWORD (secret), BOT_TENANT_ID (default TENANT_ID), TEAMS_SEND_VIA,
+BOT_APP_TYPE (SingleTenant, default: an Azure Bot; MultiTenant: a bot made in the Teams Developer Portal, which
+gets its sending token from the botframework.com tenant).
 Azure: an Azure Bot resource, single tenant, Microsoft Teams channel on, messaging endpoint
 https://<BOT_HOST>/api/messages. The Teams app package comes from `python main.py teams-app-package`.
 """
@@ -53,6 +55,12 @@ class BotAuthError(Exception):
 
 def bot_app_id() -> str:
     return (os.getenv("BOT_APP_ID") or "").strip()
+
+
+def token_tenant() -> str:
+    """Where the bot gets its sending token: our tenant (single tenant) or botframework.com (multi-tenant)."""
+    kind = (os.getenv("BOT_APP_TYPE") or "SingleTenant").strip().lower().replace("-", "").replace(" ", "")
+    return "botframework.com" if kind == "multitenant" else bot_tenant_id()
 
 
 def bot_tenant_id() -> str:
@@ -169,6 +177,7 @@ class BotConnector:
         self.app_id = app_id if app_id is not None else bot_app_id()
         self.password = password if password is not None else (os.getenv("BOT_APP_PASSWORD") or "").strip()
         self.tenant_id = tenant_id if tenant_id is not None else bot_tenant_id()
+        self.token_tenant = token_tenant() if tenant_id is None else tenant_id
         self.http = http
         self._token, self._expires = "", 0.0
         self._lock = threading.Lock()
@@ -180,7 +189,7 @@ class BotConnector:
             if not (self.app_id and self.password and self.tenant_id):
                 raise TeamsSignInError("The LST Ops app is not set up: BOT_APP_ID, BOT_APP_PASSWORD and "
                                        "BOT_TENANT_ID (or TENANT_ID) must be in .env")
-            r = self.http.post(f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/token", timeout=30,
+            r = self.http.post(f"https://login.microsoftonline.com/{self.token_tenant}/oauth2/v2.0/token", timeout=30,
                                data={"grant_type": "client_credentials", "client_id": self.app_id,
                                      "client_secret": self.password, "scope": BOT_SCOPE})
             body = r.json()
