@@ -86,6 +86,8 @@ class MatcherTests(unittest.TestCase):
     def test_alias_ignores_spacing(self):
         matcher = NameMatcher({1: "LST Activities", 2: "Protecta"}, {"SOC 2 Documentation": "LST Activities"})
         self.assertEqual(matcher.match("SOC2 documentation").id, 1)
+        tasks = NameMatcher({7: "SOC2 compliance", 8: "R & D"})
+        self.assertEqual((tasks.match("SOC 2 Compliance").id, tasks.match("soc 2 compliance").method), (7, "exact"))
 
     def test_preferred_record_wins_when_several_fit(self):
         matcher = NameMatcher({1: "OBC Associates", 2: "OBC Old"}, preferred={1})

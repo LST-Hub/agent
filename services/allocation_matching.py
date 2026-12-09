@@ -84,6 +84,10 @@ class NameMatcher:
             return Match(rid, self.records[rid], "alias")
         if key in self.by_norm:
             return self._result(self.by_norm[key], "exact")
+        # the same name with or without spaces: "SOC 2 compliance" = "SOC2 compliance"
+        same = [rid for rid, name in self.records.items() if normalize(name).replace(" ", "") == alias_key]
+        if same:
+            return self._result(same, "exact")
 
         # Every word typed is the start of a word in the record: "Mayur" -> "Mayur Malode", "Order Pilot" -> "Order Pilot - Sales Order"
         # Also the same words without spaces: "OrderPilot" -> "Order Pilot - Sales Order" and "OrderPilot - Accora".

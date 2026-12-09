@@ -474,6 +474,10 @@ class ChatAllocationAgent:
                 "employee_first_name": (user.name or "").split()[0] if user.name else "",
                 "my_projects_and_tasks": [{"project": p, "tasks": t} for p, t in
                                           my_tasks(ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"])],
+                "other_tasks_in_my_projects_i_am_not_on": [
+                    {"project": ctx["names"][p], "tasks": sorted(t["name"] for t in ts if not t["assigned"])[:25]}
+                    for p, ts in sorted(ctx["tasks"].items()) if p in ctx["active"] and any(not t["assigned"] for t in ts)
+                ][:15],
                 "plan_waiting_for_yes": [f"{r.project_name} - {r.task_name} - {r.seconds / 3600:g}h"
                                          for r in rows_from_json(pending.rows)] if pending is not None else [],
                 "allocations_already_in_tasksprint_today": len(ctx["existing"]),
@@ -491,20 +495,55 @@ class ChatAllocationAgent:
         if not intent.project:
             return requested_html(self._asked_today(store, user.id))
         prj = ctx["matcher"].match(intent.project)
-        if prj.id is None or prj.id not in ctx["active"]:
-            return f"<p>I could not find an active project '{intent.project}' in TaskSprint. Which project do you mean?</p>"
-        if prj.id not in ctx["member_ids"]:
-            request = PmRequest(ADD_TO_PROJECT, prj.id, prj.name, posted=[intent.task] if intent.task else [])
+        pid, pname, task_name = prj.id, prj.name, intent.task
+        if pid is None or pid not in ctx["active"]:
+            # "add me to SOC 2 compliance": maybe a task name, not a project
+            hits = self._task_anywhere(intent.task or intent.project, user, ctx)
+            if not hits and intent.task:
+                hits = self._task_anywhere(intent.project, user, ctx)
+            names = sorted({ctx["names"].get(p, str(p)) for p, _ in hits})
+            if len(hits) == 1:
+                pid, t = hits[0]
+                pname, task_name = ctx["names"].get(pid, str(pid)), t["name"]
+            elif len(names) > 1:
+                return (f"<p>'{pmc._esc(hits[0][1]['name'])}' is a task in more than one project: "
+                        f"{pmc._esc(', '.join(names))}. Which project do you mean?</p>")
+            else:
+                return (f"<p>I could not find an active project or task '{pmc._esc(intent.project)}' in TaskSprint. "
+                        "Which project do you mean? (Send <b>my tasks</b> for your exact names.)</p>")
+        if pid not in ctx["member_ids"]:
+            request = PmRequest(ADD_TO_PROJECT, pid, pname, posted=[task_name] if task_name else [])
         else:
-            task, problem, _, request = pick_task(intent.task or "", prj.id, prj.name, ctx["tasks"].get(prj.id, []),
+            task, problem, _, request = pick_task(task_name or "", pid, pname, ctx["tasks"].get(pid, []),
                                                   strict=True)
             if request is None:
                 if task is not None:
-                    return (f"<p>You are already on task {task['name']} in {prj.name}. Post your plan like: "
-                            f"{prj.name} - {task['name']} - 3 h</p>")
+                    return (f"<p>You are already on task {task['name']} in {pname}. Post your plan like: "
+                            f"{pname} - {task['name']} - 3 h</p>")
                 return f"<p>{problem} Which task should the PM add you to?</p>"
         note = self._ask_pms(store, teams, user, [request], ctx)[request.key]
         return f"<p>{request.problem()} {note}</p>"
+
+    def _task_anywhere(self, written: str, user, ctx) -> List[tuple]:
+        """Active tasks with this name (spaces ignored, "project" / "task" at the end left out) in active projects:
+        [(project id, task)]. The person's own projects first; then the other active projects (read-only)."""
+        import re as _re
+        key = _re.sub(r"(project|task)$", "", normalize(written or "").replace(" ", ""))
+        if not key:
+            return []
+        same = lambda t: normalize(t["name"]).replace(" ", "") == key
+        hits = [(p, t) for p, ts in ctx["tasks"].items() if p in ctx["active"] for t in ts if same(t)]
+        if hits:
+            return hits
+        others = sorted(set(ctx["active"]) - set(ctx["tasks"]))
+        if not others:
+            return []
+        session = next(get_db_session())
+        try:
+            rows = TaskRepository(session).get_active_tasks_in_projects(others, user.id)
+        finally:
+            session.close()
+        return [(t["projectId"], t) for t in rows if same(t)]
 
     def _asked_today(self, store, user_id: int) -> List[tuple]:
         from database.agent_store import ChatPmRequest

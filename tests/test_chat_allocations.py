@@ -509,6 +509,16 @@ class AgentTests(unittest.TestCase):
         self.assertIn("there is no task 'Design'", teams.sent[1][1])
         self.assertIn("to add task 'Design' in Protecta for you", teams.sent[1][1])
 
+    def test_request_naming_only_a_task(self):
+        """'add me to testing project': no project 'testing', but Protecta has a task Testing he is not on."""
+        intents = FakeIntents({"add me to testing project": Intent("request", "testing project")})
+        _, teams, _, _ = self.run_agent([self.msg("m1", "add me to testing project")], [], intents=intents)
+        self.assertEqual([t for t, _ in teams.sent], ["pm1@x.com", "sachin@x.com"])
+        self.assertIn("to put you on task 'Testing' in Protecta", teams.sent[1][1])
+        unknown = FakeIntents({"add me to Zeta": Intent("request", "Zeta")})
+        _, teams2, _, _ = self.run_agent([self.msg("m2", "add me to Zeta")], [], intents=unknown)
+        self.assertIn("could not find an active project or task 'Zeta'", teams2.sent[0][1])
+
     def test_request_naming_project_and_task(self):
         intents = FakeIntents({"add me to Protecta testing": Intent("request", "Protecta", "Testing"),
                                "add me to Protecta development": Intent("request", "Protecta", "Development")})
