@@ -518,6 +518,27 @@ class AgentTests(unittest.TestCase):
         unknown = FakeIntents({"add me to Zeta": Intent("request", "Zeta")})
         _, teams2, _, _ = self.run_agent([self.msg("m2", "add me to Zeta")], [], intents=unknown)
         self.assertIn("could not find an active project or task 'Zeta'", teams2.sent[0][1])
+        self.assertIn("Send <b>my tasks</b>", teams2.sent[0][1])
+
+    def test_similar_names_are_suggested(self):
+        from services.chat_allocations import suggest
+        tasks = {1: TASKS[1], 5: TASKS[5]}
+        self.assertEqual(suggest("Protekta app", PROJECTS, ACTIVE, MEMBER, tasks)[0], "Protecta")
+        self.assertEqual(suggest("apolo project", PROJECTS, ACTIVE, MEMBER, tasks)[0], "Apollo")
+        self.assertEqual(suggest("netsuite archival", PROJECTS, ACTIVE, MEMBER, tasks)[0],
+                         "LST NetSuite Data Archival Solution")
+        self.assertIn("Protecta - Client Call", suggest("client calls", PROJECTS, ACTIVE, MEMBER, tasks))
+        self.assertNotIn("Old Project", suggest("old projct", PROJECTS, ACTIVE, MEMBER, tasks))   # not active
+        self.assertEqual(suggest("zzqx", PROJECTS, ACTIVE, MEMBER, tasks), [])
+        intents = FakeIntents({"add me to netsuit archive": Intent("request", "netsuit archive")})
+        _, teams, _, _ = self.run_agent([self.msg("m3", "add me to netsuit archive")], [], intents=intents)
+        self.assertIn("Did you mean: <b>LST NetSuite Data Archival Solution</b>", teams.sent[0][1])
+
+    def test_plan_with_a_misspelled_project_gets_suggestions(self):
+        _, teams, client, _ = self.run_agent([self.msg("m1", "Protekta app - Development - 2h")],
+                                             [raw("Protekta app", "Development", 2, msg="m1")])
+        self.assertEqual(client.created, [])
+        self.assertIn("Project 'Protekta app' not found in TaskSprint. Did you mean: Protecta", teams.sent[0][1])
 
     def test_request_naming_project_and_task(self):
         intents = FakeIntents({"add me to Protecta testing": Intent("request", "Protecta", "Testing"),

@@ -172,6 +172,33 @@ def _add_request(plan: ChatPlan, request: PmRequest, posted: str) -> None:
         same.posted.append(posted)
 
 
+def suggest(written: str, project_names: Dict[int, str], active_ids: Iterable[int], member_ids: Iterable[int],
+            tasks_by_project: Dict[int, List[Dict]], limit: int = 3) -> List[str]:
+    """What the person may have meant by a project name that is not found: close active project names (their own
+    projects first) and tasks of their projects written as "Project - Task" (the name may be a task's)."""
+    from services.allocation_matching import similar
+    active, member = set(active_ids), set(member_ids)
+    names = {pid: project_names[pid] for pid in active if pid in project_names}
+    bonus = {n: 0.05 for pid, n in names.items() if pid in member}
+    labels = dict(zip(names.values(), names.values()))
+    for pid, tasks in tasks_by_project.items():
+        if pid in names and pid in member:
+            for t in tasks:
+                labels.setdefault(t["name"], f"{names[pid]} - {t['name']}")
+    hits = similar(written, list(labels), limit=limit * 2, bonus=bonus)
+    out = []
+    for h in hits:
+        if labels[h] not in out:
+            out.append(labels[h])
+    return out[:limit]
+
+
+def not_found_html(written: str, suggestions: Sequence[str]) -> str:
+    did = (f" Did you mean: <b>{'</b>, <b>'.join(_esc(s) for s in suggestions)}</b>?" if suggestions else
+           " Send <b>my tasks</b> for your exact project and task names.")
+    return f"I could not find an active project or task '{_esc(written)}' in TaskSprint.{did}"
+
+
 def build_plan(raw_rows: Iterable[RawAllocation], sender_names: Iterable[str], today: date,
                projects: NameMatcher, active_project_ids: Set[int], member_project_ids: Set[int],
                tasks_by_project: Dict[int, List[Dict]], existing: Sequence[Dict]) -> ChatPlan:
@@ -208,7 +235,14 @@ def build_plan(raw_rows: Iterable[RawAllocation], sender_names: Iterable[str], t
 
         prj, reason, _ = check_name("Project", raw.project, raw.project_text, projects)
         if prj is None:
-            plan.problems.append(reason + ".")
+            if "could be" not in reason:          # not found: suggest close names instead of the bare "not found"
+                written = raw.project_text or raw.project
+                found = suggest(written, projects.records, active_project_ids, member_project_ids, tasks_by_project)
+                reason = (f"Project '{written}' not found in TaskSprint" +
+                          (f". Did you mean: {', '.join(found)}?" if found else ""))
+                plan.problems.append(reason)
+            else:
+                plan.problems.append(reason + ".")
             continue
         if prj.id not in active_project_ids:
             plan.problems.append(f"{prj.name} is not active in TaskSprint, so nothing can be allocated to it.")

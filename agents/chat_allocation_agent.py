@@ -42,6 +42,7 @@ from services.chat_allocations import (
     ADD_TO_PROJECT, CANCELLED_HTML, GREETING_HTML, HELP_HTML, NOTHING_WAITING_HTML, THANKS_HTML, AllocationRow,
     ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
     pick_task, pm_message_html, reply_html, requested_html, self_request, rows_from_json, rows_to_json,
+    not_found_html, suggest,
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
 from services import chat_timesheets as cts
@@ -509,8 +510,8 @@ class ChatAllocationAgent:
                 return (f"<p>'{pmc._esc(hits[0][1]['name'])}' is a task in more than one project: "
                         f"{pmc._esc(', '.join(names))}. Which project do you mean?</p>")
             else:
-                return (f"<p>I could not find an active project or task '{pmc._esc(intent.project)}' in TaskSprint. "
-                        "Which project do you mean? (Send <b>my tasks</b> for your exact names.)</p>")
+                found = suggest(intent.project, ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"])
+                return f"<p>{not_found_html(intent.project, found)}</p>"
         if pid not in ctx["member_ids"]:
             request = PmRequest(ADD_TO_PROJECT, pid, pname, posted=[task_name] if task_name else [])
         else:
@@ -905,7 +906,9 @@ class ChatAllocationAgent:
                 return None, f"Which project is '{task}' in? Write it as Project, Task, hours, description."
             prj = ctx["matcher"].match(project)
             if prj.id is None or prj.id not in ctx["active"]:
-                return None, f"I could not find an active project '{project}'."
+                found = suggest(project, ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"])
+                return None, (f"I could not find an active project '{project}'."
+                              + (f" Did you mean: {', '.join(found)}?" if found else ""))
             if prj.id not in ctx["member_ids"]:
                 return None, (f"You are not a member of {prj.name} in TaskSprint, so it cannot go in your timesheet. "
                               f"Send 'add me to {prj.name}' and I will ask the PM.")

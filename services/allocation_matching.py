@@ -156,6 +156,34 @@ class Resolution:
     review: List[ReviewItem]
 
 
+FILLER_WORDS = {"project", "projects", "task", "tasks", "the", "a", "for", "in", "on", "of", "to", "work", "my"}
+
+
+def similarity(written: str, name: str) -> float:
+    """0..1: how close a typed name is to a real one. The best of: the whole name, the name without spaces,
+    and word by word (each typed word against the closest word of the name), so a typo in one word
+    ("Protcta", "Archivl data") or a half-remembered name ("netsuite archival") still scores well."""
+    a, b = normalize(written), normalize(name)
+    a = " ".join(w for w in a.split() if w not in FILLER_WORDS) or a
+    if not a or not b:
+        return 0.0
+    whole = SequenceMatcher(None, a, b).ratio()
+    compact = SequenceMatcher(None, a.replace(" ", ""), b.replace(" ", "")).ratio()
+    words = [w for w in a.split() if len(w) > 1] or a.split()
+    name_words = b.split()
+    per_word = sum(max(SequenceMatcher(None, w, n).ratio() for n in name_words) for w in words) / len(words)
+    return max(whole, compact, 0.9 * per_word)
+
+
+def similar(written: str, names: Sequence[str], limit: int = 3, min_score: float = 0.6,
+            bonus: Dict[str, float] = None) -> List[str]:
+    """The closest names to what was typed, best first (bonus: name -> extra score, e.g. the person's own)."""
+    bonus = bonus or {}
+    scored = sorted(((similarity(written, n) + bonus.get(n, 0.0), n) for n in set(names) if n),
+                    key=lambda x: (-x[0], x[1]))
+    return [n for s, n in scored if s >= min_score][:limit]
+
+
 def _why_unmatched(kind: str, raw: str, m: Match) -> str:
     if m.method == "ambiguous":
         return f"{kind} '{raw}' could be: {', '.join(m.candidates)}"
