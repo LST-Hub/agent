@@ -709,6 +709,11 @@ class ChatAllocationAgent:
                 open_requests = [r for r in open_requests
                                  if any(w and w in normalize(people[r.user_id].name) for w in wanted)]
             changed, already, failed = [], [], []
+            allowed = set(settings.get_chat_change_pm_ids())
+            if open_requests and not any(r.pm_id in allowed for r in open_requests):
+                return ("<p>Making these changes for you is not switched on yet; please do it in TaskSprint "
+                        "and reply <b>done</b>.</p>")
+            open_requests = [r for r in open_requests if r.pm_id in allowed]
             for r in open_requests:
                 person = people[r.user_id]
                 first = person.name.split()[0]
@@ -814,6 +819,9 @@ class ChatAllocationAgent:
         """'new project <name>': start a draft and ask for the details."""
         from database.agent_store import ChatProjectDraft, _utcnow
         from services import pm_changes as pc
+        if user.id not in set(settings.get_chat_change_pm_ids()):
+            return ("<p>Creating projects from the chat is not switched on for you yet. Please create it in "
+                    "TaskSprint.</p>")
         old = self._open_draft(store, user.id)
         if old is not None and not self.dry_run:
             old.status, old.updated_at = "cancelled", _utcnow()
@@ -888,7 +896,8 @@ class ChatAllocationAgent:
         ok, failed = [], []
         for name in r.tasks:
             try:
-                client.create_task(pid, name, r.status["id"], member_ids, billable=r.billable)
+                client.create_task(pid, name, r.status["id"], [u.id for u in r.task_people.get(name, [])],
+                                   billable=r.billable)
                 ok.append(name)
             except TaskSprintError as exc:
                 failed.append((name, str(exc)))
@@ -1020,7 +1029,9 @@ class ChatAllocationAgent:
         # Test mode: CHAT_PM_TEST_RECIPIENT (PM messages only) wins over TEAMS_DM_TEST_RECIPIENT (all Teams messages)
         test_to = settings.chat_pm_test_recipient or settings.teams_dm_test_recipient
         to = test_to or pm_email
-        can_reply = to.strip().lower() in set(settings.get_chat_allocation_users())   # the agent reads their chat
+        # "Reply add" only for PMs switched on (CHAT_CHANGE_PM_IDS) whose reply the agent reads
+        can_reply = (pm_id in set(settings.get_chat_change_pm_ids())
+                     and to.strip().lower() in set(settings.get_chat_allocation_users()))
         outcome = teams.send(to, pm_message_html(pm_name, user.name, self.today, request,
                                                  intended_for=pm_name if test_to else "", can_reply=can_reply))
         store.add(ChatPmRequest(user_id=user.id, work_date=self.today, request_key=request.key,

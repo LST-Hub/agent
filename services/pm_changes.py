@@ -141,7 +141,9 @@ def form_html(name: str, pm_name: str, types: Sequence[str]) -> str:
             "(in your own words is fine too):</p>"
             f"<p>Project name: {e(name)}<br>Client: <br>Project manager: {e(pm_name)}<br>Billable: yes / no<br>"
             f"Project type: ({e(', '.join(types))})<br>Start date: <br>Estimated end date: <br>"
-            "Estimate (hours): <br>Members: (names, comma separated)<br>Tasks: (task names, comma separated)<br>"
+            "Estimate (hours): <br>Members: (names, comma separated)<br>"
+            "Tasks, one per line with who works on it:<br>&nbsp;&nbsp;Development - Mayur, Poonam<br>"
+            "&nbsp;&nbsp;Testing - Poonam<br>&nbsp;&nbsp;Meetings - all<br>"
             "Description: </p><p>Send <b>cancel</b> to stop.</p>")
 
 
@@ -153,8 +155,13 @@ the LAST message gives (as written; null / empty when it does not give them). Th
 - billable: true / false, null when not said.
 - start_date, end_date: YYYY-MM-DD, using TODAY for words like "today", "next Monday", "end of March".
 - estimate_hours: number of hours (convert days at 8 h a day), null when not given.
-- members, tasks: names as written. members_mode / tasks_mode: "replace" when the message gives the list,
-  "add" when it adds to the list ("add Rohan too"), "remove" when it removes names, "none" otherwise.
+- members: people's names as written. members_mode: "replace" when the message gives the list, "add" when it adds
+  ("add Rohan too"), "remove" when it removes names, "none" otherwise.
+- tasks: each task with the people who work on it, as written ("Development - Mayur, Poonam" -> name Development,
+  people [Mayur, Poonam]; "all" / "everyone" -> people ["all"]; no people named -> people []).
+  tasks_mode: "replace" when the message gives the task list, "add" when it adds tasks or adds people to a task
+  ("put Rohan on Testing too"), "update" when it sets who is on named tasks ("only Mayur on Development"),
+  "remove" when it removes tasks, "none" otherwise.
 - about_project: false when the message is not about this new project at all (another question or command).
 Messages may mix English with Hindi or Marathi."""
 
@@ -169,8 +176,10 @@ EXTRACT_SCHEMA = {
         "description": {"type": ["string", "null"]},
         "members": {"type": "array", "items": {"type": "string"}},
         "members_mode": {"type": "string", "enum": ["replace", "add", "remove", "none"]},
-        "tasks": {"type": "array", "items": {"type": "string"}},
-        "tasks_mode": {"type": "string", "enum": ["replace", "add", "remove", "none"]},
+        "tasks": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["name", "people"],
+            "properties": {"name": {"type": "string"}, "people": {"type": "array", "items": {"type": "string"}}}}},
+        "tasks_mode": {"type": "string", "enum": ["replace", "add", "update", "remove", "none"]},
     },
     "required": ["about_project", "name", "client", "pm", "billable", "project_type", "start_date", "end_date",
                  "estimate_hours", "description", "members", "members_mode", "tasks", "tasks_mode"],
@@ -229,9 +238,42 @@ def merge(draft: Dict, extracted: Dict) -> Dict:
         out["billable"] = bool(extracted["billable"])
     if extracted.get("estimate_hours") is not None:
         out["estimate_hours"] = float(extracted["estimate_hours"])
-    for key in ("members", "tasks"):
-        mode = extracted.get(f"{key}_mode") or ("replace" if extracted.get(key) else "none")
-        out[key] = _merge_list(out.get(key) or [], extracted.get(key) or [], mode)
+    mode = extracted.get("members_mode") or ("replace" if extracted.get("members") else "none")
+    out["members"] = _merge_list(out.get("members") or [], extracted.get("members") or [], mode)
+    mode = extracted.get("tasks_mode") or ("replace" if extracted.get("tasks") else "none")
+    out["tasks"] = merge_tasks(out.get("tasks") or [], extracted.get("tasks") or [], mode)
+    return out
+
+
+def _task(t) -> Dict:
+    """A task as {name, people}; plain names are tasks nobody is on yet."""
+    if isinstance(t, str):
+        return {"name": t.strip(), "people": []}
+    return {"name": (t.get("name") or "").strip(), "people": [p.strip() for p in t.get("people") or [] if p.strip()]}
+
+
+def merge_tasks(old: List, new: List, mode: str) -> List[Dict]:
+    old = [_task(t) for t in old if _task(t)["name"]]
+    new = [_task(t) for t in new if _task(t)["name"]]
+    if mode == "replace" and new:
+        out = []
+    elif mode in ("add", "update", "remove"):
+        out = [dict(t) for t in old]
+    else:
+        return old
+    by = {normalize(t["name"]): t for t in out}
+    for t in new:
+        key = normalize(t["name"])
+        if mode == "remove":
+            out = [o for o in out if normalize(o["name"]) != key]
+            by.pop(key, None)
+        elif key in by:
+            have = by[key]
+            have["people"] = (_merge_list(have["people"], t["people"], "add") if mode == "add"
+                              else (t["people"] or have["people"]))
+        else:
+            out.append(t)
+            by[key] = t
     return out
 
 
@@ -261,6 +303,9 @@ def pick(query: str, options: Sequence[Dict], what: str):
     raise ValueError(f"No active {what.lower()} '{query}' in TaskSprint.{hint}")
 
 
+EVERYONE = {"all", "everyone", "everybody", "all members", "team", "whole team"}
+
+
 @dataclass
 class Resolved:
     """A draft matched with TaskSprint: ids to create it with, and what is still missing or wrong."""
@@ -274,6 +319,7 @@ class Resolved:
     estimate_hours: float = 0
     members: List[object] = field(default_factory=list)
     tasks: List[str] = field(default_factory=list)
+    task_people: Dict[str, List[object]] = field(default_factory=dict)    # task name -> people on it
     description: str = ""
     status: Optional[Dict] = None
     missing: List[str] = field(default_factory=list)
@@ -287,8 +333,9 @@ class Resolved:
 def resolve(draft: Dict, clients: Sequence[Dict], users: Sequence, types: Sequence[Dict],
             statuses: Sequence[Dict], projects: Sequence[Dict], today: date) -> Resolved:
     from mcp_server.tools import resolve_person
+    tasks = [_task(t) for t in draft.get("tasks") or [] if _task(t)["name"]]
     r = Resolved(name=(draft.get("name") or "").strip(), billable=draft.get("billable"),
-                 tasks=list(draft.get("tasks") or []), description=draft.get("description") or "",
+                 tasks=[t["name"] for t in tasks], description=draft.get("description") or "",
                  estimate_hours=float(draft.get("estimate_hours") or 0))
     for key in REQUIRED:
         value = draft.get(key)
@@ -317,6 +364,25 @@ def resolve(draft: Dict, clients: Sequence[Dict], users: Sequence, types: Sequen
                 r.members.append(u)
         except ValueError as exc:
             r.problems.append(f"Member: {exc}")
+    for t in tasks:                     # who works on each task; they become members too
+        on = []
+        for name in t["people"]:
+            if normalize(name) in EVERYONE:
+                on += [m for m in r.members if m not in on]
+                continue
+            try:
+                u = resolve_person(name, list(users))
+            except ValueError as exc:
+                r.problems.append(f"Task {t['name']}: {exc}")
+                continue
+            if u not in on:
+                on.append(u)
+            if u.id not in {m.id for m in r.members}:
+                r.members.append(u)
+        r.task_people[t["name"]] = on
+    unassigned = [t["name"] for t in tasks if not t["people"]]
+    if unassigned:
+        r.missing.append("who works on " + ", ".join(unassigned) + " (e.g. Development - Mayur, Poonam, or all)")
     r.start, r.end = _iso(draft.get("start_date")), _iso(draft.get("end_date"))
     if draft.get("start_date") and r.start is None:
         r.problems.append(f"Start date '{draft['start_date']}' is not a date.")
@@ -340,16 +406,21 @@ def summary_html(r: Resolved) -> str:
             ("Estimated end date", f"{r.end:%d-%m-%Y}" if r.end else ""),
             ("Estimate", f"{r.estimate_hours:g} h" if r.estimate_hours else ""),
             ("Status", r.status["name"] if r.status else ""),
-            ("Members", ", ".join(m.name for m in r.members)), ("Tasks", ", ".join(r.tasks)),
-            ("Description", r.description)]
-    text = "<p>New project so far:</p><ul>" + "".join(f"<li>{k}: <b>{e(v)}</b></li>" for k, v in rows if v) + "</ul>"
+            ("Members", ", ".join(m.name for m in r.members)), ("Description", r.description)]
+    text = "<p>New project so far:</p><ul>" + "".join(f"<li>{k}: <b>{e(v)}</b></li>" for k, v in rows if v)
+    if r.tasks:
+        lines = []
+        for t in r.tasks:
+            who = ", ".join(p.name for p in r.task_people.get(t, [])) or "nobody yet"
+            lines.append(f"<li><b>{e(t)}</b>: {e(who)}</li>")
+        text += "<li>Tasks:<ul>" + "".join(lines) + "</ul></li>"
+    text += "</ul>"
     if r.problems:
         text += "<p>Please fix:</p><ul>" + "".join(f"<li>{e(p)}</li>" for p in r.problems) + "</ul>"
     if r.missing:
         text += f"<p>Still needed: {e(', '.join(r.missing))}.</p>"
     if r.ready:
-        text += ("<p><b>Reply yes to create it in TaskSprint</b> (every member is put on every task), "
-                 "send a change, or <b>cancel</b>.</p>")
+        text += "<p><b>Reply yes to create it in TaskSprint</b>, send a change, or <b>cancel</b>.</p>"
     else:
         text += "<p>Send the rest (or <b>cancel</b>).</p>"
     return text

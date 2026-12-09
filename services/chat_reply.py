@@ -13,7 +13,6 @@ from typing import Dict, Sequence
 
 logger = logging.getLogger(__name__)
 
-CONTEXT_MESSAGES = 8
 MAX_REPLY_CHARS = 1200
 
 SYSTEM_PROMPT = """You are "Agent", the operations assistant of LST Consultancy, chatting with an employee in Microsoft Teams.
@@ -45,7 +44,8 @@ def facts_text(facts: Dict) -> str:
 
 
 def build_prompt(text: str, context: Sequence, facts: Dict) -> str:
-    lines = [f"{m.sender}: {m.text[:400]}" for m in list(context)[-CONTEXT_MESSAGES:]]
+    from services.chat_context import day_context
+    lines = [f"{m.sender}: {text}" for m, text in day_context(context, per_message=400)]
     earlier = ("EARLIER MESSAGES TODAY:\n" + "\n".join(lines) + "\n\n") if lines else ""
     return f"FACTS:\n{facts_text(facts)}\n\n{earlier}LAST MESSAGE FROM THE EMPLOYEE:\n{text[:2000]}"
 

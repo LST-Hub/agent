@@ -137,6 +137,9 @@ class AppSettings:
 
     # Management in the Agent chat: PM commands over all projects (user IDs); PMs see only their own projects
     chat_manager_ids: str = field(default_factory=lambda: os.getenv("CHAT_MANAGER_IDS", ""))
+    # PMs (user IDs) for whom the agent changes TaskSprint from the chat: their "add" reply puts the person on the
+    # project / task, and they may create projects with "new project". Empty = nobody.
+    chat_change_pm_ids: str = field(default_factory=lambda: os.getenv("CHAT_CHANGE_PM_IDS", ""))
     # Who gets the weekly project status draft (weekly-status); empty = PM_EMAIL
     weekly_status_to: str = field(default_factory=lambda: os.getenv("WEEKLY_STATUS_TO", ""))
     # SharePoint link to the PM's status workbook: each week is added as a new tab (empty = Excel attachment only)
@@ -148,6 +151,9 @@ class AppSettings:
 
     def get_chat_manager_ids(self) -> List[int]:
         return self._parse_id_list(self.chat_manager_ids)
+
+    def get_chat_change_pm_ids(self) -> List[int]:
+        return self._parse_id_list(self.chat_change_pm_ids)
 
     def get_chat_pm_ids(self) -> List[int]:
         return self._parse_id_list(self.chat_pm_ids)

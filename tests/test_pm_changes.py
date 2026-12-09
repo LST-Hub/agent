@@ -65,13 +65,28 @@ class DraftTests(unittest.TestCase):
         return pc.resolve(data, CLIENTS, USERS, TYPES, STATUSES, PROJECTS, TODAY)
 
     def test_merge_adds_and_replaces(self):
+        dev, qa = {"name": "Dev", "people": ["Mayur"]}, {"name": "QA", "people": []}
         d = pc.merge({"name": "X", "members": ["Mayur"]}, {"client": "Acme Corp", "members": ["Poonam"],
-                                                            "members_mode": "add", "tasks": ["Dev", "QA"],
+                                                            "members_mode": "add", "tasks": [dev, qa],
                                                             "tasks_mode": "replace", "billable": False})
         self.assertEqual((d["client"], d["members"], d["tasks"], d["billable"]),
-                         ("Acme Corp", ["Mayur", "Poonam"], ["Dev", "QA"], False))
-        d = pc.merge(d, {"tasks": ["QA"], "tasks_mode": "remove", "members": [], "members_mode": "none"})
-        self.assertEqual((d["tasks"], d["members"]), (["Dev"], ["Mayur", "Poonam"]))
+                         ("Acme Corp", ["Mayur", "Poonam"], [dev, qa], False))
+        d = pc.merge(d, {"tasks": [{"name": "qa", "people": ["Poonam"]}], "tasks_mode": "add"})
+        self.assertEqual(d["tasks"][1]["people"], ["Poonam"])                     # people added to QA
+        d = pc.merge(d, {"tasks": [{"name": "Dev", "people": ["Poonam"]}], "tasks_mode": "update"})
+        self.assertEqual(d["tasks"][0]["people"], ["Poonam"])                     # only Poonam on Dev now
+        d = pc.merge(d, {"tasks": [{"name": "QA", "people": []}], "tasks_mode": "remove",
+                         "members": [], "members_mode": "none"})
+        self.assertEqual(([t["name"] for t in d["tasks"]], d["members"]), (["Dev"], ["Mayur", "Poonam"]))
+
+    def test_each_task_needs_its_people(self):
+        r = self.resolve({"name": "Acme Portal", "members": ["Mayur", "Poonam"],
+                          "tasks": [{"name": "Development", "people": ["Mayur"]},
+                                    {"name": "Meetings", "people": ["all"]}, {"name": "Testing", "people": []}]})
+        self.assertEqual([u.name for u in r.task_people["Development"]], ["Mayur Malode"])
+        self.assertEqual([u.name for u in r.task_people["Meetings"]], ["Mayur Malode", "Poonam Shah"])
+        self.assertTrue(any("who works on Testing" in m for m in r.missing))
+        self.assertIn("<b>Testing</b>: nobody yet", pc.summary_html(r))
 
     def test_missing_and_problems(self):
         r = self.resolve({"name": "Protecta", "client": "Acme", "pm": "Sachin"})
@@ -83,11 +98,24 @@ class DraftTests(unittest.TestCase):
     def test_ready_draft(self):
         r = self.resolve({"name": "Acme Portal", "client": "acme corp", "pm": "Sachin", "billable": True,
                           "project_type": "time and material", "start_date": "2026-12-01",
-                          "members": ["Mayur", "Poonam"], "tasks": ["Development"], "estimate_hours": 40})
+                          "members": ["Mayur"], "estimate_hours": 40,
+                          "tasks": [{"name": "Development", "people": ["Mayur", "Poonam"]}]})
         self.assertTrue(r.ready, r.problems + r.missing)
         self.assertEqual((r.client["id"], r.pm.id, r.project_type["id"], r.status["name"]),
                          (1, 60, 2, "Not Started"))     # starts after TODAY
         self.assertIn("Reply yes to create it", pc.summary_html(r))
+        self.assertEqual([m.name for m in r.members], ["Mayur Malode", "Poonam Shah"])   # task people are members
+
+
+class ContextTests(unittest.TestCase):
+    def test_whole_day_within_the_size_limit(self):
+        from types import SimpleNamespace
+        from services.chat_context import day_context
+        msgs = [SimpleNamespace(sender="A", text=f"<p>message {i}</p>") for i in range(100)]
+        self.assertEqual(len(day_context(msgs)), 100)                     # a normal day: everything
+        kept = day_context(msgs, per_message=20, budget=100)
+        self.assertEqual([t for _, t in kept][-1], "message 99")          # the newest are kept
+        self.assertLess(len(kept), 100)
 
 
 class SeqHttp:
@@ -169,7 +197,8 @@ class FakeProjectExtractor:
         return {"about_project": True, "name": None, "client": "Acme Corp", "pm": None, "billable": True,
                 "project_type": "Fixed billing", "start_date": "2026-11-27", "end_date": None, "estimate_hours": 80,
                 "description": None, "members": ["Mayur", "Poonam"], "members_mode": "replace",
-                "tasks": ["Development", "Testing"], "tasks_mode": "replace"}
+                "tasks": [{"name": "Development", "people": ["Mayur", "Poonam"]},
+                          {"name": "Testing", "people": ["Poonam"]}], "tasks_mode": "replace"}
 
 
 class ChatFlowTests(unittest.TestCase):
@@ -178,13 +207,16 @@ class ChatFlowTests(unittest.TestCase):
     pm_of = {1}
     run_agent, msg, setUp = tca.PmCommandTests.run_agent, tca.PmCommandTests.msg, tca.PmCommandTests.setUp
 
+    change_ids = "60"
+
     def say(self, text, client, intent=None):
         from agents import chat_allocation_agent as ca
         self.count = getattr(self, "count", 0) + 1
         intents = FakeIntents({text: intent} if intent else {})
         lookups = (CLIENTS, TYPES, STATUSES, PROJECTS, self.people)
         with mock.patch.object(ca.ChatAllocationAgent, "_project_lookups", lambda s: lookups), \
-                mock.patch.object(pc, "OpenAIProjectExtractor", FakeProjectExtractor):
+                mock.patch.object(pc, "OpenAIProjectExtractor", FakeProjectExtractor), \
+                mock.patch.object(ca.settings, "chat_change_pm_ids", self.change_ids):
             _, teams, _, _ = self.run_agent([self.msg(f"c{self.count}", text)], [], store=self.store,
                                             intents=intents, client=client)
         return teams
@@ -228,9 +260,17 @@ class ChatFlowTests(unittest.TestCase):
         self.assertEqual(client.calls, [])                  # nothing before yes
         done = self.say("yes", client).sent[0][1]
         self.assertEqual(client.calls[0], ("create_project", "Acme Portal", 1, 60, 3, (61, 62), True))
-        self.assertEqual([c[2] for c in client.calls[1:]], ["Development", "Testing"])
+        self.assertEqual([c[2:] for c in client.calls[1:]], [("Development", 3, (61, 62)), ("Testing", 3, (62,))])
         self.assertIn("Created project <b>Acme Portal</b>", done)
         self.assertEqual(self.store.of("ChatProjectDraft")[0].status, "created")
+
+    def test_only_switched_on_pms(self):
+        self.change_ids = "4,65"
+        self.request(11, "assign:1:testing", "put you on task 'Testing' in Protecta")
+        client = FakeChangeClient()
+        self.assertIn("not switched on", self.say("add", client).sent[0][1])
+        self.assertIn("not switched on", self.say("new project Acme Portal", client).sent[0][1])
+        self.assertEqual(client.calls, [])
 
     def test_cancel_new_project(self):
         client = FakeChangeClient()

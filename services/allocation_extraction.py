@@ -191,10 +191,11 @@ class OpenAIAllocationExtractor:
         """All allocations in `messages` (oldest first), processed in batches with earlier messages as context.
         context: messages before the first one (e.g. the agent's question that "2 h" answers); never extracted."""
         rows: List[RawAllocation] = []
-        earlier = list(context)[-CONTEXT_MESSAGES:]
+        from services.chat_context import day_context
+        earlier = [m for m, _ in day_context(context)]        # the whole day of a 1:1 chat (within a size limit)
         for start in range(0, len(messages), TARGET_BATCH_SIZE):
             targets = messages[start:start + TARGET_BATCH_SIZE]
-            context = (earlier + list(messages[:start]))[-CONTEXT_MESSAGES:]
+            context = earlier + list(messages[:start])[-CONTEXT_MESSAGES:]
             ref_to_id = {f"m{i}": m.id for i, m in enumerate(targets, start=1)}
             data = self._call(build_user_prompt(targets, context, people, projects))
             batch = parse_extraction(data, ref_to_id)

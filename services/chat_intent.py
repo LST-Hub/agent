@@ -26,7 +26,6 @@ PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_proj
 PERIOD_INTENTS = ("logged_hours", "idle_hours", "missing_timesheet")
 INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other") + PM_INTENTS
 PERIODS = ("today", "yesterday", "this_week", "last_week", "this_month", "last_month")
-CONTEXT_MESSAGES = 6
 
 SYSTEM_PROMPT = """You classify the LAST message an employee sent in a Microsoft Teams chat with the company's operations
 agent. The agent saves the employee's work plan for today (project, task, hours) in the project tool TaskSprint after the
@@ -115,7 +114,8 @@ def _iso(value) -> Optional[date]:
 
 
 def build_prompt(text: str, context: Sequence = (), role: str = "employee", today: Optional[date] = None) -> str:
-    lines = [f"{m.sender}: {m.text[:500]}" for m in list(context)[-CONTEXT_MESSAGES:]]
+    from services.chat_context import day_context
+    lines = [f"{m.sender}: {text}" for m, text in day_context(context, per_message=500)]
     earlier = ("EARLIER MESSAGES (context only):\n" + "\n".join(lines) + "\n\n") if lines else ""
     who = ("SENDER: a project manager (team commands are likely).\n\n" if role in ("pm", "manager")
            else "SENDER: an employee (not a project manager).\n\n")

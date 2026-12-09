@@ -39,7 +39,6 @@ logger = logging.getLogger(__name__)
 MAX_DAYS = 366
 MAX_GROUPS = 60
 MAX_ROUNDS = 5
-CONTEXT_MESSAGES = 8
 OTHER = "Other projects"
 OTHER_NOTE = ("hours on projects the asker is not the PM of; which projects and the details are only visible to "
               "those projects' PMs")
@@ -793,9 +792,9 @@ class OpenAIPmAssistant:
 
     def answer(self, question: str, context: Sequence, data: PmData) -> str:
         messages = [{"role": "system", "content": system_prompt(data.user, data.ctx, data.today)}]
-        for m in list(context)[-CONTEXT_MESSAGES:]:
-            messages.append({"role": "user" if m.sender == data.user.name else "assistant",
-                             "content": re.sub(r"<[^>]+>", " ", m.text)[:1500]})
+        from services.chat_context import day_context
+        for m, text in day_context(context, per_message=1500):
+            messages.append({"role": "user" if m.sender == data.user.name else "assistant", "content": text})
         messages.append({"role": "user", "content": question[:2000]})
         for _ in range(MAX_ROUNDS):
             msg = self.client.chat.completions.create(model=self.model, temperature=0, messages=messages,
