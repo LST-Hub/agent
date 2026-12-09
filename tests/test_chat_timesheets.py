@@ -51,6 +51,17 @@ class LineTests(unittest.TestCase):
         self.assertIn("needs a ticket number", todo[2])
         self.assertFalse(cts.ready(lines))
 
+    def test_leave_and_idle_need_no_description(self):
+        lines = [cts.Line(6, "Leave", 12, "Full - Day Leave", 8 * 3600),
+                 cts.Line(7, "Idle", 15, "Idle", 3600, "bench"),
+                 cts.Line(130, "Accounts", 802, "Idle", 1800),
+                 cts.Line(30, "HR Activities", 119, "Employee leave", 3600, "x")]
+        self.assertEqual([cts.time_off(l) for l in lines], ["leave", "idle", "idle", ""])
+        self.assertEqual(cts.problems(lines), ["4. HR Activities - Employee leave: please write a little more than 'x'"])
+        self.assertEqual([e["description"] for e in cts.entries(lines[:3])], ["Full - Day Leave", "bench", "Idle"])
+        self.assertIn("Full - Day Leave - 8 h - <i>no description needed</i>", cts.summary_html(TODAY, lines[:1]))
+        self.assertTrue(cts.ready(lines[:3]))
+
     def test_apply_by_number_name_order_and_changes(self):
         lines, _ = cts.plan_lines(PLAN, [])
         got = {"updates": [upd(1, description="Login page fixes"),

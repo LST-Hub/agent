@@ -82,6 +82,23 @@ def _hours(seconds: int) -> str:
     return f"{seconds / 3600:g} h" if seconds else "hours?"
 
 
+def time_off(line: Line) -> str:
+    """'leave' (the Leave project: full / half day, early leave), 'idle' (the Idle project or an Idle task) or "".
+    Those lines need no description: the person may give one, else the task name is saved."""
+    from utils.constants import LEAVE_PROJECT_KEYWORDS
+    project = (line.project_name or "").strip().lower()
+    if any(kw in project for kw in LEAVE_PROJECT_KEYWORDS):
+        return "leave"
+    if normalize(line.project_name or "") == "idle" or normalize(line.task_name or "") == "idle":
+        return "idle"
+    return ""
+
+
+def description_for(line: Line) -> str:
+    """What is saved as the description: the person's words, or for leave / idle the task name."""
+    return line.description.strip() or (line.task_name.strip() if time_off(line) else "")
+
+
 def problems(lines: Sequence[Line]) -> List[str]:
     """What is still needed before the timesheet can be saved."""
     out = []
@@ -89,7 +106,9 @@ def problems(lines: Sequence[Line]) -> List[str]:
         name = f"{i}. {l.project_name} - {l.task_name}"
         if not l.seconds:
             out.append(f"{name}: how many hours?")
-        if not l.description.strip():
+        if time_off(l):
+            pass                                    # leave / idle: any description, or none
+        elif not l.description.strip():
             out.append(f"{name}: what did you do? (a short description)")
         elif len(l.description.strip()) < MIN_DESCRIPTION:
             out.append(f"{name}: please write a little more than '{l.description.strip()}'")
@@ -105,7 +124,8 @@ def ready(lines: Sequence[Line]) -> bool:
 def _list_html(lines: Sequence[Line]) -> str:
     items = []
     for l in lines:
-        desc = f" - {_esc(l.description)}" if l.description.strip() else " - <i>description needed</i>"
+        desc = (f" - {_esc(l.description)}" if l.description.strip()
+                else " - <i>no description needed</i>" if time_off(l) else " - <i>description needed</i>")
         ticket = f" (ticket {_esc(l.ticket)})" if l.ticket.strip() else ""
         items.append(f"<li><b>{_esc(l.project_name)}</b> - {_esc(l.task_name)} - {_hours(l.seconds)}{ticket}{desc}</li>")
     return "<ol>" + "".join(items) + "</ol>"
@@ -132,7 +152,8 @@ def prompt_html(day: date, lines: Sequence[Line], skipped: Sequence[str] = (), u
     return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}. Your plan:</p>{_list_html(lines)}{done}"
             "<p>Reply with what you did on each, as <b>Project, Task, description</b> (one line each; or by number: "
             "<i>1. what you did</i>). You can change hours (<i>Testing 4h</i>), drop work you did not do "
-            "(<i>remove 2</i>) or add other work the same way. I will show you everything before saving; "
+            "(<i>remove 2</i>) or add other work the same way (leave: <i>Leave, Full - Day Leave</i>; idle: "
+            "<i>Idle, 2h</i>; these need no description). I will show you everything before saving; "
             "<b>cancel</b> stops.</p>")
 
 
@@ -177,6 +198,9 @@ EXTRACT_PROMPT = """You read a person's chat reply about TODAY'S TIMESHEET. You 
 - ticket: a ticket / issue number they give for that line; else null.
 - remove: true when they say they did not work on that line ("remove 2", "didn't do testing").
 - Work on a task that is not in the lines: line = 0, project and task as written, with hours and description.
+- Leave and idle time are lines too: leave is project "Leave" with task "Full - Day Leave", "Half - Day Leave" or
+  "Early Leave / Late Coming"; idle / bench time is project "Idle", task "Idle". They need no description (null
+  unless the person gives one).
 - project / task: as written for line 0; for numbered lines repeat the line's names.
 - about_timesheet: false when the message is not about the timesheet (a question, greetings, a plan for tomorrow,
   something else); then updates = []."""
@@ -281,7 +305,7 @@ def entries(lines: Sequence[Line]) -> List[Dict]:
     out = []
     for l in lines:
         e = {"projectId": l.project_id, "taskId": l.task_id, "duration": int(l.seconds),
-             "description": l.description.strip()}
+             "description": description_for(l)}
         if l.ticket.strip():
             e["ticket"] = l.ticket.strip()
         if l.allocation_id:
