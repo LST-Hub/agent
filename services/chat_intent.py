@@ -12,7 +12,8 @@ Everyone:
   thanks    - thank you, ok thanks
   other     - anything else
 Project managers (see pm_commands):
-  team_today, not_posted, remind, done, project_health, logged_hours, idle_hours, missing_timesheet
+  team_today, not_posted, remind, done, approve, new_project, project_health, logged_hours, idle_hours,
+  missing_timesheet
 """
 
 import json
@@ -20,8 +21,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import List, Optional, Sequence
 
-PM_INTENTS = ("team_today", "not_posted", "remind", "done", "project_health", "logged_hours", "idle_hours",
-              "missing_timesheet")
+PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "project_health",
+              "logged_hours", "idle_hours", "missing_timesheet")
 PERIOD_INTENTS = ("logged_hours", "idle_hours", "missing_timesheet")
 INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other") + PM_INTENTS
 PERIODS = ("today", "yesterday", "this_week", "last_week", "this_month", "last_month")
@@ -51,6 +52,10 @@ intent:
 - "remind": remind people to post today's plan ("remind Mayur and Poonam", "remind everyone who hasn't posted",
   "send reminder to pending people").
 - "done": a PM says they have made the change the agent asked for ("done", "added him", "I have assigned the task").
+- "approve": a PM tells the agent to make the change it asked for ITSELF ("add him", "yes add Sachin", "go ahead",
+  "create the task", "approve"). people = the names written, if any. Not "done" (the PM made it).
+- "new_project": a PM wants a new project created in TaskSprint ("create a new project Acme Portal", "new project
+  for client X"). project = the new project's name as written (null if not given).
 - "project_health": delivery risks / status of projects ("project health", "how is Protecta doing", "any risks").
 - "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month"),
   and what people did: timesheet descriptions, "what did Rohan do in LST-Training", "summarise his work".

@@ -135,7 +135,7 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
-                 remind=None, assistant=None, lock_key: int = None):
+                 remind=None, assistant=None, lock_key: int = None, project_extractor=None, lookups=None):
         self.dry_run = dry_run
         self.lock_key = lock_key or LOCK_KEY   # the Teams app (bot) uses its own, so it never waits for the chat service
         self.ack = ((os.getenv("CHAT_ACK") or "off").strip().lower() in ("on", "1", "yes", "true")
@@ -144,6 +144,8 @@ class ChatAllocationAgent:
         self._teams, self._client, self._extractor, self._store = teams, client, extractor, store
         self._intents, self._writer, self._remind = intents, writer, remind
         self._assistant = assistant          # False: fixed PM answers only (tests, or no AI)
+        self._project_extractor = project_extractor
+        self._lookups = lookups              # tests: (clients, types, statuses, projects)
 
     # ------------------------------------------------------------ setup
 
@@ -286,7 +288,15 @@ class ChatAllocationAgent:
                 parts.append(self._read_plan(store, teams, user, list(buffer), ctx, before(buffer[0])))
                 buffer.clear()
 
+        draft = self._open_draft(store, user.id) if ctx["managed"] else None
         for m in new:
+            if draft is not None:          # a PM describing a new project: their messages go there first
+                part = self._draft_message(store, teams, user, m, draft, ctx)
+                if part is not None:
+                    flush()
+                    parts.append(part)
+                    draft = self._open_draft(store, user.id)
+                    continue
             kind = classify_reply(m.text)
             if kind in ("yes", "no"):
                 flush()
@@ -520,7 +530,7 @@ class ChatAllocationAgent:
         """For a PM / management: every message goes to the assistant, except their own plan ("plan" is handled
         before this), "my tasks", the actions remind / done, short greetings and thanks, and asking to be added
         THEMSELVES to a project or task. So a misread question still reaches the lookups."""
-        if intent.intent in ("my_tasks", "remind", "done", "greeting", "thanks"):
+        if intent.intent in ("my_tasks", "remind", "done", "approve", "new_project", "greeting", "thanks"):
             return False
         if intent.intent == "request":
             return not self_request(text)
@@ -570,6 +580,7 @@ class ChatAllocationAgent:
             try:
                 handler = {"team_today": self._pm_team_today, "not_posted": self._pm_not_posted,
                            "remind": self._pm_remind, "done": self._pm_done,
+                           "approve": self._pm_approve, "new_project": self._pm_new_project,
                            "project_health": self._pm_health, "logged_hours": self._pm_hours,
                            "idle_hours": self._pm_idle, "missing_timesheet": self._pm_timesheets}[intent.intent]
                 part = handler(store, teams, email, user, intent, ctx)
@@ -669,6 +680,220 @@ class ChatAllocationAgent:
         finally:
             session.close()
         return pmc.done_html(fixed, still_open)
+
+    # ------------------------------------------------------------ PM-approved TaskSprint changes
+
+    def _pm_approve(self, store, teams, email, user, intent, ctx) -> str:
+        """The PM replied "add" (or "add Sachin", "go ahead") to the agent's requests: make the change in
+        TaskSprint as the agent account and tell each person. Only requests sent to this PM (or to them as the
+        test recipient) in the last 7 days, and only those not done yet."""
+        from database.agent_store import ChatPmRequest, NotificationLog
+        from services import pm_changes as pc
+        since = self.today - timedelta(days=7)
+        latest: Dict[tuple, object] = {}
+        for r in store.query(ChatPmRequest).filter_by(success=True).order_by(ChatPmRequest.id).all():
+            if r.work_date >= since and (r.pm_id == user.id or (r.recipients or "").lower() == email.lower()):
+                latest[(r.user_id, r.request_key)] = r
+        session = next(get_db_session())
+        try:
+            people = {u.id: u for u in UserRepository(session).get_active_users()}
+            open_requests = []
+            for r in latest.values():
+                if store.query(NotificationLog).filter_by(kind="chat_pm_done", subject=f"pm request {r.id}",
+                                                          success=True).first():
+                    continue
+                if r.user_id in people:
+                    open_requests.append(r)
+            if intent.people:
+                wanted = [normalize(n) for n in intent.people]
+                open_requests = [r for r in open_requests
+                                 if any(w and w in normalize(people[r.user_id].name) for w in wanted)]
+            changed, already, failed = [], [], []
+            for r in open_requests:
+                person = people[r.user_id]
+                first = person.name.split()[0]
+                what = r.what.replace("you", first, 1)
+                member = ProjectUserRepository(session).get_member_project_ids(r.user_id)
+                tasks = TaskRepository(session).get_active_tasks_in_projects([r.project_id], r.user_id)
+                if pmc.request_fixed(r.request_key, member, tasks):
+                    already.append((person.name, what))
+                    self._tell_added(store, teams, r, person, user.name, r.what, done_by_pm=True)
+                    continue
+                try:
+                    did = self._apply_request(r, person, tasks)
+                except ValueError as exc:
+                    failed.append((person.name, what, pmc._esc(exc)))
+                    continue
+                except TaskSprintError as exc:
+                    logger.warning(f"TaskSprint change for {person.name} ({r.what}) refused: {exc}")
+                    failed.append((person.name, what, pc.ACCESS_NOTE if pc.is_access_error(exc)
+                                   else pmc._esc(f"TaskSprint said: {exc}")))
+                    continue
+                changed.append((person.name, what if did else f"{what} (nothing to change)"))
+                if not self.dry_run:
+                    self._tell_added(store, teams, r, person, user.name, r.what)
+        finally:
+            session.close()
+        return pc.approve_html(changed, already, failed, dry_run=self.dry_run)
+
+    def _apply_request(self, r, person, tasks) -> bool:
+        """Do one request in TaskSprint (nothing in a dry run). tasks: the project's active tasks with
+        `assigned` for the person. ValueError when the agent cannot know what to do."""
+        from services import pm_changes as pc
+        from services.chat_allocations import ADD_TO_PROJECT, ANY_TASK, ASSIGN_TASK, CREATE_TASK
+        kind, _, rest = r.request_key.partition(":")
+        key_task = rest.partition(":")[2]
+        if kind == ANY_TASK:
+            raise ValueError("I do not know which task; add them to the right task in TaskSprint and reply done")
+        if kind not in (ADD_TO_PROJECT, ASSIGN_TASK, CREATE_TASK):
+            raise ValueError(f"unknown request '{kind}'")
+        if self.dry_run:
+            return True
+        client = self._client or self._get_client()
+        if kind == ADD_TO_PROJECT:
+            return client.add_project_users(r.project_id, [person.id])
+        if kind == ASSIGN_TASK:
+            task = next((t for t in tasks if normalize(t["name"]) == key_task), None)
+            if task is None:
+                raise ValueError("that task is no longer active in TaskSprint")
+            return client.add_task_users(task["id"], [person.id])
+        name = pc.task_from_what(r.what)                   # CREATE_TASK
+        task = next((t for t in tasks if normalize(t["name"]) == normalize(name)), None)
+        if task is not None:                               # created meanwhile: just put the person on it
+            return client.add_task_users(task["id"], [person.id])
+        _, _, statuses, _, _ = self._project_lookups()
+        status = next((s for s in statuses if normalize(s["name"]) == "inprogress"),
+                      statuses[0] if statuses else None)
+        if status is None or not name:
+            raise ValueError("I could not read the task name or a status")
+        client.create_task(r.project_id, name, status["id"], [person.id])
+        return True
+
+    def _tell_added(self, store, teams, r, person, pm_name: str, what: str, done_by_pm: bool = False):
+        """Tell the person their request is done (once per request; never in a dry run)."""
+        from database.agent_store import NotificationLog
+        from services import pm_changes as pc
+        if self.dry_run:
+            return
+        to = _id_to_email().get(person.id) or person.email or ""
+        first = person.name.split()[0]
+        text = pmc.person_done_html(first, pm_name, what) if done_by_pm else pc.person_added_html(first, pm_name, what)
+        outcome = teams.send(to, text)
+        store.add(NotificationLog(kind="chat_pm_done", recipients=to, subject=f"pm request {r.id}", success=outcome.ok))
+        store.commit()
+
+    # ------------------------------------------------------------ new project (PM describes it, agent creates it)
+
+    def _open_draft(self, store, user_id: int):
+        """The PM's new-project draft still being filled in (changed in the last 2 days), or None."""
+        from database.agent_store import ChatProjectDraft
+        draft = (store.query(ChatProjectDraft).filter_by(user_id=user_id, status="open")
+                 .order_by(ChatProjectDraft.id.desc()).first())
+        if draft is None:
+            return None
+        changed = draft.updated_at.replace(tzinfo=None) if draft.updated_at else None
+        if changed and datetime.now(timezone.utc).replace(tzinfo=None) - changed > timedelta(days=2):
+            return None
+        return draft
+
+    def _project_lookups(self):
+        """(clients, project types, statuses, projects, active users) from TaskSprint, read-only."""
+        if self._lookups is not None:
+            return self._lookups
+        from database.repositories.lookup_repo import LookupRepository
+        session = next(get_db_session())
+        try:
+            repo = LookupRepository(session)
+            ignored = set(settings.get_ignore_id_list())
+            users = [u for u in UserRepository(session).get_active_users() if u.id not in ignored]
+            return repo.active_clients(), repo.project_types(), repo.statuses(), repo.project_names(), users
+        finally:
+            session.close()
+
+    def _pm_new_project(self, store, teams, email, user, intent, ctx) -> str:
+        """'new project <name>': start a draft and ask for the details."""
+        from database.agent_store import ChatProjectDraft, _utcnow
+        from services import pm_changes as pc
+        old = self._open_draft(store, user.id)
+        if old is not None and not self.dry_run:
+            old.status, old.updated_at = "cancelled", _utcnow()
+        name = (intent.project or "").strip()
+        types = self._project_lookups()[1]
+        if not self.dry_run:
+            store.add(ChatProjectDraft(user_id=user.id, data=json.dumps({"name": name, "pm": user.name}),
+                                       status="open"))
+            store.commit()
+        return pc.form_html(name, user.name, [t["name"] for t in types])
+
+    def _draft_message(self, store, teams, user, message, draft, ctx) -> Optional[str]:
+        """A message while a new-project draft is open: yes creates it, cancel drops it, details fill it in.
+        None when the message is about something else (it is then handled as usual)."""
+        from database.agent_store import _utcnow
+        from services import pm_changes as pc
+        data = json.loads(draft.data or "{}")
+        kind = classify_reply(message.text)
+        if pc.new_project_name(message.text) is not None:
+            return None                    # "new project ..." again: starts over (handled as a command)
+        if pc.is_cancel(message.text) or kind == "no":
+            if not self.dry_run:
+                draft.status, draft.updated_at = "cancelled", _utcnow()
+            part = "<p>OK, the new project is cancelled; nothing was created in TaskSprint.</p>"
+        elif kind == "yes":
+            part = self._create_project(store, user, draft, data)
+        else:
+            try:
+                if self._project_extractor is None:
+                    self._project_extractor = pc.OpenAIProjectExtractor(settings.ai.api_key,
+                                                                        settings.ai.extraction_model)
+                got = self._project_extractor.extract(message.text, data, self.today)
+            except Exception:
+                logger.exception("Reading the new project details failed")
+                return None
+            if not got.get("about_project", True):
+                return None
+            data = pc.merge(data, got)
+            if not self.dry_run:
+                draft.data, draft.updated_at = json.dumps(data), _utcnow()
+            part = pc.summary_html(self._resolve_draft(data))
+        self._mark(store, [message], user.id, "new_project", part)
+        return part
+
+    def _resolve_draft(self, data: Dict):
+        from services import pm_changes as pc
+        clients, types, statuses, projects, users = self._project_lookups()
+        return pc.resolve(data, clients, users, types, statuses, projects, self.today)
+
+    def _create_project(self, store, user, draft, data: Dict) -> str:
+        """Create the project and its tasks in TaskSprint (after the PM's yes)."""
+        from database.agent_store import _utcnow
+        from services import pm_changes as pc
+        r = self._resolve_draft(data)
+        if not r.ready:
+            return pc.summary_html(r)
+        if self.dry_run:
+            return f"<p>(dry run) would create project {pmc._esc(r.name)} with {len(r.tasks)} task(s).</p>"
+        client = self._client or self._get_client()
+        member_ids = [m.id for m in r.members]
+        try:
+            project = client.create_project(r.name, r.client["id"], r.pm.id, r.status["id"], member_ids, r.billable,
+                                            project_type_id=r.project_type["id"], start=r.start, end=r.end,
+                                            estimate_seconds=int(r.estimate_hours * 3600), description=r.description)
+        except TaskSprintError as exc:
+            logger.error(f"Creating project {r.name} for {user.name} failed: {exc}")
+            return (f"<p>TaskSprint did not create the project: {pmc._esc(exc)}. "
+                    "Change the details and reply yes again, or <b>cancel</b>.</p>")
+        pid = project.get("id")
+        draft.status, draft.project_id, draft.updated_at = "created", pid, _utcnow()
+        store.commit()
+        ok, failed = [], []
+        for name in r.tasks:
+            try:
+                client.create_task(pid, name, r.status["id"], member_ids, billable=r.billable)
+                ok.append(name)
+            except TaskSprintError as exc:
+                failed.append((name, str(exc)))
+        logger.info(f"{user.name}: created project {r.name} (id {pid}) with {len(ok)} task(s) in TaskSprint.")
+        return pc.created_html(r.name, pid, ok, failed)
 
     def _pm_project(self, intent, ctx):
         """The project named in a PM command, checked against the projects they may see (None = all of theirs)."""
@@ -795,8 +1020,9 @@ class ChatAllocationAgent:
         # Test mode: CHAT_PM_TEST_RECIPIENT (PM messages only) wins over TEAMS_DM_TEST_RECIPIENT (all Teams messages)
         test_to = settings.chat_pm_test_recipient or settings.teams_dm_test_recipient
         to = test_to or pm_email
+        can_reply = to.strip().lower() in set(settings.get_chat_allocation_users())   # the agent reads their chat
         outcome = teams.send(to, pm_message_html(pm_name, user.name, self.today, request,
-                                                 intended_for=pm_name if test_to else ""))
+                                                 intended_for=pm_name if test_to else "", can_reply=can_reply))
         store.add(ChatPmRequest(user_id=user.id, work_date=self.today, request_key=request.key,
                                 project_id=request.project_id, what=request.describe(), pm_id=pm_id,
                                 pm_name=pm_name, recipients=to, success=outcome.ok))

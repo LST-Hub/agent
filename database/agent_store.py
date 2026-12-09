@@ -146,6 +146,19 @@ class ChatPmRequest(Base):
     sent_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class ChatProjectDraft(Base):
+    """A new TaskSprint project a PM is describing in the Agent chat; created after they reply yes."""
+    __tablename__ = "chat_project_drafts"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)       # the PM who asked
+    data = Column(Text, nullable=False)                         # JSON: the fields as written so far
+    status = Column(String(16), nullable=False)                 # open, created, cancelled, failed
+    project_id = Column(Integer)                                # TaskSprint id once created
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
 class AuditLog(Base):
     """Who did what through the agent: connector calls, PM questions, TaskSprint writes, Teams messages, emails."""
     __tablename__ = "audit_log"

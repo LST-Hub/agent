@@ -281,7 +281,10 @@ PM_HELP_HTML = ("<p>As a PM you can send me, in your own words:</p><ul>"
                 "<li><b>team today</b>: your project members' plans for today</li>"
                 "<li><b>who hasn't posted</b>: who has no plan yet</li>"
                 "<li><b>remind</b> Mayur, Poonam (or <b>remind everyone who hasn't posted</b>)</li>"
+                "<li><b>add</b> (or <b>add Sachin</b>): when I asked you to put someone on a project or task, "
+                "I do it in TaskSprint for you and tell them</li>"
                 "<li><b>done</b>: after you added someone in TaskSprint, I check it and tell them</li>"
+                "<li><b>new project</b> Acme Portal: I ask for the details and create it in TaskSprint</li>"
                 "<li><b>project health</b> (optionally a project name)</li>"
                 "<li><b>hours on</b> Protecta this week / last month, or <b>hours of</b> Mayur last week</li>"
                 "<li><b>idle hours</b> last week (everyone on your projects, or a name)</li>"
@@ -313,6 +316,11 @@ def keyword_intent(text: str, is_pm: bool):
     key = normalize(text)
     if not key:
         return None
+    if is_pm:
+        from services import pm_changes
+        name = pm_changes.new_project_name(text)
+        if name is not None:
+            return Intent("new_project", project=name or None)
     period = period_from_text(text)
     words = key.split()
     if is_pm and ("timesheet" in key or "timsheet" in key) and any(w in key for w in TIMESHEET_GAP_WORDS):
@@ -337,4 +345,9 @@ def keyword_intent(text: str, is_pm: bool):
         return Intent("project_health")
     if is_pm and key in DONE_WORDS:      # an employee saying "done" is not a PM command
         return Intent("done")
+    if is_pm:
+        from services import pm_changes
+        names = pm_changes.approve_intent(text)
+        if names is not None:
+            return Intent("approve", people=names)
     return None

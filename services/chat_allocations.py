@@ -308,11 +308,15 @@ def reply_html(today: date, plan: ChatPlan, pm_notes: Dict[str, str] = None, sta
     if plan.problems:
         parts.append("<p>Please fix and send again:</p><ul>" + "".join(f"<li>{e(p)}</li>" for p in plan.problems)
                      + "</ul>")
+        if any(p.startswith("Project '") and "not found" in p for p in plan.problems):
+            parts.append(NEW_PROJECT_HINT_HTML)
     if (plan.problems or plan.requests) and state != "saved":
         parts.append(FORMAT_HINT_HTML)
     return "".join(parts)
 
 
+NEW_PROJECT_HINT_HTML = ("<p>If it is a new project that is not in TaskSprint yet, ask your PM: they can send me "
+                         "<b>new project</b> and the name, and I create it.</p>")
 FORMAT_HINT_HTML = ("<p>Format: <b>Project - Task - Hours</b>, one line per task, with the names as in TaskSprint, "
                     "e.g. <i>LST AI Agent - Development - 3h</i>. Send <b>my tasks</b> to see your exact names.</p>")
 NOTHING_WAITING_HTML = ("<p>There is no plan waiting to be saved. Send today's plan first: Project - Task - Hours "
@@ -332,7 +336,8 @@ def has_content(plan: ChatPlan) -> bool:
     return bool(plan.rows or plan.skipped or plan.requests or plan.problems)
 
 
-def pm_message_html(pm_name: str, person_name: str, day: date, request: PmRequest, intended_for: str = "") -> str:
+def pm_message_html(pm_name: str, person_name: str, day: date, request: PmRequest, intended_for: str = "",
+                    can_reply: bool = False) -> str:
     """Teams message asking a project's PM to change TaskSprint so the person's plan can be saved."""
     e = _esc
     test = f"<b>[TEST, meant for {e(intended_for)}]</b><br>" if intended_for else ""
@@ -348,8 +353,13 @@ def pm_message_html(pm_name: str, person_name: str, day: date, request: PmReques
                      "or tell them which existing task to use",
         ANY_TASK: "but is not on any task of this project. Please add them to the right task",
     }[request.kind]
+    reply = ""
+    if can_reply and request.kind != ANY_TASK:
+        do = "create the task and add them" if request.kind == CREATE_TASK else "add them"
+        reply = (f"<br>Reply <b>add</b> (or <b>add {e(person_name.split()[0])}</b>) and I will {do} in TaskSprint "
+                 "for you, or do it yourself and reply <b>done</b>.")
     return (f"{test}<i>Automated message:</i> Hi {e(first)}, {plan}, {ask} in TaskSprint; "
-            "they will then post it again. Thanks!")
+            f"they will then post it again. Thanks!{reply}")
 
 
 SELF_WORDS = {"me", "myself"}

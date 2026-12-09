@@ -122,3 +122,84 @@ class TaskSprintClient:
             raise
         audit.record("tasksprint_allocation", target=f"project {project_id}, employee(s) {employees}",
                      params=body, result="saved")
+
+    # ------------------------------------------------------------ project / task changes (PM approved)
+    #
+    # TaskSprint's PUT for a task or project replaces the whole record, so the current values are read first
+    # and sent back unchanged, with only the people added. Its role decides what the agent account may do: a
+    # "Project Manager" role (restricted to its own projects) can create projects and tasks, but can read and
+    # edit only projects it is the PM of; a role without that restriction can edit any project.
+
+    def _write(self, method: str, path: str, target: str, body: Dict, what: str):
+        from services import audit
+        try:
+            data = self._call(method, path, json=body)
+        except Exception as exc:
+            audit.record("tasksprint_change", target=target, params={"what": what, **body}, result=str(exc), ok=False)
+            raise
+        audit.record("tasksprint_change", target=target, params={"what": what, **body}, result="saved")
+        return data
+
+    @staticmethod
+    def _first(data):
+        return (data[0] if isinstance(data, list) and data else data) or {}
+
+    def get_task(self, task_id: int) -> Dict:
+        return self._first(self._call("GET", f"/task/{int(task_id)}"))
+
+    def get_project(self, project_id: int) -> Dict:
+        return self._first(self._call("GET", f"/project/{int(project_id)}"))
+
+    def add_task_users(self, task_id: int, user_ids: List[int]) -> bool:
+        """Put people on an existing task. False when they are all on it already."""
+        t = self.get_task(task_id)
+        current = [(tu.get("user") or {}) for tu in t.get("taskUsers") or []]
+        have = {int(u["id"]) for u in current if u.get("id") is not None}
+        new = [int(u) for u in user_ids if int(u) not in have]
+        if not new:
+            return False
+        users = [{"id": int(u["id"]), "value": int(u["id"]), "label": u.get("name") or ""} for u in current
+                 if u.get("id") is not None] + [{"id": u, "value": u, "label": ""} for u in new]
+        body = {"taskName": t.get("name"), "description": t.get("description"),
+                "priorityId": t.get("priorityId"), "taskTypeId": t.get("taskTypeId"), "statusId": t.get("statusId"),
+                "startDate": t.get("startDate"), "estimatedEndDate": t.get("estimatedEndDate"),
+                "actualEndDate": t.get("actualEndDate"), "estimatedTime": t.get("estimatedTime") or 0,
+                "assignedUsers": users, "billable": t.get("billable"), "active": t.get("active")}
+        self._write("PUT", f"/task/{int(task_id)}", f"task {task_id}", body, f"add user(s) {new} to task")
+        return True
+
+    def add_project_users(self, project_id: int, user_ids: List[int]) -> bool:
+        """Make people members of an existing project. False when they are all members already."""
+        p = self.get_project(project_id)
+        current = [(pu.get("user") or {}) for pu in p.get("projectUsers") or []]
+        have = {int(u["id"]) for u in current if u.get("id") is not None}
+        new = [int(u) for u in user_ids if int(u) not in have]
+        if not new:
+            return False
+        ref = lambda key: (p.get(key) or {}).get("id")
+        body = {"projectName": p.get("name"), "assignUsers": [{"id": u} for u in sorted(have)] + [{"id": u} for u in new],
+                "estimatedTime": p.get("estimatedTime") or 0, "description": p.get("description"),
+                "statusId": ref("status"), "priorityId": ref("priority"), "pmId": ref("pm"),
+                "startDate": p.get("startDate"), "estimatedEndDate": p.get("estimatedEndDate"),
+                "actualEndDate": p.get("actualEndDate"), "active": p.get("active"),
+                "canSupervisorApproveTime": p.get("canSupervisorApproveTime"), "ticket": p.get("ticket"),
+                "billable": p.get("billable"), "projectTypeId": ref("projectType")}
+        self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body, f"add user(s) {new} to project")
+        return True
+
+    def create_task(self, project_id: int, name: str, status_id: int, user_ids: List[int], billable=None) -> Dict:
+        body = {"taskName": name, "projectId": int(project_id), "statusId": int(status_id),
+                "assignUsers": [{"id": int(u)} for u in user_ids], "estimatedTime": 0}
+        if billable is not None:
+            body["billable"] = bool(billable)
+        return self._first(self._write("POST", "/task", f"project {project_id}", body, f"create task '{name}'"))
+
+    def create_project(self, name: str, client_id: int, pm_id: int, status_id: int, user_ids: List[int],
+                       billable: bool, project_type_id: Optional[int] = None, start: Optional[date] = None,
+                       end: Optional[date] = None, estimate_seconds: int = 0, description: str = "") -> Dict:
+        body = {"projectName": name, "clientId": int(client_id), "pmId": int(pm_id), "statusId": int(status_id),
+                "assignUsers": [{"id": int(u)} for u in user_ids], "billable": bool(billable),
+                "estimatedTime": int(estimate_seconds or 0), "description": description or None,
+                "projectTypeId": project_type_id, "startDate": start.isoformat() if start else None,
+                "estimatedEndDate": end.isoformat() if end else None, "ticket": False}
+        return self._first(self._write("POST", "/project", f"new project '{name}'", body, "create project"))

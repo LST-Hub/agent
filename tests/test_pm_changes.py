@@ -1,0 +1,243 @@
+import unittest
+from unittest import mock
+
+from services import pm_changes as pc
+from services.chat_intent import Intent
+from services.tasksprint_api import TaskSprintClient, TaskSprintError
+from tests import test_chat_allocations as tca
+from tests.test_chat_allocations import TODAY, FakeIntents, FakeResponse
+
+
+class Person:
+    def __init__(self, uid, name):
+        self.id, self.name, self.email = uid, name, f"u{uid}@x.com"
+
+
+CLIENTS = [{"id": 1, "name": "Acme Corp"}, {"id": 2, "name": "Acme Labs"}, {"id": 3, "name": "Protecta Inc"}]
+TYPES = [{"id": 1, "name": "Fixed billing"}, {"id": 2, "name": "Time and Material"}]
+STATUSES = [{"id": 2, "name": "Not Started"}, {"id": 3, "name": "Inprogress"}]
+PROJECTS = [{"id": 1, "name": "Protecta", "clientId": 3, "active": 1}]
+USERS = [Person(60, "Sachin Ubale"), Person(61, "Mayur Malode"), Person(62, "Poonam Shah")]
+
+
+class WordingTests(unittest.TestCase):
+    def test_approve_replies(self):
+        self.assertEqual(pc.approve_intent("add"), [])
+        self.assertEqual(pc.approve_intent("Yes, add him"), [])
+        self.assertEqual(pc.approve_intent("go ahead"), [])
+        self.assertEqual(pc.approve_intent("add Sachin"), ["sachin"])
+        self.assertEqual(pc.approve_intent("add sachin to testing"), ["sachin"])
+        self.assertEqual(pc.approve_intent("please add Mayur and Poonam"), ["mayur", "poonam"])
+        self.assertIsNone(pc.approve_intent("add me to Archival - Data Validation"))
+        self.assertIsNone(pc.approve_intent("added him"))           # "done": the PM did it
+        self.assertIsNone(pc.approve_intent("Protecta - Development - 2h"))
+
+    def test_new_project_wording(self):
+        self.assertEqual(pc.new_project_name("new project Acme Portal"), "Acme Portal")
+        self.assertEqual(pc.new_project_name("Create a new project called SOC 2 Audit"), "SOC 2 Audit")
+        self.assertEqual(pc.new_project_name("create project"), "")
+        self.assertIsNone(pc.new_project_name("how is the project going"))
+
+    def test_task_from_request_text(self):
+        self.assertEqual(pc.task_from_what("add task 'SOC 2' in LST Activities for you"), "SOC 2")
+
+    def test_pm_message_offers_add_only_when_the_agent_reads_their_chat(self):
+        from services.chat_allocations import ANY_TASK, ASSIGN_TASK, PmRequest, pm_message_html
+        req = PmRequest(ASSIGN_TASK, 1, "Protecta", task="Testing")
+        self.assertIn("Reply <b>add</b> (or <b>add Poonam</b>)", pm_message_html("Asha K", "Poonam Shah", TODAY, req,
+                                                                              can_reply=True))
+        self.assertNotIn("Reply <b>add</b>", pm_message_html("Asha K", "Poonam Shah", TODAY, req))
+        self.assertNotIn("Reply <b>add</b>", pm_message_html("Asha K", "Poonam Shah", TODAY,
+                                                             PmRequest(ANY_TASK, 1, "Protecta"), can_reply=True))
+
+    def test_keywords_route_pm_messages(self):
+        from services.pm_commands import keyword_intent
+        self.assertEqual(keyword_intent("add Sachin", True).intent, "approve")
+        self.assertEqual(keyword_intent("add Sachin", True).people, ["sachin"])
+        self.assertIsNone(keyword_intent("add Sachin", False))      # employees cannot approve
+        k = keyword_intent("new project Acme Portal", True)
+        self.assertEqual((k.intent, k.project), ("new_project", "Acme Portal"))
+        self.assertEqual(keyword_intent("done", True).intent, "done")
+
+
+class DraftTests(unittest.TestCase):
+    def resolve(self, data):
+        return pc.resolve(data, CLIENTS, USERS, TYPES, STATUSES, PROJECTS, TODAY)
+
+    def test_merge_adds_and_replaces(self):
+        d = pc.merge({"name": "X", "members": ["Mayur"]}, {"client": "Acme Corp", "members": ["Poonam"],
+                                                            "members_mode": "add", "tasks": ["Dev", "QA"],
+                                                            "tasks_mode": "replace", "billable": False})
+        self.assertEqual((d["client"], d["members"], d["tasks"], d["billable"]),
+                         ("Acme Corp", ["Mayur", "Poonam"], ["Dev", "QA"], False))
+        d = pc.merge(d, {"tasks": ["QA"], "tasks_mode": "remove", "members": [], "members_mode": "none"})
+        self.assertEqual((d["tasks"], d["members"]), (["Dev"], ["Mayur", "Poonam"]))
+
+    def test_missing_and_problems(self):
+        r = self.resolve({"name": "Protecta", "client": "Acme", "pm": "Sachin"})
+        self.assertIn("Members", r.missing)
+        self.assertTrue(any("already exists" in p for p in r.problems))
+        self.assertTrue(any("could be: Acme Corp, Acme Labs" in p for p in r.problems))
+        self.assertFalse(r.ready)
+
+    def test_ready_draft(self):
+        r = self.resolve({"name": "Acme Portal", "client": "acme corp", "pm": "Sachin", "billable": True,
+                          "project_type": "time and material", "start_date": "2026-12-01",
+                          "members": ["Mayur", "Poonam"], "tasks": ["Development"], "estimate_hours": 40})
+        self.assertTrue(r.ready, r.problems + r.missing)
+        self.assertEqual((r.client["id"], r.pm.id, r.project_type["id"], r.status["name"]),
+                         (1, 60, 2, "Not Started"))     # starts after TODAY
+        self.assertIn("Reply yes to create it", pc.summary_html(r))
+
+
+class SeqHttp:
+    """TaskSprint session that answers the API calls in order (login is faked)."""
+
+    def __init__(self, responses):
+        self.cookies, self.calls, self.responses = {"__Secure-next-auth.session-token": "jwt"}, [], list(responses)
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url, kw))
+        return self.responses.pop(0)
+
+
+class ClientChangeTests(unittest.TestCase):
+    def client(self, responses):
+        c = TaskSprintClient("https://ts.example", "agent@x.com", "pw", http=SeqHttp(responses))
+        c.logged_in = True
+        return c
+
+    def test_add_task_users_sends_the_task_back_with_the_new_person(self):
+        task = {"id": 13, "name": "Testing", "description": None, "priorityId": 2, "taskTypeId": None, "statusId": 3,
+                "startDate": "2026-11-01T00:00:00.000Z", "estimatedEndDate": None, "actualEndDate": None,
+                "estimatedTime": 3600, "billable": True, "active": True,
+                "taskUsers": [{"user": {"id": 61, "name": "Mayur Malode"}}]}
+        c = self.client([FakeResponse(200, {"success": True, "data": [task]}),
+                         FakeResponse(200, {"success": True, "data": [task]})])
+        with mock.patch("services.audit.record"):
+            self.assertTrue(c.add_task_users(13, [62]))
+        method, url, kw = c.http.calls[-1]
+        self.assertEqual((method, url), ("PUT", "https://ts.example/api/v1/task/13"))
+        body = kw["json"]
+        self.assertEqual([u["value"] for u in body["assignedUsers"]], [61, 62])
+        self.assertEqual((body["taskName"], body["statusId"], body["startDate"], body["estimatedTime"]),
+                         ("Testing", 3, "2026-11-01T00:00:00.000Z", 3600))
+
+    def test_nothing_to_add(self):
+        task = {"id": 13, "name": "Testing", "taskUsers": [{"user": {"id": 62, "name": "Poonam"}}]}
+        c = self.client([FakeResponse(200, {"success": True, "data": [task]})])
+        self.assertFalse(c.add_task_users(13, [62]))
+        self.assertEqual(len(c.http.calls), 1)          # no PUT
+
+    def test_refused_edit(self):
+        c = self.client([FakeResponse(403, {"success": False, "message": "You do not have access to view this task"})])
+        with self.assertRaises(TaskSprintError) as cm:
+            c.add_task_users(13, [62])
+        self.assertTrue(pc.is_access_error(cm.exception))
+
+
+class FakeChangeClient:
+    def __init__(self, refuse=False):
+        self.calls, self.refuse = [], refuse
+
+    def _do(self, *call):
+        if self.refuse:
+            raise TaskSprintError("GET /task/13: 403 You do not have access to view this task")
+        self.calls.append(call)
+        return True
+
+    def add_task_users(self, task_id, user_ids):
+        return self._do("task", task_id, user_ids)
+
+    def add_project_users(self, project_id, user_ids):
+        return self._do("project", project_id, user_ids)
+
+    def create_task(self, project_id, name, status_id, user_ids, billable=None):
+        self._do("create_task", project_id, name, status_id, tuple(user_ids))
+        return {"id": 99}
+
+    def create_project(self, name, client_id, pm_id, status_id, user_ids, billable, **kw):
+        self._do("create_project", name, client_id, pm_id, status_id, tuple(user_ids), billable)
+        return {"id": 500}
+
+
+class FakeProjectExtractor:
+    def __init__(self, *a, **kw):
+        pass
+
+    def extract(self, text, draft, today):
+        return {"about_project": True, "name": None, "client": "Acme Corp", "pm": None, "billable": True,
+                "project_type": "Fixed billing", "start_date": "2026-11-27", "end_date": None, "estimate_hours": 80,
+                "description": None, "members": ["Mayur", "Poonam"], "members_mode": "replace",
+                "tasks": ["Development", "Testing"], "tasks_mode": "replace"}
+
+
+class ChatFlowTests(unittest.TestCase):
+    """Sachin (60) is the PM of Protecta (1); the agent asked him about Poonam (62)."""
+    test_to, ignore_ids, pm_ids = "", "64", ""
+    pm_of = {1}
+    run_agent, msg, setUp = tca.PmCommandTests.run_agent, tca.PmCommandTests.msg, tca.PmCommandTests.setUp
+
+    def say(self, text, client, intent=None):
+        from agents import chat_allocation_agent as ca
+        self.count = getattr(self, "count", 0) + 1
+        intents = FakeIntents({text: intent} if intent else {})
+        lookups = (CLIENTS, TYPES, STATUSES, PROJECTS, self.people)
+        with mock.patch.object(ca.ChatAllocationAgent, "_project_lookups", lambda s: lookups), \
+                mock.patch.object(pc, "OpenAIProjectExtractor", FakeProjectExtractor):
+            _, teams, _, _ = self.run_agent([self.msg(f"c{self.count}", text)], [], store=self.store,
+                                            intents=intents, client=client)
+        return teams
+
+    def request(self, rid, key, what):
+        from database.agent_store import ChatPmRequest
+        self.store.add(ChatPmRequest(id=rid, user_id=62, work_date=TODAY, request_key=key, project_id=1, what=what,
+                                     pm_id=60, pm_name="Sachin Ubale", recipients="pm1@x.com", success=True))
+
+    def test_add_puts_the_person_on_the_task_and_tells_them_once(self):
+        self.request(8, "assign:1:testing", "put you on task 'Testing' in Protecta")
+        client = FakeChangeClient()
+        teams = self.say("add Poonam", client)
+        self.assertEqual(client.calls, [("task", 13, [62])])
+        self.assertEqual(teams.sent[0][0], "u62@x.com")
+        self.assertIn("approved your request", teams.sent[0][1])
+        self.assertIn("Done in TaskSprint", teams.sent[1][1])
+        again = self.say("add", FakeChangeClient())
+        self.assertIn("no open request", again.sent[0][1])
+
+    def test_add_creates_a_missing_task(self):
+        self.request(9, "create:1:soc 2", "add task 'SOC 2' in Protecta for you")
+        client = FakeChangeClient()
+        self.say("yes add", client)
+        self.assertEqual(client.calls, [("create_task", 1, "SOC 2", 3, (62,))])
+
+    def test_refused_by_tasksprint_role(self):
+        self.request(10, "assign:1:testing", "put you on task 'Testing' in Protecta")
+        teams = self.say("add", FakeChangeClient(refuse=True))
+        self.assertEqual(len(teams.sent), 1)                # the person is not told anything
+        self.assertIn("did not let the agent account change it", teams.sent[0][1])
+
+    def test_new_project_from_details_to_yes(self):
+        client = FakeChangeClient()
+        form = self.say("new project Acme Portal", client).sent[0][1]
+        self.assertIn("Client:", form)
+        self.assertIn("Fixed billing", form)
+        summary = self.say("Client Acme Corp, billable, fixed billing, starts today, Mayur and Poonam, "
+                           "tasks Development and Testing", client).sent[0][1]
+        self.assertIn("Reply yes to create it", summary)
+        self.assertEqual(client.calls, [])                  # nothing before yes
+        done = self.say("yes", client).sent[0][1]
+        self.assertEqual(client.calls[0], ("create_project", "Acme Portal", 1, 60, 3, (61, 62), True))
+        self.assertEqual([c[2] for c in client.calls[1:]], ["Development", "Testing"])
+        self.assertIn("Created project <b>Acme Portal</b>", done)
+        self.assertEqual(self.store.of("ChatProjectDraft")[0].status, "created")
+
+    def test_cancel_new_project(self):
+        client = FakeChangeClient()
+        self.say("new project Acme Portal", client)
+        self.assertIn("cancelled", self.say("cancel", client).sent[0][1])
+        self.assertEqual(client.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
