@@ -20,6 +20,7 @@ Usage:
     python main.py teams-bot [--status]           # the LST Ops Teams app endpoint (or who installed it)
     python main.py teams-app-package [--out FILE] [--version X.Y.Z]
     python main.py chat-allocations [--dry-run | --watch]   (plans from 1:1 chats with the agent -> TaskSprint)
+    python main.py chat-timesheets [--dry-run] [--user EMAIL]  (evening: ask TIMESHEET_CHAT_USERS for timesheet descriptions)
     python main.py tasksprint-check [--user ID]   (log in to the TaskSprint API, read only)
     python main.py audit [--days N] [--who TEXT] [--action TEXT]   (audit log: who asked the agent what, what it sent)
     python main.py teams-signout
@@ -269,6 +270,10 @@ def main():
             else:
                 logger.info("Running Chat Allocation Agent...")
                 ChatAllocationAgent(dry_run="--dry-run" in sys.argv).run()
+        elif command == "chat-timesheets":
+            from agents.chat_allocation_agent import ChatAllocationAgent
+            logger.info("Asking for today's timesheets in the Agent chat...")
+            ChatAllocationAgent(dry_run="--dry-run" in sys.argv).prompt_timesheets(only=arg_value("--user"))
         elif command == "weekly-status":
             from datetime import date as _date
             from agents.weekly_status_agent import WeeklyStatusAgent
@@ -288,7 +293,7 @@ def main():
             print_tree(".")
         else:
             print(f"Unknown command: {command}")
-            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, tasksprint-check, audit, weekly-status, monday-summary, tree")
+            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, chat-timesheets, tasksprint-check, audit, weekly-status, monday-summary, tree")
             sys.exit(1)
     except Exception as e:
         logger.error(f"Error executing {command} agent: {e}", exc_info=True)

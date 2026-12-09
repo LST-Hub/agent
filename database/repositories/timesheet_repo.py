@@ -185,6 +185,14 @@ class TimesheetRepository(BaseRepository[Timesheet]):
         result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
         return [dict(row._mapping) for row in result]
 
+    def get_user_day_task_ids(self, user_id: int, day: date) -> List[int]:
+        """Tasks one person already has in their timesheet on a day (rejected entries left out)."""
+        query = text("""
+            SELECT DISTINCT t.taskId FROM Timesheet t
+            WHERE t.workspaceId = 3 AND t.createdById = :user_id AND t.date = :day AND t.status <> 'Rejected'
+        """)
+        return [r[0] for r in self.session.execute(query, {"user_id": user_id, "day": day}).fetchall()]
+
     def get_entries(self, start_date: date, end_date: date, user_ids: Optional[List[int]] = None,
                     project_ids: Optional[List[int]] = None, limit: int = 1000) -> List[dict]:
         """

@@ -44,6 +44,7 @@ from services.chat_allocations import (
     pick_task, pm_message_html, reply_html, requested_html, self_request, rows_from_json, rows_to_json,
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
+from services import chat_timesheets as cts
 from services import pm_commands as pmc
 
 NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
@@ -135,7 +136,8 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
-                 remind=None, assistant=None, lock_key: int = None, project_extractor=None, lookups=None):
+                 remind=None, assistant=None, lock_key: int = None, project_extractor=None, lookups=None,
+                 timesheet_extractor=None):
         self.dry_run = dry_run
         self.lock_key = lock_key or LOCK_KEY   # the Teams app (bot) uses its own, so it never waits for the chat service
         self.ack = ((os.getenv("CHAT_ACK") or "off").strip().lower() in ("on", "1", "yes", "true")
@@ -146,6 +148,7 @@ class ChatAllocationAgent:
         self._assistant = assistant          # False: fixed PM answers only (tests, or no AI)
         self._project_extractor = project_extractor
         self._lookups = lookups              # tests: (clients, types, statuses, projects)
+        self._timesheet_extractor = timesheet_extractor
 
     # ------------------------------------------------------------ setup
 
@@ -289,7 +292,21 @@ class ChatAllocationAgent:
                 buffer.clear()
 
         draft = self._open_draft(store, user.id) if ctx["managed"] else None
+        timesheet_on = email in set(settings.get_timesheet_chat_users())
+        sheet = self._open_timesheet(store, user.id) if timesheet_on else None
         for m in new:
+            if timesheet_on and cts.timesheet_request(m.text):    # "timesheet": start (again) today's timesheet
+                flush()
+                parts.append(self._start_timesheet(store, user, m))
+                sheet = self._open_timesheet(store, user.id)
+                continue
+            if sheet is not None:          # today's timesheet is being filled in: its messages go there first
+                part = self._timesheet_message(store, user, m, sheet, ctx, before(m))
+                if part is not None:
+                    flush()
+                    parts.append(part)
+                    sheet = self._open_timesheet(store, user.id)
+                    continue
             if draft is not None:          # a PM describing a new project: their messages go there first
                 part = self._draft_message(store, teams, user, m, draft, ctx)
                 if part is not None:
@@ -786,6 +803,173 @@ class ChatAllocationAgent:
         outcome = teams.send(to, text)
         store.add(NotificationLog(kind="chat_pm_done", recipients=to, subject=f"pm request {r.id}", success=outcome.ok))
         store.commit()
+
+    # ------------------------------------------------------------ timesheet through the chat (TIMESHEET_CHAT_USERS)
+
+    def _open_timesheet(self, store, user_id: int):
+        """Today's timesheet the person is filling in, or None."""
+        from database.agent_store import ChatTimesheetDraft
+        return (store.query(ChatTimesheetDraft).filter_by(user_id=user_id, work_date=self.today, status="open")
+                .order_by(ChatTimesheetDraft.id.desc()).first())
+
+    def _day_lines(self, user):
+        """(lines, already in the timesheet, unclear) for today: the person's TaskSprint allocations, or when there
+        are none, the plan they posted in the Teams allocation chat (saved by teams-allocations), each task matched
+        to their TaskSprint tasks; a plan whose task is not clear is listed for them to write out (read-only)."""
+        from database.repositories.timesheet_repo import TimesheetRepository
+        session = next(get_db_session())
+        try:
+            plan = ResourceAllocationRepository(session).get_user_day_plan(user.id, self.today)
+            done = TimesheetRepository(session).get_user_day_task_ids(user.id, self.today)
+        finally:
+            session.close()
+        unclear = []
+        if not plan:
+            from services.teams_plans import load_plans_safe
+            posted = [r for r in load_plans_safe(self.today, self.today) if r["userId"] == user.id]
+            ctx = self._context(user) if posted else None
+            for r in posted:
+                pid, pname, written = r["projectId"], r["projectName"], (r.get("task") or "").strip()
+                found = None
+                if pid in ctx["member_ids"]:
+                    found = pick_task(written, pid, pname, ctx["tasks"].get(pid, []))[0]
+                if found is None:
+                    unclear.append(f"{pname} ({written})" if written else pname)
+                    continue
+                plan.append({"allocationId": None, "projectId": pid, "projectName": pname, "needsTicket": 0,
+                             "taskId": found["id"], "taskName": found["name"], "seconds": int(r["seconds"] or 0)})
+        lines, skipped = cts.plan_lines(plan, done)
+        return lines, skipped, unclear
+
+    def _new_timesheet(self, store, user, lines) -> None:
+        from database.agent_store import ChatTimesheetDraft, _utcnow
+        if self.dry_run:
+            return
+        old = self._open_timesheet(store, user.id)
+        if old is not None:
+            old.status, old.updated_at = "cancelled", _utcnow()
+        store.add(ChatTimesheetDraft(user_id=user.id, work_date=self.today, data=cts.lines_to_json(lines),
+                                     status="open"))
+        store.commit()
+
+    def _start_timesheet(self, store, user, message) -> str:
+        lines, skipped, unclear = self._day_lines(user)
+        self._new_timesheet(store, user, lines)
+        part = cts.prompt_html(self.today, lines, skipped, unclear)
+        self._mark(store, [message], user.id, "timesheet", part)
+        return part
+
+    def _find_task_line(self, ctx):
+        """For work the person adds: (line, problem) when they are on that project's task."""
+        def find(project: str, task: str):
+            if not project:
+                return None, f"Which project is '{task}' in? Write it as Project, Task, hours, description."
+            prj = ctx["matcher"].match(project)
+            if prj.id is None or prj.id not in ctx["active"]:
+                return None, f"I could not find an active project '{project}'."
+            if prj.id not in ctx["member_ids"]:
+                return None, (f"You are not a member of {prj.name} in TaskSprint, so it cannot go in your timesheet. "
+                              f"Send 'add me to {prj.name}' and I will ask the PM.")
+            found, problem, _, request = pick_task(task, prj.id, prj.name, ctx["tasks"].get(prj.id, []))
+            if found is not None:
+                return cts.Line(prj.id, prj.name, found["id"], found["name"]), ""
+            if request is not None:
+                return None, (f"{prj.name}: you are not on a task '{task}' in TaskSprint. Send 'add me to "
+                              f"{prj.name} - {task}' and I will ask the PM.")
+            return None, problem
+        return find
+
+    def _timesheet_message(self, store, user, message, sheet, ctx, context) -> Optional[str]:
+        """A message while today's timesheet is open: yes saves it in TaskSprint, cancel drops it, anything about
+        the timesheet updates it. None when the message is about something else (handled as usual)."""
+        from database.agent_store import _utcnow
+        from services import pm_changes as pc
+        mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
+        lines = cts.lines_from_json(sheet.data)
+        kind = classify_reply(message.text)
+        if pc.is_cancel(message.text) or kind == "no":
+            if not self.dry_run:
+                sheet.status, sheet.updated_at = "cancelled", _utcnow()
+            part = cts.CANCELLED_HTML
+        elif kind == "yes":
+            part = self._save_timesheet(store, user, sheet, lines, mode)
+        else:
+            try:
+                if self._timesheet_extractor is None:
+                    self._timesheet_extractor = cts.OpenAITimesheetExtractor(settings.ai.api_key,
+                                                                             settings.ai.extraction_model)
+                got = self._timesheet_extractor.extract(message.text, lines, context)
+            except Exception:
+                logger.exception("Reading the timesheet reply failed")
+                return None
+            if not got.get("about_timesheet", True):
+                return None
+            lines, notes = cts.apply(lines, got, self._find_task_line(ctx))
+            if not self.dry_run:
+                sheet.data, sheet.updated_at = cts.lines_to_json(lines), _utcnow()
+            part = cts.summary_html(self.today, lines, notes, mode)
+        self._mark(store, [message], user.id, "timesheet", part)
+        return part
+
+    def _save_timesheet(self, store, user, sheet, lines, mode: str) -> str:
+        """After the person's yes: save the entries in their TaskSprint timesheet (all or nothing)."""
+        from database.agent_store import _utcnow
+        if not cts.ready(lines):
+            return cts.summary_html(self.today, lines, mode=mode)
+        if self.dry_run:
+            return f"<p>(dry run) yes would {'submit' if mode == 'submit' else 'save as Draft'} {len(lines)} entries.</p>"
+        try:
+            saved = (self._client or self._get_client()).save_timesheet(user.id, self.today, cts.entries(lines),
+                                                                        submit=mode == "submit")
+        except (TaskSprintError, OSError) as exc:
+            logger.error(f"TaskSprint refused the timesheet of {user.name} on {self.today}: {exc}")
+            return cts.refused_html(str(exc))
+        sheet.status, sheet.updated_at = "submitted", _utcnow()
+        sheet.timesheet_ids = json.dumps(saved.get("ids") or [])
+        store.commit()
+        logger.info(f"{user.name}: timesheet for {self.today} saved in TaskSprint ({len(lines)} entries, {mode}).")
+        return cts.saved_html(self.today, lines, mode, settings.tasksprint_url)
+
+    def prompt_timesheets(self, only: Optional[str] = None) -> List[Dict]:
+        """Evening (cron): ask each TIMESHEET_CHAT_USERS person with a plan today for their timesheet descriptions.
+        Skipped: no plan left to fill, or today's timesheet already started in the chat."""
+        from database.agent_store import ChatTimesheetDraft
+        if is_weekend(self.today) or is_holiday(self.today):
+            logger.info(f"{self.today}: weekend or company holiday, no timesheet messages.")
+            return []
+        chat_users = set(settings.get_chat_allocation_users())
+        emails = [e for e in settings.get_timesheet_chat_users() if not only or e == only.strip().lower()]
+        for e in [e for e in emails if e not in chat_users]:
+            logger.warning(f"TIMESHEET_CHAT_USERS: {e} is not in CHAT_ALLOCATION_USERS (their reply would not be "
+                           "read); skipped.")
+        people = self._load_people([e for e in emails if e in chat_users]) if emails else []
+        if not people:
+            logger.info("Nobody to ask for a timesheet (TIMESHEET_CHAT_USERS).")
+            return []
+        store = self._open_store()
+        results = []
+        try:
+            teams = self._teams or self._make_teams(store)
+            for email, user in people:
+                if store.query(ChatTimesheetDraft).filter_by(user_id=user.id, work_date=self.today).first():
+                    continue
+                lines, skipped, unclear = self._day_lines(user)
+                if not lines and not unclear:
+                    logger.info(f"{user.name}: nothing left to fill for {self.today}; not asked.")
+                    continue
+                html_text = greeting_html(user.name) + cts.prompt_html(self.today, lines, skipped, unclear)
+                results.append({"user": user.name, "lines": len(lines), "reply": html_text})
+                if self.dry_run:
+                    print(f"\n--- {user.name} ({email}) ---\n  {html_text}")
+                    continue
+                self._new_timesheet(store, user, lines)
+                sent = teams.send(email, html_text)
+                if not sent.ok:
+                    logger.error(f"Timesheet message to {email} not sent: {sent.error}")
+            return results
+        finally:
+            if self._store is None:
+                store.close()
 
     # ------------------------------------------------------------ new project (PM describes it, agent creates it)
 

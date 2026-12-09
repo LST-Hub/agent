@@ -187,6 +187,26 @@ class TaskSprintClient:
         self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body, f"add user(s) {new} to project")
         return True
 
+    def save_timesheet(self, user_id: int, day: date, entries: List[Dict], submit: bool = True) -> Dict:
+        """
+        Timesheet entries for a person (TaskSprint POST /agent/timesheet: only the agent account may call it;
+        the entries belong to the person). entries: [{projectId, taskId, duration (seconds), description,
+        ticket?, resourceAllocationId?}]. submit=True sends them for approval like the Submit button.
+        All or nothing: TaskSprint saves none when one is refused. Never retried automatically.
+        """
+        from services import audit
+        body = {"userId": int(user_id), "date": day.isoformat(), "submit": bool(submit), "entries": entries}
+        target = f"timesheet of user {user_id} on {day.isoformat()}"
+        try:
+            data = self._call("POST", "/agent/timesheet", json=body)
+        except Exception as exc:
+            audit.record("tasksprint_timesheet", target=target, params=body, result=str(exc), ok=False)
+            raise
+        result = self._first(data)
+        audit.record("tasksprint_timesheet", target=target, params=body,
+                     result=f"{result.get('status') or 'saved'}: ids {result.get('ids')}")
+        return result
+
     def create_task(self, project_id: int, name: str, status_id: int, user_ids: List[int], billable=None) -> Dict:
         body = {"taskName": name, "projectId": int(project_id), "statusId": int(status_id),
                 "assignUsers": [{"id": int(u)} for u in user_ids], "estimatedTime": 0}

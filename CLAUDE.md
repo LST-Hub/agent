@@ -21,6 +21,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
 | `weekly-status [--dry-run] [--week-start YYYY-MM-DD] [--check-workbook]` | Weekly Project Status Report draft (the sheet PMs send to management). With `WEEKLY_STATUS_WORKBOOK_URL` it is added as a new tab ("23Nov - 27Nov") to the PM's SharePoint workbook in place (Graph Excel API; existing tabs never changed) and the email to `WEEKLY_STATUS_TO` links to it; otherwise as an Excel attachment. TaskSprint fills PM, type, status, hours booked, approved billable hours, approval state, upcoming task end dates and data checks; AI drafts Weekly Report / Deliverables / Blockers from the week's descriptions (marked "Draft:"). Projects: client projects + `data/weekly_status.json` include / exclude. Fridays |
 | `approval-reminders [--dry-run] [--dm-to EMAIL]` | Mondays: each PM gets a Teams message with the hours on their projects submitted but not approved (last 90 days, older than 2 days; their own hours and IGNORE_ID people not counted), per project with who and since when, and a link to TaskSprint approvals; PM_EMAIL gets a summary of every PM's backlog. PMs in `FOLLOWUP_IGNORE_PM_IDS`, or on IGNORE_ID and not in `CHAT_PM_IDS`, get no message (still in the summary) |
 | `description-reminders [--dry-run] [--dm-to EMAIL] [--day YYYY-MM-DD] [--include-idle]` | Weekday evenings: each person whose entries for the day have no or a very short description (under 10 characters; leave and Idle left out) gets one Teams message listing them |
+| `chat-timesheets [--dry-run] [--user EMAIL]` | Evenings (18:00 IST): each `TIMESHEET_CHAT_USERS` person (also in `CHAT_ALLOCATION_USERS`) gets their day's plan in the Agent chat (TaskSprint allocations, else their Teams plan matched to their tasks) and replies with a description per line as **Project, Task, description** (hours can change, lines can be dropped or added); the agent shows the result and on **yes** saves it in the person's own TaskSprint timesheet through TaskSprint's `POST /agent/timesheet` (all or nothing): submitted for approval (`TIMESHEET_CHAT_MODE=submit`, default) or Draft. The person can also send **timesheet** any time. `services/chat_timesheets.py`, agent-db `chat_timesheet_drafts`. Needs TaskSprint with the `agent-timesheet` change and `AGENT_USER_ID=116` there |
 | `audit [--days N] [--who TEXT] [--action TEXT]` | Audit log (agent-db `audit_log`): every connector call, PM question in the Agent chat (question, lookups, answer), TaskSprint allocation write, Teams message and email, with who asked, when and the result. `services/audit.py`; never stops the real work; `AUDIT_LOG=off` turns it off |
 | `tasksprint-check [--user ID]` | Log in to the TaskSprint API as the agent account (user 116) and list today's allocations; read only |
 | `daily [--dry-run] [--dm-to EMAIL]` | 10:00 missing/incomplete timesheet reminders; `TIMESHEET_REMINDER_CHANNEL` email, teams or both |
@@ -72,7 +73,9 @@ Teams login) lives in its own PostgreSQL `agent-db`.
   `TASKSPRINT_AGENT_EMAIL`, `TASKSPRINT_AGENT_PASSWORD`), from the Agent chat (`chat-allocations` / bot), and each one is
   in the audit log: allocations after the person replies yes (TaskSprint emails the person); putting someone on a
   project or task, or creating the missing task, after the PM replies **add** to the agent's request; creating a new
-  project and its tasks after a PM describes it (**new project** ...) and replies yes (`services/pm_changes.py`).
+  project and its tasks after a PM describes it (**new project** ...) and replies yes (`services/pm_changes.py`);
+  a person's timesheet for the day after they reply yes (`chat-timesheets`, TaskSprint `POST /agent/timesheet`, which
+  only the agent account may call; the entries belong to the person).
   TaskSprint's role for the agent account (user 116) decides what works: its "Project Manager" role (restricted) can
   create projects and tasks but can only edit projects it is the PM of, so **add** on other PMs' projects needs a role
   without that restriction.
@@ -98,6 +101,8 @@ Teams login) lives in its own PostgreSQL `agent-db`.
   - `CHAT_MANAGER_IDS`: management in the Agent chat: PM commands over all projects (PMs see only their own).
   - `CHAT_CHANGE_PM_IDS`: PMs (user IDs) for whom the agent changes TaskSprint from the chat: their **add** reply
     puts the person on the project / task, and they may use **new project**. Empty = nobody.
+  - `TIMESHEET_CHAT_USERS`: emails who fill their timesheet through the Agent chat (`chat-timesheets`; empty = nobody;
+    they must also be in `CHAT_ALLOCATION_USERS`). `TIMESHEET_CHAT_MODE`: submit (default) or draft.
   - `CHAT_PM_TEST_RECIPIENT`: test mode for those PM messages only (wins over `TEAMS_DM_TEST_RECIPIENT`).
   - `FOLLOWUP_IGNORE_PM_IDS`.
   - `WEEKLY_STATUS_TO`: who gets the weekly status draft (empty = `PM_EMAIL`).

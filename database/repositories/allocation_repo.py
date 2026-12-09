@@ -74,6 +74,20 @@ class ResourceAllocationRepository(BaseRepository[ResourceAllocation]):
         """)
         return [dict(r._mapping) for r in self.session.execute(query, {"user_id": user_id, "day": day}).fetchall()]
 
+    def get_user_day_plan(self, user_id: int, day: date) -> List[dict]:
+        """One person's allocations on one day with project / task names and whether the project needs a ticket
+        (the lines of their timesheet in the Agent chat)."""
+        query = text("""
+            SELECT ra.id AS allocationId, ra.projectId, p.name AS projectName, p.ticket AS needsTicket,
+                   ra.taskId, k.name AS taskName, ra.duration AS seconds
+            FROM ResourceAllocation ra
+            INNER JOIN Project p ON p.id = ra.projectId AND p.workspaceId = 3
+            INNER JOIN Task k ON k.id = ra.taskId AND k.workspaceId = 3
+            WHERE ra.workspaceId = 3 AND ra.allocatedUserId = :user_id AND ra.date = :day
+            ORDER BY ra.id
+        """)
+        return [dict(r._mapping) for r in self.session.execute(query, {"user_id": user_id, "day": day}).fetchall()]
+
     def get_by_date(self, target_date: date) -> List[ResourceAllocation]:
         """Fetch allocations active on a specific date."""
         # This one is tricky if allocations repeat. "repeatId" and "repetationType" suggest complex logic.

@@ -140,6 +140,11 @@ class AppSettings:
     # PMs (user IDs) for whom the agent changes TaskSprint from the chat: their "add" reply puts the person on the
     # project / task, and they may create projects with "new project". Empty = nobody.
     chat_change_pm_ids: str = field(default_factory=lambda: os.getenv("CHAT_CHANGE_PM_IDS", ""))
+    # People (emails) who fill their timesheet through the Agent chat (chat-timesheets); empty = nobody.
+    # They must also be in CHAT_ALLOCATION_USERS (only those chats are read).
+    timesheet_chat_users: str = field(default_factory=lambda: os.getenv("TIMESHEET_CHAT_USERS", ""))
+    # submit (default): entries go for approval like the Submit button; draft: saved as Draft only
+    timesheet_chat_mode: str = field(default_factory=lambda: (os.getenv("TIMESHEET_CHAT_MODE") or "submit").strip().lower())
     # Who gets the weekly project status draft (weekly-status); empty = PM_EMAIL
     weekly_status_to: str = field(default_factory=lambda: os.getenv("WEEKLY_STATUS_TO", ""))
     # SharePoint link to the PM's status workbook: each week is added as a new tab (empty = Excel attachment only)
@@ -160,6 +165,9 @@ class AppSettings:
 
     def get_chat_allocation_users(self) -> List[str]:
         return [e.strip().lower() for e in self.chat_allocation_users.split(",") if e.strip()]
+
+    def get_timesheet_chat_users(self) -> List[str]:
+        return [e.strip().lower() for e in self.timesheet_chat_users.split(",") if e.strip()]
 
     @staticmethod
     def _parse_id_list(value: str) -> List[int]:

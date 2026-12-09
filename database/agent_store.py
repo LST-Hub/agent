@@ -159,6 +159,21 @@ class ChatProjectDraft(Base):
     updated_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class ChatTimesheetDraft(Base):
+    """A person's timesheet for one day being filled in through the Agent chat (chat-timesheets); submitted to
+    TaskSprint (API, agent account) after they reply yes."""
+    __tablename__ = "chat_timesheet_drafts"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    work_date = Column(Date, nullable=False, index=True)
+    data = Column(Text, nullable=False)                         # JSON: the lines (project, task, hours, description)
+    status = Column(String(16), nullable=False)                 # open, submitted, cancelled
+    timesheet_ids = Column(Text)                                # TaskSprint ids once saved (JSON list)
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
 class AuditLog(Base):
     """Who did what through the agent: connector calls, PM questions, TaskSprint writes, Teams messages, emails."""
     __tablename__ = "audit_log"
