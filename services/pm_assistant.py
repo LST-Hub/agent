@@ -127,8 +127,15 @@ TOOLS = [
                                  "Completed projects (use it for 'inactive / closed / completed / all my projects')"},
         }, "required": []}}},
     {"type": "function", "function": {
+        "name": "inactive_people",
+        "description": "People whose TaskSprint account was made INACTIVE (deactivated), with the projects they are "
+                       "still a member of. The only lookup for 'inactive users / people / resources / accounts'.",
+        "parameters": {"type": "object", "properties": {
+            "projects": {**_NAMES, "description": "only these projects; empty = all the asker may see"},
+        }, "required": []}}},
+    {"type": "function", "function": {
         "name": "people",
-        "description": "People facts: designation, which projects "
+        "description": "ACTIVE people only (never use it for inactive users): designation, which projects "
                        "each person is a member of, which of those are billable projects, who is PM of what. "
                        "Give people, or projects to list their members.",
         "parameters": {"type": "object", "properties": {"people": _NAMES, "projects": _NAMES}, "required": []}}},
@@ -526,6 +533,35 @@ class PmData:
             result["scope"] = "only the asker's projects are listed as memberships"
         return result
 
+    def inactive_people(self, projects=None) -> Dict:
+        """Deactivated TaskSprint accounts and the projects they are still on (management: all; a PM: the inactive
+        people on their projects). Shown even when on IGNORE_ID: deactivated people are usually listed there."""
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        from database.repositories.user_repo import UserRepository
+        which = self._projects(projects)
+        every = self.ctx.get("all_names") or self.ctx["names"]
+        scope = set(which) if which is not None else (set(every) if self.manager else self.readable)
+        session = self._session_factory()
+        try:
+            inactive = {u.id: u for u in UserRepository(session).get_inactive_users()}
+            pairs = ProjectUserRepository(session).get_project_members(sorted(scope)) if scope else []
+        finally:
+            session.close()
+        on: Dict[int, List[str]] = defaultdict(list)
+        for pid, uid in pairs:
+            if uid in inactive and pid in scope:
+                on[uid].append(self._name(pid))
+        ids = sorted(on) if (which is not None or not self.manager) else sorted(inactive)
+        out = [{"person": inactive[i].name, "still_on_projects": sorted(on.get(i, []))} for i in ids]
+        out.sort(key=lambda r: r["person"].lower())
+        result = {"inactive_people": out[:MAX_PEOPLE], "count": len(out),
+                  "means": "accounts made inactive in TaskSprint; everyone else is active"}
+        if self.manager and which is None:
+            result["still_on_a_project"] = sum(1 for r in out if r["still_on_projects"])
+        if not self.manager:
+            result["scope"] = "only inactive people on the asker's projects"
+        return result
+
     def forecast(self, people=None, skill=None, projects=None) -> Dict:
         """Capacity vs planned and projected work for the next 15 working days (the resource forecast)."""
         from mcp_server import tools
@@ -630,7 +666,7 @@ class PmData:
     def call(self, name: str, args: Dict) -> Dict:
         """Run one lookup; a problem the asker can fix (unknown name, bad dates) comes back as {"error": ...}."""
         fn = {"hours": self.hours, "timesheet_entries": self.timesheet_entries, "allocations": self.allocations,
-              "projects": self.projects, "people": self.people, "forecast": self.forecast,
+              "projects": self.projects, "people": self.people, "inactive_people": self.inactive_people, "forecast": self.forecast,
               "timesheet_gaps": self.timesheet_gaps, "plans": self.plans,
               "project_health": self.project_health}.get(name)
         if fn is None:
@@ -668,8 +704,10 @@ Which lookup:
 - "billable projects" = projects whose billable flag is true (projects lookup: billable; people lookup:
   billable_projects per person). LST does not mark people as billable: billable is about projects and hours only,
   never a person. "Resources on billable projects" = people's billable_projects (leave out people with none).
-- "inactive resources / people / members" = people whose TaskSprint account was made inactive: the projects lookup
-  lists them per project as inactive_members (the active ones are members). Never use billable, hours or "not
+- "inactive resources / people / members / users / accounts" = people whose TaskSprint account was made inactive:
+  the inactive_people lookup (all of them, or for named projects, with the projects they are still on). The people
+  lookup lists ACTIVE people only: never call anyone from it inactive. The projects lookup also has inactive_members
+  per project. Never use billable, hours or "not
   working lately" for inactive. If inactive_members is empty, say all the project's members are active.
 - "allocated to a project" with no dates = project members (say so); with dates or "today" = allocations.
 - who is free / available / overloaded, capacity, utilisation in the coming weeks: forecast (it covers only the

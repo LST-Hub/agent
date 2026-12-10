@@ -85,6 +85,25 @@ class PmDataTests(unittest.TestCase):
         self.assertIn("AICVRanker (inactive / Completed)", prompt)
         self.assertNotIn("Someone Else Old", prompt)
 
+    def test_inactive_people_are_only_deactivated_accounts(self):
+        """'give me all the inactive users': the deactivated accounts, never the active people list."""
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        from database.repositories.user_repo import UserRepository
+        gone = [Person(99, "Old Member"), Person(98, "Left Early")]
+        with mock.patch.object(UserRepository, "get_inactive_users", lambda s: gone, create=True), \
+                mock.patch.object(ProjectUserRepository, "get_project_members",
+                                  lambda s, ids: [(1, 99), (9, 61), (10, 99), (77, 98)]):
+            every = {**PROJECTS, 77: "Elsewhere"}
+            ctx = {"manager": True, "managed": set(PROJECTS), "names": PROJECTS, "all_names": every,
+                   "matcher": NameMatcher(PROJECTS), "all_matcher": NameMatcher(every)}
+            mgr = pa.PmData(Person(4, "Rutuja"), ctx, TODAY, lambda: mock.MagicMock()).inactive_people()
+            self.assertEqual([r["person"] for r in mgr["inactive_people"]], ["Left Early", "Old Member"])
+            self.assertEqual(mgr["still_on_a_project"], 2)
+            pm = self.data().inactive_people()                  # Varad: projects 1, 9, 10 only
+            self.assertEqual(pm["inactive_people"], [{"person": "Old Member", "still_on_projects": sorted(
+                [PROJECTS[1], PROJECTS[10]])}])
+        self.assertIn("inactive_people", [t["function"]["name"] for t in pa.TOOLS])
+
     def test_hours_of_one_task(self):
         r = self.data().hours("2026-11-01", "2026-11-30", people=["sanket lokhande"],
                               projects=["opportunity portal"], tasks=["FS-Development"])
