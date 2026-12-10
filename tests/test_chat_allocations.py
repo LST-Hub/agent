@@ -322,6 +322,8 @@ class FakeStore:
     def add(self, row):
         if type(row).__name__ == "ChatAllocationMessage":    # like the real VARCHAR(16) column
             assert len(row.status) <= 16, f"status too long for the table: {row.status}"
+        if hasattr(type(row), "__tablename__") and getattr(row, "id", 0) is None:
+            row.id = 1000 + len(self.objects)          # like the database: an id once added
         self.objects.append(row)
 
     def commit(self):

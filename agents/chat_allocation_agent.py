@@ -309,7 +309,7 @@ class ChatAllocationAgent:
             value = teams_cards.parse(m.text)
             if value is not None:          # a card button / form (Teams app): acted on directly, no AI
                 flush()
-                parts.append(self._card_submit(store, user, m, value, sheet if timesheet_on else None))
+                parts.append(self._card_submit(store, teams, email, user, m, value, sheet if timesheet_on else None, ctx))
                 sheet = self._open_timesheet(store, user.id) if timesheet_on else None
                 continue
             if timesheet_on and cts.timesheet_request(m.text):    # "timesheet": start (again) today's timesheet
@@ -388,10 +388,24 @@ class ChatAllocationAgent:
             self._cards.append((part if replace else None, card, part))
         return part
 
-    def _card_submit(self, store, user, message, value: Dict, sheet) -> str:
+    def _card_submit(self, store, teams, email, user, message, value: Dict, sheet, ctx=None) -> str:
         """A pressed card button or submitted card form."""
         from database.agent_store import _utcnow
         action = value.get("action")
+        if action in ("pm_add", "pm_done"):            # a PM request card
+            try:
+                rid = int(value.get("request"))
+            except (TypeError, ValueError):
+                rid = None
+            intent = Intent("approve" if action == "pm_add" else "done")
+            part = (self._pm_approve(store, teams, email, user, intent, ctx, only={rid}) if action == "pm_add"
+                    else self._pm_done(store, teams, email, user, intent, ctx, only={rid}))
+            self._mark(store, [message], user.id, "pm_card", part)
+            return part
+        if action in ("project_submit", "project_create", "project_edit", "project_cancel"):
+            part = self._project_card(store, user, value)
+            self._mark(store, [message], user.id, "new_project", part)
+            return part
         if action in ("plan_yes", "plan_no"):
             return self._answer(store, user, message, "yes" if action == "plan_yes" else "no")
         if action in ("timesheet_submit", "timesheet_cancel"):
@@ -789,12 +803,14 @@ class ChatAllocationAgent:
                 if len(names) > tools.MAX_REMIND_PEOPLE else "")
         return pmc.remind_html(result) + note
 
-    def _pm_done(self, store, teams, email, user, intent, ctx) -> str:
+    def _pm_done(self, store, teams, email, user, intent, ctx, only=None) -> str:
         """Recheck this week's requests the agent sent to this PM; tell each person whose change is done."""
         from database.agent_store import ChatPmRequest, NotificationLog
         since = self.today - timedelta(days=7)
         latest: Dict[tuple, object] = {}
         for r in store.query(ChatPmRequest).filter_by(pm_id=user.id, success=True).all():
+            if only is not None and r.id not in only:
+                continue
             if r.work_date >= since:
                 latest[(r.user_id, r.request_key)] = r
         fixed, still_open = [], []
@@ -826,7 +842,7 @@ class ChatAllocationAgent:
 
     # ------------------------------------------------------------ PM-approved TaskSprint changes
 
-    def _pm_approve(self, store, teams, email, user, intent, ctx) -> str:
+    def _pm_approve(self, store, teams, email, user, intent, ctx, only=None) -> str:
         """The PM replied "add" (or "add Sachin", "go ahead") to the agent's requests: make the change in
         TaskSprint as the agent account and tell each person. Only requests sent to this PM (or to them as the
         test recipient) in the last 7 days, and only those not done yet."""
@@ -835,6 +851,8 @@ class ChatAllocationAgent:
         since = self.today - timedelta(days=7)
         latest: Dict[tuple, object] = {}
         for r in store.query(ChatPmRequest).filter_by(success=True).order_by(ChatPmRequest.id).all():
+            if only is not None and r.id not in only:
+                continue
             if r.work_date >= since and (r.pm_id == user.id or (r.recipients or "").lower() == email.lower()):
                 latest[(r.user_id, r.request_key)] = r
         session = next(get_db_session())
@@ -1319,7 +1337,12 @@ class ChatAllocationAgent:
             store.add(ChatProjectDraft(user_id=user.id, data=json.dumps({"name": name, "pm": user.name}),
                                        status="open"))
             store.commit()
-        return pc.form_html(name, user.name, [t["name"] for t in types])
+        part = pc.form_html(name, user.name, [t["name"] for t in types])
+        if getattr(self, "_cards_ok", False) and not self.dry_run:
+            draft = self._open_draft(store, user.id)
+            if draft is not None:
+                return self._card(part, self._project_form(draft, {"name": name, "pm": user.name}))
+        return part
 
     def _draft_message(self, store, teams, user, message, draft, ctx) -> Optional[str]:
         """A message while a new-project draft is open: yes creates it, cancel drops it, details fill it in.
@@ -1352,9 +1375,53 @@ class ChatAllocationAgent:
             data = pc.merge(data, got)
             if not self.dry_run:
                 draft.data, draft.updated_at = json.dumps(data), _utcnow()
-            part = pc.summary_html(self._resolve_draft(data))
+            part = self._project_reply(draft, data)
         self._mark(store, [message], user.id, "new_project", part)
         return part
+
+    def _project_form(self, draft, data: Dict, todo=()) -> Dict:
+        clients, types, _, _, users = self._project_lookups()
+        people = sorted(((u.id, u.name) for u in users), key=lambda p: p[1].lower())
+        return teams_cards.project_form_card(data, draft.id, [c["name"] for c in clients],
+                                             [t["name"] for t in types], people, todo)
+
+    def _project_reply(self, draft, data: Dict) -> str:
+        """The summary text; in the app the summary card (ready) or the form with what to fix."""
+        from services import pm_changes as pc
+        r = self._resolve_draft(data)
+        part = pc.summary_html(r)
+        if not getattr(self, "_cards_ok", False):
+            return part
+        if r.ready:
+            return self._card(part, teams_cards.project_summary_card(r, draft.id))
+        todo = list(r.problems) + ([f"Still needed: {', '.join(r.missing)}."] if r.missing else [])
+        return self._card(part, self._project_form(draft, data, todo))
+
+    def _project_card(self, store, user, value: Dict) -> str:
+        """A button or the form of the new-project card."""
+        from database.agent_store import _utcnow
+        from services import pm_changes as pc
+        draft = self._open_draft(store, user.id)
+        if draft is None or value.get("draft") != draft.id:
+            return "<p>That new project is already created or cancelled. Send <b>new project</b> &lt;name&gt; " \
+                   "to start again.</p>"
+        if user.id not in set(settings.get_chat_change_pm_ids()):
+            return "<p>Creating projects from the chat is not switched on for you.</p>"
+        data = json.loads(draft.data or "{}")
+        action = value.get("action")
+        if action == "project_cancel":
+            if not self.dry_run:
+                draft.status, draft.updated_at = "cancelled", _utcnow()
+            return "<p>OK, the new project is cancelled; nothing was created in TaskSprint.</p>"
+        if action == "project_create":
+            return self._create_project(store, user, draft, data)
+        if action == "project_edit":
+            return self._card("<p>Change the details and press Check details.</p>", self._project_form(draft, data))
+        users = self._project_lookups()[4]
+        data = pc.from_form(data, value, {u.id: u.name for u in users})
+        if not self.dry_run:
+            draft.data, draft.updated_at = json.dumps(data), _utcnow()
+        return self._project_reply(draft, data)
 
     def _resolve_draft(self, data: Dict):
         from services import pm_changes as pc
@@ -1522,17 +1589,38 @@ class ChatAllocationAgent:
         # "Reply add" only for PMs switched on (CHAT_CHANGE_PM_IDS) whose reply the agent reads
         can_reply = (pm_id in set(settings.get_chat_change_pm_ids())
                      and to.strip().lower() in set(settings.get_chat_allocation_users()))
-        outcome = teams.send(to, pm_message_html(pm_name, user.name, self.today, request,
-                                                 intended_for=pm_name if test_to else "", can_reply=can_reply))
-        store.add(ChatPmRequest(user_id=user.id, work_date=self.today, request_key=request.key,
-                                project_id=request.project_id, what=request.describe(), pm_id=pm_id,
-                                pm_name=pm_name, recipients=to, success=outcome.ok))
+        text = pm_message_html(pm_name, user.name, self.today, request, intended_for=pm_name if test_to else "",
+                               can_reply=can_reply)
+        row = ChatPmRequest(user_id=user.id, work_date=self.today, request_key=request.key,
+                            project_id=request.project_id, what=request.describe(), pm_id=pm_id,
+                            pm_name=pm_name, recipients=to, success=False)
+        store.add(row)
+        store.commit()                      # the id goes on the card's buttons
+        app = self._app_sender(store, to) if can_reply else None
+        if app is not None:
+            outcome = app.send_card(to, self._pm_request_card(pm_name, user.name, request, row.id,
+                                                              bool(test_to)), text)
+        else:
+            outcome = teams.send(to, text)
+        row.success = outcome.ok
         store.commit()
         if not outcome.ok:
             logger.error(f"Message to PM {pm_name} ({to}) not sent: {outcome.error}")
             return f"Ask the PM, {pm_name} (my message to them could not be sent)."
         logger.info(f"Asked PM {pm_name} ({to}) to {request.describe()} ({user.name}).")
         return f"I have asked the PM, {pm_name}, to {request.describe()}."
+
+    def _pm_request_card(self, pm_name: str, person: str, request: PmRequest, request_id: int, test: bool) -> Dict:
+        from services.chat_allocations import ANY_TASK, CREATE_TASK
+        first = person.split()[0]
+        what = request.describe().replace("you", first, 1)
+        intro = f"{person} posted a plan for today on {request.project_name}. Please {what} in TaskSprint."
+        if test:
+            intro = f"[TEST, meant for {pm_name}] " + intro
+        add = "" if request.kind == ANY_TASK else "Create task and add" if request.kind == CREATE_TASK else "Add them"
+        facts = [("Person", person), ("Project", request.project_name), ("Task", request.task or ""),
+                 ("Plan", "; ".join(request.posted)), ("Day", f"{self.today:%a %d-%m-%Y}")]
+        return teams_cards.pm_request_card(intro, facts, request_id, add)
 
     def _get_client(self):
         if self._client is None:

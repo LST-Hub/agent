@@ -483,6 +483,44 @@ def summary_html(r: Resolved) -> str:
     return text
 
 
+def parse_tasks(text: str) -> List[Dict]:
+    """'Development - Mayur, Poonam' per line (also 'Development: Mayur' or just 'Development') -> tasks."""
+    out = []
+    for line in re.split(r"[\r\n]+", text or ""):
+        line = line.strip(" \t-•*")
+        if not line:
+            continue
+        parts = re.split(r"\s+-\s+|:\s*", line, maxsplit=1)
+        name, who = parts[0], (parts[1] if len(parts) > 1 else "")
+        out.append({"name": name.strip(), "people": [p.strip() for p in re.split(r",|\band\b|&", who) if p.strip()]})
+    return [t for t in out if t["name"]]
+
+
+def from_form(draft: Dict, value: Dict, people: Dict[int, str]) -> Dict:
+    """The draft from the new-project form (Teams app). people: user id -> name (the form picks ids)."""
+    out = dict(draft)
+
+    def get(key):
+        v = value.get(key)
+        return v.strip() if isinstance(v, str) else v
+
+    for key in ("name", "client", "project_type", "description"):
+        out[key] = get(key) or ("" if key == "description" else None)
+    pm = get("pm")
+    out["pm"] = people.get(int(pm)) if pm and str(pm).isdigit() else (pm or None)
+    out["billable"] = {"yes": True, "no": False}.get(str(get("billable") or "").lower())
+    for key in ("start_date", "end_date"):
+        out[key] = _iso(get(key)) and get(key) or None
+    try:
+        out["estimate_hours"] = float(get("estimate_hours")) if get("estimate_hours") not in (None, "") else None
+    except (TypeError, ValueError):
+        out["estimate_hours"] = None
+    picked = [x for x in str(get("members") or "").split(",") if x.strip().isdigit()]
+    out["members"] = [people[int(x)] for x in picked if int(x) in people]
+    out["tasks"] = parse_tasks(get("tasks") or "")
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def created_html(name: str, project_id: int, tasks_ok: Sequence[str], tasks_failed: Sequence[tuple]) -> str:
     e = lambda s: html.escape(str(s), quote=False)
     text = f"<p>Created project <b>{e(name)}</b> in TaskSprint (id {project_id})"

@@ -11,6 +11,7 @@ from services.teams_sender import SendResult
 import tests.test_chat_allocations as tca
 import tests.test_chat_timesheets as tct
 import tests.test_teams_bot as ttb
+import tests.test_pm_changes as tpc
 
 TODAY = tca.TODAY
 
@@ -23,6 +24,7 @@ def inputs(card):
             if i.get("type", "").startswith("Input."):
                 found.append(i)
             walk(i.get("items", []))
+            walk(i.get("columns", []))
     walk(card["body"])
     return {i["id"]: i for i in found}
 
@@ -172,3 +174,133 @@ class BotCardTests(ttb.Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PmCardTests(unittest.TestCase):
+    def test_pm_request_card(self):
+        card = tc.pm_request_card("Poonam posted a plan.", [("Person", "Poonam Shah"), ("Task", "")], 8, "Add them")
+        self.assertEqual([a["data"] for a in card["actions"]],
+                         [{"action": "pm_add", "request": 8}, {"action": "pm_done", "request": 8}])
+        self.assertEqual(card["body"][2]["facts"], [{"title": "Person", "value": "Poonam Shah"}])   # empty left out
+        only_done = tc.pm_request_card("x", [], 9)
+        self.assertEqual([a["data"]["action"] for a in only_done["actions"]], ["pm_done"])
+
+    def test_project_form_is_filled_from_the_draft(self):
+        data = {"name": "Acme Portal", "pm": "Sachin Ubale", "billable": True, "members": ["Poonam Shah"],
+                "tasks": [{"name": "Development", "people": ["Mayur", "Poonam"]}, {"name": "Docs", "people": []}],
+                "start_date": "2026-11-27"}
+        people = [(60, "Sachin Ubale"), (61, "Mayur Malode"), (62, "Poonam Shah")]
+        card = tc.project_form_card(data, 5, ["Acme Corp"], ["Fixed billing"], people, ["Client: not given."])
+        f = inputs(card)
+        self.assertEqual((f["name"]["value"], f["pm"]["value"], f["members"]["value"], f["billable"]["value"]),
+                         ("Acme Portal", "60", "62", "yes"))
+        self.assertEqual(f["tasks"]["value"], "Development - Mayur, Poonam\nDocs")
+        self.assertEqual(f["start_date"]["value"], "2026-11-27")
+        self.assertNotIn("value", f["client"])
+        self.assertIn("Please fix", card["body"][1]["text"])
+        self.assertEqual([a["data"]["action"] for a in card["actions"]], ["project_submit", "project_cancel"])
+
+    def test_form_values_to_draft(self):
+        from services import pm_changes as pc
+        out = pc.from_form({"name": "Old", "end_date": "2026-12-31"},
+                           {"name": " Acme Portal ", "client": "Acme Corp", "pm": "61", "billable": "no",
+                            "project_type": "Fixed billing", "start_date": "2026-11-27", "end_date": "",
+                            "estimate_hours": "80", "members": "61,62,999",
+                            "tasks": "Development - Mayur, Poonam\nTesting: Poonam\nMeetings - all"},
+                           {60: "Sachin Ubale", 61: "Mayur Malode", 62: "Poonam Shah"})
+        self.assertEqual((out["name"], out["pm"], out["billable"], out["estimate_hours"]),
+                         ("Acme Portal", "Mayur Malode", False, 80.0))
+        self.assertNotIn("end_date", out)                                  # cleared in the form
+        self.assertEqual(out["members"], ["Mayur Malode", "Poonam Shah"])  # unknown id dropped
+        self.assertEqual(out["tasks"], [{"name": "Development", "people": ["Mayur", "Poonam"]},
+                                        {"name": "Testing", "people": ["Poonam"]},
+                                        {"name": "Meetings", "people": ["all"]}])
+
+
+class FakeApp:
+    def __init__(self):
+        self.cards = []
+
+    def send_card(self, to, card, fallback):
+        self.cards.append((to, card, fallback))
+        return SendResult(True)
+
+
+class PmRequestCardFlow(unittest.TestCase):
+    test_to, ignore_ids, pm_ids, pm_of = "", "", "", set()
+    run_agent, msg = tca.AgentTests.run_agent, tca.AgentTests.msg
+    def test_request_goes_as_a_card_to_a_switched_on_pm_with_the_app(self):
+        from agents import chat_allocation_agent as ca
+        self.test_to = "sachin@x.com"            # test mode: the request comes to Sachin, whose chat is read
+        app, store = FakeApp(), tca.FakeStore()
+        with mock.patch.object(ca.settings, "chat_change_pm_ids", "74"), \
+                mock.patch.object(ca.ChatAllocationAgent, "_app_sender", staticmethod(lambda s, e: app)):
+            _, teams, _, _ = self.run_agent([self.msg("m1")], [tca.raw("Apollo", "Design", 3, msg="m1")], store=store)
+        [row] = store.of("ChatPmRequest")
+        to, card, fallback = app.cards[0]
+        self.assertEqual(to, "sachin@x.com")
+        self.assertEqual(card["actions"][0]["data"], {"action": "pm_add", "request": row.id})
+        self.assertIn("[TEST, meant for Asha K]", card["body"][1]["text"])
+        self.assertIn("Reply <b>add</b>", fallback)
+        self.assertTrue(row.success)
+        self.assertIn("I have asked the PM, Asha K", teams.sent[-1][1])
+
+    def test_pm_not_switched_on_gets_text(self):
+        from agents import chat_allocation_agent as ca
+        app = FakeApp()
+        with mock.patch.object(ca.ChatAllocationAgent, "_app_sender", staticmethod(lambda s, e: app)):
+            _, teams, _, _ = self.run_agent([self.msg("m1")], [tca.raw("Apollo", "Design", 3, msg="m1")])
+        self.assertEqual(app.cards, [])
+        self.assertIn("posted a work plan", teams.sent[0][1])
+
+
+class PmButtonsAndProjectForm(unittest.TestCase):
+    c = tpc.ChatFlowTests
+    test_to, ignore_ids, pm_ids, pm_of, change_ids = c.test_to, c.ignore_ids, c.pm_ids, c.pm_of, c.change_ids
+    run_agent, msg, setUp, say, request = c.run_agent, c.msg, c.setUp, c.say, c.request
+    def press(self, value, client):
+        with mock.patch.object(tca, "FakeTeams", CardTeams):
+            return self.say(tc.value_text(value), client)
+
+    def test_add_them_button_does_only_that_request(self):
+        self.request(8, "assign:1:testing", "put you on task 'Testing' in Protecta")
+        self.request(9, "create:1:soc 2", "add task 'SOC 2' in Protecta for you")
+        client = tpc.FakeChangeClient()
+        teams = self.press({"action": "pm_add", "request": 8}, client)
+        self.assertEqual(client.calls, [("task", 13, [62])])
+        self.assertIn("Done in TaskSprint", teams.sent[-1][1])
+        again = self.press({"action": "pm_add", "request": 8}, client)          # pressed twice
+        self.assertEqual(len(client.calls), 1)
+        self.assertIn("no open request", again.sent[-1][1])
+
+    def test_done_button(self):
+        self.request(8, "assign:1:development", "put you on task 'Development' in Protecta")
+        teams = self.press({"action": "pm_done", "request": 8}, tpc.FakeChangeClient())
+        self.assertTrue(teams.sent)
+
+    def test_new_project_form_to_created(self):
+        client = tpc.FakeChangeClient()
+        with mock.patch.object(tca, "FakeTeams", CardTeams):
+            teams = self.say("new project Acme Portal", client)
+        form = teams.cards[0][1]
+        self.assertEqual(inputs(form)["name"]["value"], "Acme Portal")
+        draft = self.store.of("ChatProjectDraft")[0]
+        half = self.press({"action": "project_submit", "draft": draft.id, "name": "Acme Portal", "pm": "60",
+                           "members": "61"}, client)
+        again = half.cards[0][1]
+        self.assertIn("Please fix", again["body"][1]["text"])                  # still a form: what is missing
+        self.assertEqual(inputs(again)["members"]["value"], "61")
+        done = self.press({"action": "project_submit", "draft": draft.id, "name": "Acme Portal",
+                           "client": "Acme Corp", "pm": "60", "billable": "yes", "project_type": "Fixed billing",
+                           "start_date": "2026-11-27", "estimate_hours": "80", "members": "61,62",
+                           "tasks": "Development - Mayur, Poonam\nTesting - Poonam"}, client)
+        summary = done.cards[0][1]
+        self.assertEqual([a["data"]["action"] for a in summary["actions"]],
+                         ["project_create", "project_edit", "project_cancel"])
+        self.assertEqual(client.calls, [])                                     # nothing before Create
+        created = self.press({"action": "project_create", "draft": draft.id}, client)
+        self.assertEqual(client.calls[0], ("create_project", "Acme Portal", 1, 60, 3, (61, 62), True))
+        self.assertIn("Created project <b>Acme Portal</b>", created.sent[-1][1])
+        late = self.press({"action": "project_create", "draft": draft.id}, client)  # an old card pressed again
+        self.assertIn("already created or cancelled", late.sent[-1][1])
+        self.assertEqual(len([c for c in client.calls if c[0] == "create_project"]), 1)
