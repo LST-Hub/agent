@@ -14,8 +14,9 @@ How it fits:
         bot   only the LST Ops app (people without it get nothing on Teams)
 
 Settings (.env): BOT_APP_ID, BOT_APP_PASSWORD (secret), BOT_TENANT_ID (default TENANT_ID), TEAMS_SEND_VIA,
-BOT_APP_TYPE (SingleTenant, default: an Azure Bot; MultiTenant: a bot made in the Teams Developer Portal, which
-gets its sending token from the botframework.com tenant).
+BOT_APP_TYPE (SingleTenant, default: an Azure Bot, and bots made in the Teams Developer Portal now, whose service
+URL carries our tenant id; MultiTenant: an old multi-tenant registration, which gets its sending token from the
+botframework.com tenant). With the wrong type the bot receives messages but Teams answers 401 to its calls).
 Azure: an Azure Bot resource, single tenant, Microsoft Teams channel on, messaging endpoint
 https://<BOT_HOST>/api/messages. The Teams app package comes from `python main.py teams-app-package`.
 """

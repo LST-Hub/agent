@@ -123,7 +123,8 @@ TOOLS = [
                        "up to 5 projects their tasks (estimate, logged, end date, who is assigned).",
         "parameters": {"type": "object", "properties": {
             "projects": {**_NAMES, "description": "empty = all the asker's active projects"},
-            "include_inactive": {"type": "boolean"},
+            "include_inactive": {"type": "boolean", "description": "true = also the asker's inactive and "
+                                 "Completed projects (use it for 'inactive / closed / completed / all my projects')"},
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "people",
@@ -176,6 +177,15 @@ class PmData:
     def managed(self) -> set:
         return set(self.ctx.get("managed") or ())
 
+    @property
+    def readable(self) -> set:
+        """Projects a PM may read: their active projects and every other project they are PM of
+        (Completed / inactive too). Commands (remind, team today, plans) stay on `managed`."""
+        return self.managed | set(self.ctx.get("own_any") or ())
+
+    def _name(self, pid) -> str:
+        return (self.ctx.get("all_names") or {}).get(pid) or self.ctx["names"].get(pid, str(pid))
+
     @staticmethod
     def _other_list(other: Dict[str, int]) -> List[Dict]:
         """{person: seconds} on other PMs' projects -> [{person, hours}] (no project names)."""
@@ -190,7 +200,7 @@ class PmData:
         session = self._session_factory()
         try:
             users = UserRepository(session).get_active_users()
-            pairs = [] if self.manager else ProjectUserRepository(session).get_project_members(sorted(self.managed))
+            pairs = [] if self.manager else ProjectUserRepository(session).get_project_members(sorted(self.readable))
         finally:
             session.close()
         ignored = set(settings.get_ignore_id_list())
@@ -228,8 +238,8 @@ class PmData:
             return None
         picked = {}
         self._similar = {}
-        visible = self.ctx["names"] if self.manager else {i: self.ctx["names"][i] for i in self.managed
-                                                          if i in self.ctx["names"]}
+        every = self.ctx.get("all_names") or self.ctx["names"]
+        visible = every if self.manager else {i: every[i] for i in self.readable if i in every}
         matcher = self.ctx.get("all_matcher") or self.ctx["matcher"]      # Completed / inactive projects too
         own = set(self.ctx.get("own_any") or ())
         for n in names:
@@ -237,7 +247,7 @@ class PmData:
             if m.id is None:
                 raise ValueError(f"No TaskSprint project matches '{n}'.")
             # Idle is everyone's: a PM sees their members' idle time (other people's rows are dropped in hours())
-            if not self.manager and m.id not in self.managed and m.id not in own and not pmc.is_idle(m.name):
+            if not self.manager and m.id not in self.readable and m.id not in own and not pmc.is_idle(m.name):
                 raise ValueError(f"{m.name} is not one of your projects.")
             picked[m.id] = m.name
             # "TrueCore" is also part of "TrueCore Website Development": report those, so 0 h is not misleading
@@ -305,7 +315,7 @@ class PmData:
             project, task = r.get("projectName") or "Idle", r.get("taskName") or "(no task)"
             pm = r.get("pmName") or "-"
             billable = "idle" if pmc.is_idle(project) else "billable" if r.get("billable") else "non-billable"
-            if not self.manager and pid not in self.managed:
+            if not self.manager and pid not in self.readable:
                 if uid not in visible:
                     continue
                 if not _open_to_pm(project):                    # a member's other work: one line, no details
@@ -383,7 +393,7 @@ class PmData:
                 continue
             if tasks and not any(normalize(t) in normalize(r.get("taskName") or "") for t in tasks):
                 continue
-            if not self.manager and pid not in self.managed and not (_open_to_pm(project) and uid in visible):
+            if not self.manager and pid not in self.readable and not (_open_to_pm(project) and uid in visible):
                 hidden += 1                                     # other PMs' projects: no details
                 hidden_seconds += int(r["seconds"] or 0)
                 other[r.get("userName") or str(uid)] += int(r["seconds"] or 0)
@@ -416,8 +426,8 @@ class PmData:
         which = self._projects(projects)
         if which is None:
             ids = self.managed if not self.manager else set(self.ctx.get("active") or ())
-            if include_inactive and self.manager:
-                ids = set(self.ctx["names"])
+            if include_inactive:                # Completed / inactive projects too
+                ids = set(self.ctx.get("all_names") or self.ctx["names"]) if self.manager else self.readable
         else:
             ids = set(which)
         ids = sorted(ids)[:MAX_PROJECTS]
@@ -478,7 +488,7 @@ class PmData:
         self._load()
         session = self._session_factory()
         try:
-            scope_ids = sorted(which) if which else sorted(self.managed if not self.manager
+            scope_ids = sorted(which) if which else sorted(self.readable if not self.manager
                                                            else set(self.ctx.get("active") or ()))
             pairs = ProjectUserRepository(session).get_project_members(scope_ids)
         finally:
@@ -486,7 +496,7 @@ class PmData:
         pairs = [(pid, uid) for pid, uid in pairs if pid in set(scope_ids)]
         projects_of: Dict[int, List[str]] = defaultdict(list)
         for pid, uid in pairs:
-            projects_of[uid].append(self.ctx["names"].get(pid, str(pid)))
+            projects_of[uid].append(self._name(pid))
         if who:
             ids = list(who)
         elif which:
@@ -742,6 +752,10 @@ def system_prompt(user, ctx: Dict, today: date) -> str:
         who, scope = "management", "They may see all active projects and people."
     else:
         names = sorted(ctx["names"][i] for i in ctx.get("managed") or () if i in ctx["names"])
+        every = ctx.get("all_names") or {}
+        closed = sorted(every[i] for i in set(ctx.get("own_any") or ()) - set(ctx.get("managed") or ()) if i in every)
+        if closed:
+            names += [f"{n} (inactive / Completed)" for n in closed[:30]]
         who = "a project manager"
         scope = ("They may see their own projects and the members of those projects (a member's time on other "
                  f"PMs' projects only as one '{OTHER}' total). Their projects: " + "; ".join(names[:60]) + ".")

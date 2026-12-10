@@ -73,6 +73,18 @@ class PmDataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             data._projects(["aicvranker"])
 
+    def test_pm_reads_own_inactive_projects(self):
+        """A PM's inactive / Completed projects are readable and listed in their scope; others' are not."""
+        every = {**PROJECTS, 77: "AICVRanker", 78: "Someone Else Old"}
+        ctx = {"manager": False, "managed": {1, 9, 10}, "names": PROJECTS, "matcher": NameMatcher(PROJECTS),
+               "all_names": every, "all_matcher": NameMatcher(every), "own_any": {1, 9, 10, 77}}
+        data = pa.PmData(Person(65, "Varad Khaire"), ctx, TODAY, lambda: mock.MagicMock())
+        self.assertEqual(data.readable, {1, 9, 10, 77})
+        self.assertEqual(data.managed, {1, 9, 10})          # commands stay on active projects
+        prompt = pa.system_prompt(Person(65, "Varad Khaire"), ctx, TODAY)
+        self.assertIn("AICVRanker (inactive / Completed)", prompt)
+        self.assertNotIn("Someone Else Old", prompt)
+
     def test_hours_of_one_task(self):
         r = self.data().hours("2026-11-01", "2026-11-30", people=["sanket lokhande"],
                               projects=["opportunity portal"], tasks=["FS-Development"])

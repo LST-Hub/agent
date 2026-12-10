@@ -345,7 +345,8 @@ class ChatAllocationAgent:
                 buffer.append(m)
                 continue
             flush()
-            if ctx["managed"] and self._assistant is not False and self._for_assistant(intent, m.text):
+            if (ctx["managed"] or ctx.get("own_any")) and self._assistant is not False \
+                    and self._for_assistant(intent, m.text):
                 parts.append(self._pm_ask(store, teams, email, user, m, intent, ctx, before(m)))
             elif intent.intent in PM_INTENTS:
                 parts.append(self._pm_command(store, teams, email, user, m, intent, ctx))
@@ -466,15 +467,16 @@ class ChatAllocationAgent:
         # Projects this person can give PM commands about: their own active projects (all for management)
         managed = set(active) if manager else {p["id"] for p in projects if p["id"] in active and p.get("pmId") == user.id}
         all_names = {p["id"]: p["name"] for p in every}
+        own_any = {p["id"] for p in every if p.get("pmId") == user.id}
         return {"names": names, "active": active, "projects": {p["id"]: p for p in projects},
                 # every project, Completed / inactive too: PM questions and changes name them, plans never do
                 "all_names": all_names, "all_projects": {p["id"]: p for p in every},
                 "all_matcher": NameMatcher(all_names, project_aliases, preferred=active),
-                "own_any": {p["id"] for p in every if p.get("pmId") == user.id},
+                "own_any": own_any,
                 "member_ids": member_ids, "tasks": tasks_by_project, "existing": existing,
                 "matcher": NameMatcher(names, project_aliases, preferred=active),
                 "manager": manager, "managed": managed,
-                "role": "manager" if manager else "pm" if managed else "employee"}
+                "role": "manager" if manager else "pm" if managed or own_any else "employee"}
 
     def _existing_now(self, user_id: int) -> List[Dict]:
         session = next(get_db_session())
