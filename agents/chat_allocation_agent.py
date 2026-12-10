@@ -68,6 +68,12 @@ OFFICE_START = (8, 30)        # --watch checks chats between these office times 
 OFFICE_END = (20, 30)
 LOGIN_REFRESH_SECONDS = 30 * 60   # --watch renews the Teams and TaskSprint logins this often
 DRAFT_IDLE = timedelta(hours=4)   # a new-project draft nobody touched for this long is no longer open
+CHANGE_TTL = timedelta(minutes=30)  # a PM's "remove ..." must be confirmed within this time
+
+
+def pc_access_note(error: str) -> str:
+    from services import pm_changes as pc
+    return " " + pc.ACCESS_NOTE if pc.is_access_error(error) else ""
 
 
 def office_now() -> datetime:
@@ -329,7 +335,9 @@ class ChatAllocationAgent:
             kind = classify_reply(m.text)
             if kind in ("yes", "no"):
                 flush()
-                parts.append(self._answer(store, user, m, kind))
+                change = self._pending_change(store, user.id)      # a PM's "remove ..." waiting for yes first
+                parts.append(self._confirm_change(store, user, m, change, kind) if change is not None
+                             else self._answer(store, user, m, kind))
                 continue
             intent = (Intent("my_tasks") if kind == "my_tasks"
                       else self._intent(m, before(m), ctx))
@@ -441,8 +449,8 @@ class ChatAllocationAgent:
         """TaskSprint data for matching one person's plan (read-only)."""
         session = next(get_db_session())
         try:
-            projects = [p for p in ProjectRepository(session).get_projects_for_matching()
-                        if (p.get("statusName") or "").strip().lower() not in CLOSED_STATUSES]
+            every = ProjectRepository(session).get_projects_for_matching()
+            projects = [p for p in every if (p.get("statusName") or "").strip().lower() not in CLOSED_STATUSES]
             member_ids = set(ProjectUserRepository(session).get_member_project_ids(user.id))
             tasks = TaskRepository(session).get_active_tasks_in_projects(sorted(member_ids), user.id)
             existing = ResourceAllocationRepository(session).get_user_day_allocations(user.id, self.today)
@@ -457,7 +465,12 @@ class ChatAllocationAgent:
         manager = user.id in set(settings.get_chat_manager_ids())
         # Projects this person can give PM commands about: their own active projects (all for management)
         managed = set(active) if manager else {p["id"] for p in projects if p["id"] in active and p.get("pmId") == user.id}
+        all_names = {p["id"]: p["name"] for p in every}
         return {"names": names, "active": active, "projects": {p["id"]: p for p in projects},
+                # every project, Completed / inactive too: PM questions and changes name them, plans never do
+                "all_names": all_names, "all_projects": {p["id"]: p for p in every},
+                "all_matcher": NameMatcher(all_names, project_aliases, preferred=active),
+                "own_any": {p["id"] for p in every if p.get("pmId") == user.id},
                 "member_ids": member_ids, "tasks": tasks_by_project, "existing": existing,
                 "matcher": NameMatcher(names, project_aliases, preferred=active),
                 "manager": manager, "managed": managed,
@@ -657,7 +670,7 @@ class ChatAllocationAgent:
         """For a PM / management: every message goes to the assistant, except their own plan ("plan" is handled
         before this), "my tasks", the actions remind / done, short greetings and thanks, and asking to be added
         THEMSELVES to a project or task. So a misread question still reaches the lookups."""
-        if intent.intent in ("my_tasks", "remind", "done", "approve", "new_project", "greeting", "thanks"):
+        if intent.intent in ("my_tasks", "remind", "done", "approve", "new_project", "remove", "greeting", "thanks"):
             return False
         if intent.intent == "request":
             return not self_request(text)
@@ -708,6 +721,7 @@ class ChatAllocationAgent:
                 handler = {"team_today": self._pm_team_today, "not_posted": self._pm_not_posted,
                            "remind": self._pm_remind, "done": self._pm_done,
                            "approve": self._pm_approve, "new_project": self._pm_new_project,
+                           "remove": self._pm_remove,
                            "project_health": self._pm_health, "logged_hours": self._pm_hours,
                            "idle_hours": self._pm_idle, "missing_timesheet": self._pm_timesheets}[intent.intent]
                 part = handler(store, teams, email, user, intent, ctx)
@@ -1107,6 +1121,136 @@ class ChatAllocationAgent:
         finally:
             if self._store is None:
                 store.close()
+
+    # ------------------------------------------------------------ remove people from a project / task (PM, after yes)
+
+    def _pending_change(self, store, user_id: int):
+        """The PM's change waiting for yes (asked in the last CHANGE_TTL), or None."""
+        from database.agent_store import ChatPendingChange
+        row = (store.query(ChatPendingChange).filter_by(user_id=user_id, status="pending")
+               .order_by(ChatPendingChange.id.desc()).first())
+        if row is None:
+            return None
+        made = row.created_at.replace(tzinfo=None) if row.created_at else None
+        if made and datetime.now(timezone.utc).replace(tzinfo=None) - made > CHANGE_TTL:
+            return None
+        return row
+
+    def _project_people(self, project_id: int):
+        """(member ids, tasks with their people) of a project, read-only."""
+        from database.repositories.lookup_repo import LookupRepository
+        session = next(get_db_session())
+        try:
+            repo = LookupRepository(session)
+            return set(repo.project_member_ids(project_id)), repo.project_tasks_with_users(project_id)
+        finally:
+            session.close()
+
+    def _pm_remove(self, store, teams, email, user, intent, ctx) -> str:
+        """'remove Mayur from Protecta' (or '- Testing' for one task): say what will change, do it after yes."""
+        from database.agent_store import ChatPendingChange
+        if user.id not in set(settings.get_chat_change_pm_ids()):
+            return "<p>Removing people from the chat is not switched on for you yet; please do it in TaskSprint.</p>"
+        if not intent.project or not intent.people:
+            return ("<p>Tell me who and from which project, like <b>remove Mayur from Protecta</b>, or "
+                    "<b>remove Mayur from Protecta - Testing</b> for one task.</p>")
+        m = ctx["all_matcher"].match(intent.project)
+        if m.id is None:
+            found = suggest(intent.project, ctx["all_names"], ctx["all_names"].keys(), ctx["member_ids"], {})
+            did = f" Did you mean: {', '.join(found)}?" if found else ""
+            return f"<p>I could not find a project '{pmc._esc(intent.project)}' in TaskSprint.{pmc._esc(did)}</p>"
+        project = ctx["all_projects"][m.id]
+        if not ctx["manager"] and project.get("pmId") != user.id:
+            return f"<p>{pmc._esc(m.name)} is not one of your projects, so I cannot change its people.</p>"
+        members, tasks = self._project_people(m.id)
+        task = None
+        if intent.task:
+            hit = NameMatcher({t["id"]: t["name"] for t in tasks}).match(intent.task)
+            task = next((t for t in tasks if t["id"] == hit.id), None)
+            if task is None:
+                return (f"<p>{pmc._esc(m.name)} has no task '{pmc._esc(intent.task)}'. Its tasks: "
+                        f"{pmc._esc(', '.join(t['name'] for t in tasks) or 'none')}.</p>")
+        session = next(get_db_session())
+        try:
+            users = UserRepository(session).get_active_users()
+        finally:
+            session.close()
+        from mcp_server import tools
+        people, notes = [], []
+        for name in intent.people:
+            p = tools.resolve_person(name, users)          # ValueError: no one / several people (shown as is)
+            if p.id == project.get("pmId"):
+                notes.append(f"{p.name} is the PM of {m.name}; change the PM in TaskSprint instead.")
+            elif task is not None and p.id not in task["user_ids"]:
+                notes.append(f"{p.name} is not on task {task['name']}.")
+            elif task is None and p.id not in members and not any(p.id in t["user_ids"] for t in tasks):
+                notes.append(f"{p.name} is not on {m.name}.")
+            elif p.id not in [q.id for q in people]:
+                people.append(p)
+        note_html = "".join(f"<p>{pmc._esc(n)}</p>" for n in notes)
+        if not people:
+            return note_html or "<p>Nobody to remove.</p>"
+        ids = [p.id for p in people]
+        if task is not None:
+            steps = [[task["id"], task["name"], [i for i in ids if i in task["user_ids"]]]]
+            what = f"from task <b>{pmc._esc(task['name'])}</b> in <b>{pmc._esc(m.name)}</b>"
+        else:
+            steps = [[t["id"], t["name"], [i for i in ids if i in t["user_ids"]]] for t in tasks
+                     if any(i in t["user_ids"] for i in ids)]
+            on = ", ".join(t[1] for t in steps)
+            what = (f"from project <b>{pmc._esc(m.name)}</b>" +
+                    (f" and its tasks they are on ({pmc._esc(on)})" if on else ""))
+        data = {"project_id": m.id, "project": m.name, "people": [[p.id, p.name] for p in people],
+                "whole_project": task is None, "tasks": steps}
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="remove", data=json.dumps(data), status="pending"))
+            store.commit()
+        names = ", ".join(f"<b>{pmc._esc(p.name)}</b>" for p in people)
+        return (note_html + f"<p>Remove {names} {what} in TaskSprint? Reply <b>yes</b> to do it, or <b>no</b>. "
+                "(Their logged hours stay.)</p>")
+
+    def _confirm_change(self, store, user, message, change, kind: str) -> str:
+        """The PM's yes / no to a change waiting for it."""
+        from database.agent_store import _utcnow
+        data = json.loads(change.data or "{}")
+        if kind == "no":
+            if not self.dry_run:
+                change.status, change.decided_at = "cancelled", _utcnow()
+            part = "<p>OK, nothing was changed in TaskSprint.</p>"
+            self._mark(store, [message], user.id, "change_no", part)
+            return part
+        if self.dry_run:
+            return "<p>(dry run) yes would make the change in TaskSprint.</p>"
+        client = self._client or self._get_client()
+        ids = [p[0] for p in data.get("people", [])]
+        names = ", ".join(p[1] for p in data.get("people", []))
+        done, failed = [], []
+        try:
+            for task_id, task_name, on in data.get("tasks", []):
+                if on:
+                    client.remove_task_users(task_id, on)
+                    done.append(task_name)
+            if data.get("whole_project"):
+                client.remove_project_users(data["project_id"], ids)
+        except TaskSprintError as exc:
+            failed.append(str(exc))
+            logger.error(f"Removing {names} from {data.get('project')} for {user.name} failed: {exc}")
+        change.status, change.decided_at = ("failed" if failed else "done"), _utcnow()
+        store.commit()
+        if failed:
+            note = pc_access_note(failed[0])
+            part = (f"<p>TaskSprint did not make the change: {pmc._esc(failed[0])}.{note}"
+                    + (f" Already done: off task(s) {pmc._esc(', '.join(done))}." if done else "") + "</p>")
+        else:
+            where = (f"project {data.get('project')}" + (f" and task(s) {', '.join(done)}" if done else "")
+                     if data.get("whole_project") else f"task {', '.join(done)} in {data.get('project')}")
+            part = f"<p>\u2705 Done in TaskSprint: {pmc._esc(names)} removed from {pmc._esc(where)}.</p>"
+            logger.info(f"{user.name}: removed {names} from {where} in TaskSprint.")
+        self._mark(store, [message], user.id, "change_yes", part)
+        return part
 
     # ------------------------------------------------------------ new project (PM describes it, agent creates it)
 

@@ -182,6 +182,12 @@ class FakeChangeClient:
     def add_project_users(self, project_id, user_ids):
         return self._do("project", project_id, user_ids)
 
+    def remove_task_users(self, task_id, user_ids):
+        return self._do("remove_task", task_id, list(user_ids))
+
+    def remove_project_users(self, project_id, user_ids):
+        return self._do("remove_project", project_id, list(user_ids))
+
     def create_task(self, project_id, name, status_id, user_ids, billable=None):
         self._do("create_task", project_id, name, status_id, tuple(user_ids))
         return {"id": 99}
@@ -287,6 +293,58 @@ class ChatFlowTests(unittest.TestCase):
         self.assertNotIn("New project so far", reply)
         self.assertIn("Your new project 'Acme Portal' is still open", reply)
         self.assertEqual(self.store.of("ChatProjectDraft")[0].status, "open")
+
+    def test_remove_intent(self):
+        self.assertEqual(pc.remove_intent("remove Mayur from Protecta"), (["Mayur"], "Protecta", ""))
+        self.assertEqual(pc.remove_intent("please remove Mayur and Poonam from the Protecta project"),
+                         (["Mayur", "Poonam"], "Protecta", ""))
+        self.assertEqual(pc.remove_intent("remove Poonam from Protecta - Testing"), (["Poonam"], "Protecta", "Testing"))
+        self.assertEqual(pc.remove_intent("take Poonam off from task Testing in AICVRanker"),
+                         (["Poonam"], "AICVRanker", "Testing"))
+        self.assertIsNone(pc.remove_intent("how is Protecta doing"))
+        from services import pm_commands as pmc
+        self.assertEqual(pmc.keyword_intent("remove Mayur from Protecta", True).intent, "remove")
+        self.assertIsNone(pmc.keyword_intent("remove Mayur from Protecta", False))     # employees: not a command
+
+    def remove_setup(self):
+        from agents import chat_allocation_agent as ca
+        tasks = [{"id": 11, "name": "Development", "active": True, "user_ids": [61, 62]},
+                 {"id": 13, "name": "Testing", "active": True, "user_ids": [62]}]
+        for p in (mock.patch.object(ca.ChatAllocationAgent, "_project_people", lambda s, pid: ({60, 61, 62}, tasks)),
+                  mock.patch.object(ca.settings, "chat_manager_ids", "")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_remove_from_project_after_yes(self):
+        self.remove_setup()
+        client = FakeChangeClient()
+        ask = self.say("remove Poonam from Protecta", client).sent[0][1]
+        self.assertIn("Remove <b>Poonam Shah</b> from project <b>Protecta</b> and its tasks they are on "
+                      "(Development, Testing)", ask)
+        self.assertEqual(client.calls, [])                  # nothing before yes
+        done = self.say("yes", client).sent[0][1]
+        self.assertEqual(client.calls, [("remove_task", 11, [62]), ("remove_task", 13, [62]),
+                                        ("remove_project", 1, [62])])
+        self.assertIn("Done in TaskSprint: Poonam Shah removed from project Protecta", done)
+        self.assertEqual(self.store.of("ChatPendingChange")[0].status, "done")
+
+    def test_remove_from_one_task_or_say_no(self):
+        self.remove_setup()
+        client = FakeChangeClient()
+        self.assertIn("from task <b>Testing</b>", self.say("remove Poonam from Protecta - Testing", client).sent[0][1])
+        self.assertIn("nothing was changed", self.say("no", client).sent[0][1])
+        self.assertEqual(client.calls, [])
+
+    def test_remove_limits(self):
+        self.remove_setup()
+        client = FakeChangeClient()
+        self.assertIn("is the PM of Protecta", self.say("remove Sachin from Protecta", client).sent[0][1])
+        self.assertIn("is not on task Development", self.say("remove Ravi from Protecta - Development",
+                                                              client).sent[0][1])
+        self.assertIn("not one of your projects", self.say("remove Poonam from Minimalist", client).sent[0][1])
+        self.change_ids = "4"
+        self.assertIn("not switched on", self.say("remove Poonam from Protecta", client).sent[0][1])
+        self.assertEqual(client.calls, [])
 
     def test_cancel_new_project(self):
         client = FakeChangeClient()

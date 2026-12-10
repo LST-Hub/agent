@@ -152,39 +152,61 @@ class TaskSprintClient:
 
     def add_task_users(self, task_id: int, user_ids: List[int]) -> bool:
         """Put people on an existing task. False when they are all on it already."""
+        return self._task_users(task_id, add=user_ids)
+
+    def remove_task_users(self, task_id: int, user_ids: List[int]) -> bool:
+        """Take people off a task. False when none of them is on it."""
+        return self._task_users(task_id, remove=user_ids)
+
+    def _task_users(self, task_id: int, add: List[int] = (), remove: List[int] = ()) -> bool:
         t = self.get_task(task_id)
         current = [(tu.get("user") or {}) for tu in t.get("taskUsers") or []]
         have = {int(u["id"]) for u in current if u.get("id") is not None}
-        new = [int(u) for u in user_ids if int(u) not in have]
-        if not new:
+        new = [int(u) for u in add if int(u) not in have]
+        gone = {int(u) for u in remove if int(u) in have}
+        if not new and not gone:
             return False
         users = [{"id": int(u["id"]), "value": int(u["id"]), "label": u.get("name") or ""} for u in current
-                 if u.get("id") is not None] + [{"id": u, "value": u, "label": ""} for u in new]
+                 if u.get("id") is not None and int(u["id"]) not in gone] + [{"id": u, "value": u, "label": ""}
+                                                                            for u in new]
         body = {"taskName": t.get("name"), "description": t.get("description"),
                 "priorityId": t.get("priorityId"), "taskTypeId": t.get("taskTypeId"), "statusId": t.get("statusId"),
                 "startDate": t.get("startDate"), "estimatedEndDate": t.get("estimatedEndDate"),
                 "actualEndDate": t.get("actualEndDate"), "estimatedTime": t.get("estimatedTime") or 0,
                 "assignedUsers": users, "billable": t.get("billable"), "active": t.get("active")}
-        self._write("PUT", f"/task/{int(task_id)}", f"task {task_id}", body, f"add user(s) {new} to task")
+        what = (f"add user(s) {new} to task" if new else "") + (" and " if new and gone else "") + \
+            (f"remove user(s) {sorted(gone)} from task" if gone else "")
+        self._write("PUT", f"/task/{int(task_id)}", f"task {task_id}", body, what)
         return True
 
     def add_project_users(self, project_id: int, user_ids: List[int]) -> bool:
         """Make people members of an existing project. False when they are all members already."""
+        return self._project_users(project_id, add=user_ids)
+
+    def remove_project_users(self, project_id: int, user_ids: List[int]) -> bool:
+        """Take people out of a project (members). False when none of them is a member."""
+        return self._project_users(project_id, remove=user_ids)
+
+    def _project_users(self, project_id: int, add: List[int] = (), remove: List[int] = ()) -> bool:
         p = self.get_project(project_id)
         current = [(pu.get("user") or {}) for pu in p.get("projectUsers") or []]
         have = {int(u["id"]) for u in current if u.get("id") is not None}
-        new = [int(u) for u in user_ids if int(u) not in have]
-        if not new:
+        new = [int(u) for u in add if int(u) not in have]
+        gone = {int(u) for u in remove if int(u) in have}
+        if not new and not gone:
             return False
+        keep = sorted(have - gone)
         ref = lambda key: (p.get(key) or {}).get("id")
-        body = {"projectName": p.get("name"), "assignUsers": [{"id": u} for u in sorted(have)] + [{"id": u} for u in new],
+        body = {"projectName": p.get("name"), "assignUsers": [{"id": u} for u in keep] + [{"id": u} for u in new],
                 "estimatedTime": p.get("estimatedTime") or 0, "description": p.get("description"),
                 "statusId": ref("status"), "priorityId": ref("priority"), "pmId": ref("pm"),
                 "startDate": p.get("startDate"), "estimatedEndDate": p.get("estimatedEndDate"),
                 "actualEndDate": p.get("actualEndDate"), "active": p.get("active"),
                 "canSupervisorApproveTime": p.get("canSupervisorApproveTime"), "ticket": p.get("ticket"),
                 "billable": p.get("billable"), "projectTypeId": ref("projectType")}
-        self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body, f"add user(s) {new} to project")
+        what = (f"add user(s) {new} to project" if new else "") + (" and " if new and gone else "") + \
+            (f"remove user(s) {sorted(gone)} from project" if gone else "")
+        self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body, what)
         return True
 
     def save_timesheet(self, user_id: int, day: date, entries: List[Dict], submit: bool = True) -> Dict:

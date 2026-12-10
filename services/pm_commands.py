@@ -321,6 +321,10 @@ def keyword_intent(text: str, is_pm: bool):
         name = pm_changes.new_project_name(text)
         if name is not None:
             return Intent("new_project", project=name or None)
+        removing = pm_changes.remove_intent(text)
+        if removing is not None:
+            people, project, task = removing
+            return Intent("remove", project=project, task=task or None, people=people)
     period = period_from_text(text)
     words = key.split()
     if is_pm and ("timesheet" in key or "timsheet" in key) and any(w in key for w in TIMESHEET_GAP_WORDS):

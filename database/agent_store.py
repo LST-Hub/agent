@@ -174,6 +174,19 @@ class ChatTimesheetDraft(Base):
     updated_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class ChatPendingChange(Base):
+    """A TaskSprint change a PM asked for in the Agent chat (e.g. remove people from a project), done after yes."""
+    __tablename__ = "chat_pending_changes"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)       # the PM who asked
+    kind = Column(String(32), nullable=False)                   # remove
+    data = Column(Text, nullable=False)                         # JSON: what exactly
+    status = Column(String(16), nullable=False)                 # pending, done, cancelled, failed
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    decided_at = Column(DateTime)
+
+
 class AuditLog(Base):
     """Who did what through the agent: connector calls, PM questions, TaskSprint writes, Teams messages, emails."""
     __tablename__ = "audit_log"

@@ -230,12 +230,14 @@ class PmData:
         self._similar = {}
         visible = self.ctx["names"] if self.manager else {i: self.ctx["names"][i] for i in self.managed
                                                           if i in self.ctx["names"]}
+        matcher = self.ctx.get("all_matcher") or self.ctx["matcher"]      # Completed / inactive projects too
+        own = set(self.ctx.get("own_any") or ())
         for n in names:
-            m = self.ctx["matcher"].match(n)
+            m = matcher.match(n)
             if m.id is None:
                 raise ValueError(f"No TaskSprint project matches '{n}'.")
             # Idle is everyone's: a PM sees their members' idle time (other people's rows are dropped in hours())
-            if not self.manager and m.id not in self.managed and not pmc.is_idle(m.name):
+            if not self.manager and m.id not in self.managed and m.id not in own and not pmc.is_idle(m.name):
                 raise ValueError(f"{m.name} is not one of your projects.")
             picked[m.id] = m.name
             # "TrueCore" is also part of "TrueCore Website Development": report those, so 0 h is not misleading

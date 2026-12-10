@@ -12,7 +12,7 @@ Everyone:
   thanks    - thank you, ok thanks
   other     - anything else
 Project managers (see pm_commands):
-  team_today, not_posted, remind, done, approve, new_project, project_health, logged_hours, idle_hours,
+  team_today, not_posted, remind, done, approve, new_project, remove, project_health, logged_hours, idle_hours,
   missing_timesheet
 """
 
@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import List, Optional, Sequence
 
-PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "project_health",
+PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "remove", "project_health",
               "logged_hours", "idle_hours", "missing_timesheet")
 PERIOD_INTENTS = ("logged_hours", "idle_hours", "missing_timesheet")
 INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other") + PM_INTENTS
@@ -55,6 +55,8 @@ intent:
   "create the task", "approve"). people = the names written, if any. Not "done" (the PM made it).
 - "new_project": a PM wants a new project created in TaskSprint ("create a new project Acme Portal", "new project
   for client X"). project = the new project's name as written (null if not given).
+- "remove": a PM wants people taken OFF a project or a task in TaskSprint ("remove Mayur from Protecta", "take
+  Poonam off Testing in Protecta"). people = the names, project = the project, task = the task if one is named.
 - "project_health": delivery risks / status of projects ("project health", "how is Protecta doing", "any risks").
 - "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month"),
   and what people did: timesheet descriptions, "what did Rohan do in LST-Training", "summarise his work".

@@ -17,7 +17,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from services.allocation_matching import normalize
 
@@ -128,6 +128,33 @@ def new_project_name(text: str) -> Optional[str]:
                           flags=re.I).strip(" :-\"'")
             return name
     return None
+
+
+_REMOVE = re.compile(r"^\s*(?:please\s+)?(?:remove|unassign|take\s+off|drop)\s+(?P<people>.+?)\s+from\s+"
+                     r"(?:the\s+)?(?P<target>.+?)\s*[.!]*\s*$", re.IGNORECASE)
+
+
+_TAKE_OFF = re.compile(r"^\s*(?:please\s+)?take\s+(?P<people>.+?)\s+off\s+(?:from\s+)?(?:the\s+)?(?P<target>.+?)"
+                       r"\s*[.!]*\s*$", re.IGNORECASE)
+
+
+def remove_intent(text: str) -> Optional[Tuple[List[str], str, str]]:
+    """'remove Mayur from Protecta', 'remove Mayur and Poonam from Protecta - Testing', 'remove Mayur from task
+    Testing in Protecta' -> (people, project, task or ""). None when the message is not one."""
+    clean = re.sub(r"<[^>]+>", " ", text or "")
+    m = _REMOVE.match(clean) or _TAKE_OFF.match(clean)
+    if not m:
+        return None
+    people = [p.strip(" ,") for p in re.split(r",|\band\b|&", m.group("people")) if p.strip(" ,")]
+    target = m.group("target").strip(" \"'")
+    task = ""
+    t = re.match(r"^task\s+(?P<task>.+?)\s+(?:in|of|on)\s+(?:the\s+)?(?:project\s+)?(?P<project>.+)$", target, re.I)
+    if t:
+        task, target = t.group("task"), t.group("project")
+    elif " - " in target:
+        target, task = [x.strip() for x in target.split(" - ", 1)]
+    target = re.sub(r"^project\s+|\s+project$", "", target, flags=re.I).strip(" \"'")
+    return (people, target, task.strip(" \"'")) if people and target else None
 
 
 def is_cancel(text: str) -> bool:
