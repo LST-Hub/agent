@@ -835,13 +835,19 @@ class PmCommandTests(unittest.TestCase):
         self.say("done", Intent("done"), assistant=a)
         self.say("add me to Apollo - Testing", Intent("request", "Apollo", "Testing"), assistant=a)
         self.assertEqual(len(a.asked), 4)
+        # free text the AI read as "my tasks" (Varad: "list of all project where i m pm"): the assistant answers it
+        self.say("give me list of all project where i m pm", Intent("my_tasks"), assistant=a)
+        self.assertEqual(len(a.asked), 5)
+        reply = self.say("my tasks", Intent("my_tasks"), assistant=a).sent[0][1]     # the fixed words: the list
+        self.assertEqual(len(a.asked), 5)
+        self.assertIn("Your projects and tasks", reply)
         # OpenAI down: the fixed answer for the command
         reply = self.say("team today", Intent("team_today"), assistant=FakeAssistant(fail=True)).sent[0][1]
         self.assertIn("No plan yet (1): Poonam Shah", reply)
         # an employee never reaches it
         self.pm_of = set()
         self.say("which tasks do I have", Intent("question"), assistant=a)
-        self.assertEqual(len(a.asked), 4)
+        self.assertEqual(len(a.asked), 5)
 
     def test_dates_named_in_the_question(self):
         from services.chat_intent import parse_intent

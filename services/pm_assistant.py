@@ -761,7 +761,12 @@ def system_prompt(user, ctx: Dict, today: date) -> str:
             names += [f"{n} (inactive / Completed)" for n in closed[:30]]
         who = "a project manager"
         scope = ("They may see their own projects and the members of those projects (a member's time on other "
-                 f"PMs' projects only as one '{OTHER}' total). Their projects: " + "; ".join(names[:60]) + ".")
+                 f"PMs' projects only as one '{OTHER}' total). Projects where they are the PM: "
+                 + "; ".join(names[:60]) + ".")
+    own = sorted(f"{ctx['names'].get(pid, pid)} - {t['name']}" for pid, ts in (ctx.get("tasks") or {}).items()
+                 if pid in set(ctx.get("member_ids") or ()) for t in ts if t.get("assigned"))
+    if own:
+        scope += (" Tasks the asker works on themselves (for 'my tasks' questions): " + "; ".join(own[:80]) + ".")
     return SYSTEM_PROMPT.format(who=who, today=today.isoformat(),
                                 approval_from=(today - timedelta(days=90)).isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope,
                                 ranges=date_ranges(today))

@@ -321,9 +321,9 @@ def keyword_intent(text: str, is_pm: bool):
         name = pm_changes.new_project_name(text)
         if name is not None:
             return Intent("new_project", project=name or None)
-        removing = pm_changes.remove_intent(text)
-        if removing is not None:
-            people, project, task = removing
+        removing = pm_changes.remove_intents(text)      # one command, or several lines of them
+        if removing:
+            people, project, task = removing[0]
             return Intent("remove", project=project, task=task or None, people=people)
     period = period_from_text(text)
     words = key.split()

@@ -368,6 +368,48 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("not switched on", self.say("remove Poonam from Protecta", client).sent[0][1])
         self.assertEqual(client.calls, [])
 
+    def test_several_remove_lines_in_one_message(self):
+        """Varad pasted one remove line per project: one question, one yes, every project changed."""
+        self.remove_setup()
+        self.pm_of = {1, 2}
+        self.assertEqual(len(pc.remove_intents("remove Poonam from Protecta,\nremove Mayur from Minimalist\n"
+                                               "remove Ravi from Power BI - Protecta")), 3)
+        client = FakeChangeClient()
+        ask = self.say("remove Poonam from Protecta, \nremove Mayur from Minimalist\nremove Poonam from Old Project",
+                       client).sent[0][1]
+        self.assertIn("from 2 projects", ask)
+        self.assertIn("Old Project is not one of your projects", ask)
+        self.assertEqual(client.calls, [])
+        done = self.say("yes", client).sent[0][1]
+        self.assertIn(("remove_project", 1, [62]), client.calls)
+        self.assertIn(("remove_project", 2, [61]), client.calls)
+        self.assertIn("Poonam Shah removed from project Protecta", done)
+        self.assertIn("Mayur Malode removed from project Minimalist", done)
+
+    def test_remove_inactive_from_all_listed_projects(self):
+        """'remove all the inactive users from the above listed projects': every project of theirs with one."""
+        from agents import chat_allocation_agent as ca
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        self.pm_of = {1, 2}
+        tasks = [{"id": 13, "name": "Testing", "active": True, "user_ids": [62, 99]}]
+        old = tca.Person(99, "Old Member")
+        for p in (mock.patch.object(ca.ChatAllocationAgent, "_project_people",
+                                    lambda s, pid: ({60, 62, 99}, tasks) if pid == 1 else ({61}, [])),
+                  mock.patch.object(ca.settings, "chat_manager_ids", ""),
+                  mock.patch.object(ProjectUserRepository, "get_project_members",
+                                    lambda s, ids: [(1, 99), (1, 62), (2, 61), (4, 99)]),
+                  mock.patch.object(ca.UserRepository, "get_inactive_users", lambda s: [old], create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertTrue(pc.is_project_group("the above listed projects"))
+        self.assertFalse(pc.is_project_group("Protecta"))
+        client = FakeChangeClient()
+        ask = self.say("i want you to remove all the inactive users from the above listed projects", client).sent[0][1]
+        self.assertIn("Remove <b>Old Member</b> (inactive account) from project <b>Protecta</b>", ask)
+        self.assertNotIn("Apollo", ask)                     # not their project (4)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("remove_task", 13, [99]), ("remove_project", 1, [99])])
+
     def test_cancel_new_project(self):
         client = FakeChangeClient()
         self.say("new project Acme Portal", client)

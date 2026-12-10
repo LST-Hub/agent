@@ -333,7 +333,7 @@ class AssistantLoopTests(unittest.TestCase):
         self.assertEqual(second[-1], {"role": "tool", "tool_call_id": "c1", "content": '{"total_hours": 8.5}'})
         self.assertEqual([m["role"] for m in second[1:3]], ["user", "assistant"])   # the earlier chat as context
         self.assertIn("TODAY: 2026-11-30 (Monday)", second[0]["content"])
-        self.assertIn("Their projects: Project Waypoint - Opportunity Portal.", second[0]["content"])
+        self.assertIn("Projects where they are the PM: Project Waypoint - Opportunity Portal.", second[0]["content"])
 
     def test_text_html(self):
         self.assertEqual(pa.text_html("Total **5 h**\n- A: 3 h\n- B: 2 h\nThat is all."),

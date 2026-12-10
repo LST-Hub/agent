@@ -130,14 +130,14 @@ def new_project_name(text: str) -> Optional[str]:
     return None
 
 
-_REMOVE = re.compile(r"^\s*(?:please\s+)?(?:remove|unassign|take\s+off|drop)\s+(?P<people>.+?)\s+from\s+"
-                     r"(?:the\s+)?(?P<target>.+?)\s*[.!]*\s*$", re.IGNORECASE)
+_REMOVE = re.compile(r"^\s*(?:(?:please|pls|plz|kindly|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|i\s+need\s+you\s+to|i\s+would\s+like\s+you\s+to|you\s+can|go\s+ahead\s+and|just|now|also|ok|okay)\s+)*(?:remove|unassign|take\s+off|drop)\s+(?P<people>.+?)\s+from\s+"
+                     r"(?:the\s+)?(?P<target>.+?)\s*[.!?]*\s*$", re.IGNORECASE)
 
 
 # "remove the inactive users present in Presales", "remove inactive members of LST Training project"
-_REMOVE_IN = re.compile(r"^\s*(?:please\s+|pls\s+|kindly\s+)?(?:remove|unassign|drop|clean\s*up)\s+(?P<people>.+?)\s+"
+_REMOVE_IN = re.compile(r"^\s*(?:(?:please|pls|plz|kindly|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|i\s+need\s+you\s+to|i\s+would\s+like\s+you\s+to|you\s+can|go\s+ahead\s+and|just|now|also|ok|okay)\s+)*(?:remove|unassign|drop|clean\s*up)\s+(?P<people>.+?)\s+"
                         r"(?:(?:who\s+are|that\s+are|which\s+are|present|still)\s+)?(?:in|on|of|inside)\s+"
-                        r"(?:the\s+)?(?P<target>.+?)\s*[.!]*\s*$", re.IGNORECASE)
+                        r"(?:the\s+)?(?P<target>.+?)\s*[.!?]*\s*$", re.IGNORECASE)
 
 
 def _drop_project_word(target: str) -> str:
@@ -150,7 +150,7 @@ def _drop_project_word(target: str) -> str:
     return " ".join(words)
 
 
-_TAKE_OFF = re.compile(r"^\s*(?:please\s+)?take\s+(?P<people>.+?)\s+off\s+(?:from\s+)?(?:the\s+)?(?P<target>.+?)"
+_TAKE_OFF = re.compile(r"^\s*(?:(?:please|pls|plz|kindly|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|i\s+need\s+you\s+to|i\s+would\s+like\s+you\s+to|you\s+can|go\s+ahead\s+and|just|now|also|ok|okay)\s+)*take\s+(?P<people>.+?)\s+off\s+(?:from\s+)?(?:the\s+)?(?P<target>.+?)"
                        r"\s*[.!]*\s*$", re.IGNORECASE)
 
 
@@ -181,6 +181,34 @@ def remove_intent(text: str) -> Optional[Tuple[List[str], str, str]]:
         target, task = [x.strip() for x in target.split(" - ", 1)]
     target = re.sub(r"^project\s+|\s+project$", "", target, flags=re.I).strip(" \"'")  # a typo: see _drop_project_word
     return (people, target, task.strip(" \"'")) if people and target else None
+
+
+PROJECT_GROUP_KEYS = {"above", "listed", "abovelisted", "these", "those", "all", "every", "each", "them",
+                      "mentioned", "said", "same"}
+PROJECT_GROUP_WORDS = PROJECT_GROUP_KEYS | {"the", "my", "of", "projects", "project", "from", "in", "on", "your",
+                                           "his", "her", "their", "our"}
+
+
+def is_project_group(target: str) -> bool:
+    """'the above listed projects', 'all my projects', 'these projects', 'them', 'every project' (not a name)."""
+    words = normalize(target).replace("-", " ").split()
+    return bool(words) and all(w in PROJECT_GROUP_WORDS for w in words) and any(w in PROJECT_GROUP_KEYS
+                                                                               for w in words)
+
+
+def remove_intents(text: str) -> List[Tuple[List[str], str, str]]:
+    """Every remove command in a message: one per line (or per ';'), e.g. a pasted list of
+    'remove A, B from Project' lines. Empty when no line is one."""
+    clean = re.sub(r"<br\s*/?>|</p>|</div>", "\n", text or "", flags=re.I)
+    clean = re.sub(r"<[^>]+>", " ", clean)
+    out = []
+    for line in re.split(r"[\r\n;]+", clean):
+        line = line.strip(" ,.-\t")
+        if line:
+            got = remove_intent(line)
+            if got is not None:
+                out.append(got)
+    return out
 
 
 def is_cancel(text: str) -> bool:

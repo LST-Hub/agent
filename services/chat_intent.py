@@ -40,7 +40,9 @@ intent:
   (e.g. "add this new task to me", "add me to archival data validation test", "I need access to Protecta").
   This is not a plan, even when it names a project and task. Only when the sender wants THEMSELVES added; asking
   about someone else's tasks, hours or descriptions is logged_hours.
-- "my_tasks": wants to see their own projects or tasks in TaskSprint ("which tasks do I have?", "show my projects").
+- "my_tasks": wants to see the projects or tasks they WORK ON themselves ("which tasks do I have?", "show my
+  tasks"). Projects they MANAGE as PM ("projects where I am PM", "projects I manage", "list my projects as PM") and
+  any question about projects, people or hours are NOT my_tasks: use "other".
 - "team_today": a PM wants today's plans of their team ("team today", "what is my team working on", "team plans").
 - "not_posted": who has not posted today's work PLAN ("who hasn't posted", "pending plans", "who is missing").
   Not about timesheets.
@@ -56,7 +58,9 @@ intent:
 - "new_project": a PM wants a new project created in TaskSprint ("create a new project Acme Portal", "new project
   for client X"). project = the new project's name as written (null if not given).
 - "remove": a PM wants people taken OFF a project or a task in TaskSprint ("remove Mayur from Protecta", "take
-  Poonam off Testing in Protecta"). people = the names, project = the project, task = the task if one is named.
+  Poonam off Testing in Protecta", "please clean up the inactive users in Presales"), in any wording. people = the
+  names; for inactive / deactivated accounts people = ["inactive"]. project = the project, task = the task if one is
+  named.
 - "project_health": delivery risks / status of projects ("project health", "how is Protecta doing", "any risks").
 - "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month"),
   and what people did: timesheet descriptions, "what did Rohan do in LST-Training", "summarise his work".
