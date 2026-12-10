@@ -170,15 +170,35 @@ class ChatAllocationAgent:
         return get_agent_session()
 
     def _lock(self, store, take: bool = True) -> bool:
-        """Postgres advisory lock so two runs never handle the same message twice (take=False releases it)."""
+        """Postgres advisory lock so two runs never handle the same message twice (take=False releases it).
+        Held on its own connection for the whole run: the session gives its connection back to the pool at every
+        commit, so a lock taken through it would be released on another connection (or not at all) and every later
+        run would think another one is still busy."""
         try:
             if store.bind.dialect.name != "postgresql":
                 return True
-            from sqlalchemy import text
-            sql = "SELECT pg_try_advisory_lock(:k)" if take else "SELECT pg_advisory_unlock(:k)"
-            return bool(store.execute(text(sql), {"k": self.lock_key}).scalar())
         except AttributeError:
             return True   # test store
+        from sqlalchemy import text
+        if take:
+            conn = store.bind.connect()
+            try:
+                got = bool(conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self.lock_key}).scalar())
+            except Exception:
+                conn.close()
+                raise
+            if not got:
+                conn.close()
+                return False
+            self._lock_conn = conn
+            return True
+        conn, self._lock_conn = getattr(self, "_lock_conn", None), None
+        if conn is None:
+            return False
+        try:
+            return bool(conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.lock_key}).scalar())
+        finally:
+            conn.close()
 
     def _load_people(self, emails: List[str]):
         """[(email, user)] for the listed emails that are active TaskSprint people."""
@@ -366,32 +386,56 @@ class ChatAllocationAgent:
 
         result = {"user": user.name, "messages": len(new), "reply": ""}
         cards = list(self._cards)
-        replaced = {id(p) for p, _, _ in cards if p is not None}
-        texts = [p for p in parts if p and id(p) not in replaced]          # a card takes the place of its text
-        body = "".join(texts)
-        if not body and not cards:
+        by_part: Dict[int, List] = defaultdict(list)
+        for c in cards:
+            by_part[id(c[0])].append(c)
+        # In order: text parts are joined until a part with a card; a card takes the place of its text (replace)
+        # or follows it. Cards whose part is not in the reply go last.
+        steps, buffer, used = [], [], set()
+        for p in parts:
+            if not p:
+                continue
+            here = by_part.get(id(p), [])
+            if not here:
+                buffer.append(p)
+                continue
+            if not all(c[3] for c in here):
+                buffer.append(p)
+            if buffer:
+                steps.append(("text", "".join(buffer)))
+                buffer = []
+            for c in here:
+                steps.append(("card", c))
+                used.add(id(c))
+        if buffer:
+            steps.append(("text", "".join(buffer)))
+        steps += [("card", c) for c in cards if id(c) not in used]
+        if not steps:
             return result
-        html_text = greeting_html(user.name) + body if body else ""
+        first_text = next((i for i, s in enumerate(steps) if s[0] == "text"), None)
+        if first_text is not None:
+            steps[first_text] = ("text", greeting_html(user.name) + steps[first_text][1])
         result["reply"] = greeting_html(user.name) + "".join(p for p in parts if p)
         result["cards"] = len(cards)
         if self.dry_run:
             print(f"\n--- {user.name} ({email}): {len(new)} new message(s) ---\n  reply: {result['reply']}")
             return result
-        if html_text:
-            sent = teams.send(email, html_text)
-            if not sent.ok:
-                logger.error(f"Reply to {email} not sent: {sent.error}")
-        for _, card, fallback in cards:
-            sent = teams.send_card(email, card, fallback)
-            if not sent.ok:
-                logger.error(f"Card to {email} not sent: {sent.error}")
+        for kind, value in steps:
+            if kind == "text":
+                sent = teams.send(email, value)
+                if not sent.ok:
+                    logger.error(f"Reply to {email} not sent: {sent.error}")
+            else:
+                sent = teams.send_card(email, value[1], value[2])
+                if not sent.ok:
+                    logger.error(f"Card to {email} not sent: {sent.error}")
         return result
 
     def _card(self, part: str, card: Dict, replace: bool = True) -> str:
         """Send this card with the reply where the chat can show cards (the Teams app). replace: the card says
         the same as the text part, so only the card is sent; else both."""
         if getattr(self, "_cards_ok", False):
-            self._cards.append((part if replace else None, card, part))
+            self._cards.append((part, card, part, replace))
         return part
 
     def _card_submit(self, store, teams, email, user, message, value: Dict, sheet, ctx=None) -> str:

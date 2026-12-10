@@ -315,6 +315,15 @@ def _folded(first: List[Dict], rest: List[Dict], n: int, key: str) -> List[Dict]
                                            "targetElements": [target]}]}]
 
 
+_FACT = __import__("re").compile(r"^([^:|]{1,32}):\s+(\S.*)$")
+
+
+def _facts(items: List[str]) -> bool:
+    """Bullet items that are mostly 'Label: value' (a report's facts)."""
+    hits = sum(1 for i in items if _FACT.match(i))
+    return len(items) >= 3 and hits >= 0.75 * len(items)
+
+
 def answer_card(answer: str) -> Optional[Dict]:
     """A PM answer with a table or a long list, as a card: long ones show the first rows and fold the rest away.
     None when a short text is enough."""
@@ -323,12 +332,24 @@ def answer_card(answer: str) -> Optional[Dict]:
     for b in blocks:
         bullets_run = bullets_run + 1 if b[0] == "text" and _BULLET.match(b[1]) else 0
         longest = max(longest, bullets_run)
-    if not any(b[0] == "table" for b in blocks) and longest <= SHOW_ROWS + 2 and len(blocks) <= SHOW_ROWS + 6:
+    bullet_items = [_BULLET.match(b[1]).group(1) for b in blocks if b[0] == "text" and _BULLET.match(b[1])]
+    has_facts = sum(1 for i in bullet_items if _FACT.match(i)) >= 4
+    if (not any(b[0] == "table" for b in blocks) and not has_facts and longest <= SHOW_ROWS + 2
+            and len(blocks) <= SHOW_ROWS + 6):
         return None
     body, items, n = [], [], 0
 
     def flush_items():
         nonlocal items
+        if items and _facts(items):                      # "PM: Rutuja", "Status: Inprogress" -> a fact list
+            facts, extra = [], []
+            for i in items:
+                m = _FACT.match(i)
+                (facts.append({"title": m.group(1).strip(), "value": m.group(2).strip()}) if m
+                 else extra.append(text("• " + i)))
+            body.append({"type": "FactSet", "facts": facts})
+            body.extend(extra)
+            items = []
         if items:
             shown = [text("• " + i) for i in items[:SHOW_ROWS]]
             rest = [text("• " + i) for i in items[SHOW_ROWS:]]

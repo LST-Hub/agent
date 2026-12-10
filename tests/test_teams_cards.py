@@ -136,6 +136,24 @@ class CardFlowTests(tct.ChatFlowTests):
         self.assertEqual([c[0] for c in client.created], [1])
         self.assertIn("Saved your plan", teams2.sent[0][1])
 
+    def test_reply_keeps_the_order_of_the_messages(self):
+        """'my tasks' (a card) then a plan (text + Save card): sent in that order, not all text first."""
+        order = []
+
+        class OrderTeams(CardTeams):
+            def send(self, to, html_text):
+                order.append("text")
+                return super().send(to, html_text)
+
+            def send_card(self, to, card, fallback):
+                order.append("card:" + card["body"][0]["text"][:10])
+                return super().send_card(to, card, fallback)
+
+        with mock.patch.object(tca, "FakeTeams", OrderTeams):
+            self.run_agent([self.msg("o1", "my tasks"), self.msg("o2", "Protecta - Development - 2h", hour=11)],
+                           [tca.raw(msg="o2")], store=self.store)
+        self.assertEqual(order, ["card:Your proje", "text", "card:Your plan "])
+
     def test_chat_without_cards_keeps_text(self):
         reply, _ = self.say("timesheet")                                   # the signed-in account's chat
         self.assertIn("Let's fill your timesheet", reply)
@@ -372,3 +390,53 @@ class LongAnswerTests(unittest.TestCase):
         bullets = "Projects:\n" + "\n".join(f"- P{i}" for i in range(20))
         self.assertEqual(tc.answer_card(bullets)["body"][-1]["actions"][0]["title"], "Show all 20")
         self.assertIsNone(tc.answer_card("Two projects:\n- A\n- B"))
+
+
+class ReplyOrderAndLockTests(unittest.TestCase):
+    def test_report_facts_become_a_fact_list(self):
+        answer = ("Project report for Protecta:\n- PM: Rutuja Lohokare\n- Status: Inprogress\n- Billable: Yes\n"
+                  "- Members: Mayur Malode, Sakshi Kardak\n| Task | Hours |\n|---|---|\n| Development | 2040.9 h |\n"
+                  "Ask for a breakdown.")
+        body = tc.answer_card(answer)["body"]
+        self.assertEqual([b["type"] for b in body], ["TextBlock", "FactSet", "Table", "TextBlock"])
+        self.assertEqual(body[1]["facts"][0], {"title": "PM", "value": "Rutuja Lohokare"})
+
+    def test_greeting_from_the_model_is_dropped(self):
+        from services.chat_reply import to_html
+        self.assertEqual(to_html("Hey Sachin! How can I help with your plan?"), "<p>How can I help with your plan?</p>")
+        self.assertEqual(to_html("Hi"), "<p>Hi</p>")
+
+    def test_lock_is_held_on_its_own_connection(self):
+        from agents import chat_allocation_agent as ca
+
+        class Conn:
+            def __init__(self, log):
+                self.log, self.closed = log, False
+
+            def execute(self, sql, params):
+                self.log.append((id(self), str(sql).split("(")[0].split()[-1]))
+                return mock.Mock(scalar=lambda: True)
+
+            def close(self):
+                self.closed = True
+
+        log, conns = [], []
+
+        class Bind:
+            dialect = mock.Mock()
+            dialect.name = "postgresql"
+
+            def connect(self):
+                conns.append(Conn(log))
+                return conns[-1]
+
+        store = mock.Mock(bind=Bind())
+        agent = ca.ChatAllocationAgent(today=TODAY, teams=object(), client=object(), store=store)
+        self.assertTrue(agent._lock(store))
+        store.commit()                                   # the session's own connection may change: not the lock's
+        self.assertTrue(agent._lock(store, take=False))
+        self.assertEqual(len(conns), 1)
+        self.assertEqual([c for c, _ in log], [id(conns[0])] * 2)   # lock and unlock on the same connection
+        self.assertEqual([s for _, s in log], ["pg_try_advisory_lock", "pg_advisory_unlock"])
+        self.assertTrue(conns[0].closed)
+

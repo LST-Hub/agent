@@ -7,6 +7,7 @@ If the AI is not available the caller falls back to fixed text.
 """
 
 import html
+import re
 import json
 import logging
 from typing import Dict, Sequence
@@ -57,7 +58,12 @@ def build_prompt(text: str, context: Sequence, facts: Dict) -> str:
 
 def to_html(text: str) -> str:
     """Plain text from the model -> Teams HTML (escaped, line breaks kept)."""
-    clean = html.escape((text or "").strip()[:MAX_REPLY_CHARS], quote=False)
+    raw = (text or "").strip()
+    # the greeting line is added by the agent: drop the model's own "Hey Sachin!" / "Hi there," at the start
+    raw = re.sub(r"^(?:hey|hi|hello|hii+|namaste|good\s+(?:morning|afternoon|evening))\b[^.!?,\n]{0,25}[!,.]\s*",
+                 "", raw, flags=re.I).strip() or raw
+    raw = raw[:1].upper() + raw[1:]
+    clean = html.escape(raw[:MAX_REPLY_CHARS], quote=False)
     return "<p>" + "<br>".join(line for line in clean.splitlines() if line.strip()) + "</p>" if clean else ""
 
 

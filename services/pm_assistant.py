@@ -759,6 +759,8 @@ a one-line summary in numbers grouped by the most useful field (e.g. "62 inactiv
 5 Completed, 4 Cancelled, 3 Halted"), then the 15 most relevant items (latest, largest, or the group they most likely
 mean), then one line "N more: ask for the full list, or narrow it by status, PM, client or date". When they ask for
 the full list, give it as ONE table (at most 60 rows).
+A report or overview of one project or person: first its facts as "- Label: value" lines (PM, status, billable,
+dates, estimate vs logged, members...), then its tasks or breakdown as ONE table (e.g. | Task | Hours | People |).
 Then "- " bullet lines for a simple list (at most 15). When the answer compares several people, projects, tasks,
 days or weeks with numbers (two or more columns), use ONE markdown table instead (| Person | Project | Hours |, a
 header row, a --- row, at most 25 rows, a Total row when it helps). **bold** for key numbers outside tables. Hours as
