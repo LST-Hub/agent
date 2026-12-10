@@ -124,7 +124,8 @@ def new_project_name(text: str) -> Optional[str]:
             # keep the name as written: drop as many words from the original text as the prefix has
             words = raw.split()
             name = " ".join(words[len(prefix.split()):]).strip(" :-\"'")
-            name = re.sub(r"^(?:called|named|name|for)\s*[:\-]?\s+", "", name, flags=re.I).strip(" :-\"'")
+            name = re.sub(r"^(?:(?:with\s+(?:the\s+)?)?name(?:d)?|called|as|for|titled)\s*[:\-]?\s+", "", name,
+                          flags=re.I).strip(" :-\"'")
             return name
     return None
 
@@ -163,7 +164,28 @@ the LAST message gives (as written; null / empty when it does not give them). Th
   ("put Rohan on Testing too"), "update" when it sets who is on named tasks ("only Mayur on Development"),
   "remove" when it removes tasks, "none" otherwise.
 - about_project: false when the message is not about this new project at all (another question or command).
+  Questions about EXISTING projects, people, hours or allocations ("how is everyone working on X", "all the resources
+  on Y", "hours of Z this week", "who is on X") are NOT details of the new project: about_project false.
 Messages may mix English with Hindi or Marathi."""
+
+QUESTION_WORDS = {"who", "whom", "whose", "what", "which", "how", "when", "where", "why", "show", "list", "give",
+                  "tell", "get", "find", "check", "is", "are", "does", "do", "did", "can", "could", "will", "hours",
+                  "idle", "kon", "kaun", "kya", "kitne", "kitna"}
+_QUESTION_START = re.compile(r"^(all|every)\s+(the\s+)?(resources?|people|members|employees|team)\b|^everyone\b",
+                             re.IGNORECASE)
+
+
+def is_question(text: str) -> bool:
+    """A question or a lookup ("how is everyone working on X", "all the resources on Y") rather than details
+    for a new-project form ("Client: Acme", "add Rohan", "billable")."""
+    raw = re.sub(r"<[^>]+>", " ", text or "").strip()
+    if not raw or ":" in raw:            # "Client: Acme": form answers
+        return False
+    if "?" in raw or _QUESTION_START.search(raw):
+        return True
+    first = re.split(r"\W+", raw.lower(), maxsplit=1)[0]
+    return first in QUESTION_WORDS
+
 
 EXTRACT_SCHEMA = {
     "type": "object",

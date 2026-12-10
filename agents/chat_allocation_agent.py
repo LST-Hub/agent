@@ -67,6 +67,7 @@ LOCK_KEY = 7310_0001          # Postgres advisory lock: one chat-allocations run
 OFFICE_START = (8, 30)        # --watch checks chats between these office times (Mon-Fri)
 OFFICE_END = (20, 30)
 LOGIN_REFRESH_SECONDS = 30 * 60   # --watch renews the Teams and TaskSprint logins this often
+DRAFT_IDLE = timedelta(hours=4)   # a new-project draft nobody touched for this long is no longer open
 
 
 def office_now() -> datetime:
@@ -295,6 +296,7 @@ class ChatAllocationAgent:
                 buffer.clear()
 
         draft = self._open_draft(store, user.id) if ctx["managed"] else None
+        draft_waiting = None               # an open draft a message went past: say it is still open
         timesheet_on = email in set(settings.get_timesheet_chat_users())
         sheet = self._open_timesheet(store, user.id) if timesheet_on else None
         for m in new:
@@ -323,6 +325,7 @@ class ChatAllocationAgent:
                     parts.append(part)
                     draft = self._open_draft(store, user.id)
                     continue
+                draft_waiting = draft
             kind = classify_reply(m.text)
             if kind in ("yes", "no"):
                 flush()
@@ -341,6 +344,10 @@ class ChatAllocationAgent:
             else:
                 parts.append(self._other_message(store, teams, user, m, ctx, intent, before(m)))
         flush()
+        if draft_waiting is not None and self._open_draft(store, user.id) is not None:
+            name = json.loads(draft_waiting.data or "{}").get("name") or "(no name yet)"
+            parts.append(f"<p><i>Your new project '{pmc._esc(name)}' is still open: send its details, or "
+                         "<b>cancel</b> to drop it.</i></p>")
 
         result = {"user": user.name, "messages": len(new), "reply": ""}
         cards = list(self._cards)
@@ -1104,14 +1111,14 @@ class ChatAllocationAgent:
     # ------------------------------------------------------------ new project (PM describes it, agent creates it)
 
     def _open_draft(self, store, user_id: int):
-        """The PM's new-project draft still being filled in (changed in the last 2 days), or None."""
+        """The PM's new-project draft still being filled in (changed in the last DRAFT_IDLE), or None."""
         from database.agent_store import ChatProjectDraft
         draft = (store.query(ChatProjectDraft).filter_by(user_id=user_id, status="open")
                  .order_by(ChatProjectDraft.id.desc()).first())
         if draft is None:
             return None
         changed = draft.updated_at.replace(tzinfo=None) if draft.updated_at else None
-        if changed and datetime.now(timezone.utc).replace(tzinfo=None) - changed > timedelta(days=2):
+        if changed and datetime.now(timezone.utc).replace(tzinfo=None) - changed > DRAFT_IDLE:
             return None
         return draft
 
@@ -1156,6 +1163,8 @@ class ChatAllocationAgent:
         kind = classify_reply(message.text)
         if pc.new_project_name(message.text) is not None:
             return None                    # "new project ..." again: starts over (handled as a command)
+        if kind not in ("yes", "no") and not pc.is_cancel(message.text) and pc.is_question(message.text):
+            return None                    # a question about existing work: answered as usual, the draft waits
         if pc.is_cancel(message.text) or kind == "no":
             if not self.dry_run:
                 draft.status, draft.updated_at = "cancelled", _utcnow()

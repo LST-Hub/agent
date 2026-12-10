@@ -35,6 +35,8 @@ class WordingTests(unittest.TestCase):
     def test_new_project_wording(self):
         self.assertEqual(pc.new_project_name("new project Acme Portal"), "Acme Portal")
         self.assertEqual(pc.new_project_name("Create a new project called SOC 2 Audit"), "SOC 2 Audit")
+        self.assertEqual(pc.new_project_name("create new project as OPS AGENT TESTING"), "OPS AGENT TESTING")
+        self.assertEqual(pc.new_project_name("new project with name Acme"), "Acme")
         self.assertEqual(pc.new_project_name("create project"), "")
         self.assertIsNone(pc.new_project_name("how is the project going"))
 
@@ -271,6 +273,20 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("not switched on", self.say("add", client).sent[0][1])
         self.assertIn("not switched on", self.say("new project Acme Portal", client).sent[0][1])
         self.assertEqual(client.calls, [])
+
+    def test_questions_go_past_an_open_draft(self):
+        self.assertTrue(pc.is_question("how all are working on aicvranker"))
+        self.assertTrue(pc.is_question("all the resources working on aicvranker project"))
+        self.assertTrue(pc.is_question("Protecta hours this week?"))
+        self.assertFalse(pc.is_question("Client: Acme Corp"))
+        self.assertFalse(pc.is_question("add Rohan too"))
+        self.assertFalse(pc.is_question("billable, starts Monday"))
+        client = FakeChangeClient()
+        self.say("new project Acme Portal", client)
+        reply = self.say("how all are working on aicvranker", client).sent[0][1]
+        self.assertNotIn("New project so far", reply)
+        self.assertIn("Your new project 'Acme Portal' is still open", reply)
+        self.assertEqual(self.store.of("ChatProjectDraft")[0].status, "open")
 
     def test_cancel_new_project(self):
         client = FakeChangeClient()
