@@ -46,6 +46,7 @@ from services.chat_allocations import (
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
 from services import chat_timesheets as cts
+from services import teams_cards
 from services import pm_commands as pmc
 
 NOT_READ_HTML = ("<p>I could not read a plan from that. Send it like: Project - Task - Hours (one line per task); "
@@ -277,8 +278,9 @@ class ChatAllocationAgent:
             return {"user": user.name, "messages": len(new), "reply": ERROR_HTML}
 
     def _reply(self, store, teams, email: str, user, today, new) -> Optional[Dict]:
-        """Act on the person's new messages and send one reply."""
+        """Act on the person's new messages and send one reply (plus Adaptive Cards where the chat can show them)."""
         ctx = self._context(user)
+        self._cards, self._cards_ok = [], bool(getattr(teams, "supports_cards", False))
 
         def before(m):
             """Earlier messages of today, the agent's own included (context for the AI)."""
@@ -296,6 +298,12 @@ class ChatAllocationAgent:
         timesheet_on = email in set(settings.get_timesheet_chat_users())
         sheet = self._open_timesheet(store, user.id) if timesheet_on else None
         for m in new:
+            value = teams_cards.parse(m.text)
+            if value is not None:          # a card button / form (Teams app): acted on directly, no AI
+                flush()
+                parts.append(self._card_submit(store, user, m, value, sheet if timesheet_on else None))
+                sheet = self._open_timesheet(store, user.id) if timesheet_on else None
+                continue
             if timesheet_on and cts.timesheet_request(m.text):    # "timesheet": start (again) today's timesheet
                 flush()
                 parts.append(self._start_timesheet(store, user, m))
@@ -335,18 +343,71 @@ class ChatAllocationAgent:
         flush()
 
         result = {"user": user.name, "messages": len(new), "reply": ""}
-        body = "".join(p for p in parts if p)
-        if not body:
+        cards = list(self._cards)
+        replaced = {id(p) for p, _, _ in cards if p is not None}
+        texts = [p for p in parts if p and id(p) not in replaced]          # a card takes the place of its text
+        body = "".join(texts)
+        if not body and not cards:
             return result
-        html_text = greeting_html(user.name) + body
-        result["reply"] = html_text
+        html_text = greeting_html(user.name) + body if body else ""
+        result["reply"] = greeting_html(user.name) + "".join(p for p in parts if p)
+        result["cards"] = len(cards)
         if self.dry_run:
-            print(f"\n--- {user.name} ({email}): {len(new)} new message(s) ---\n  reply: {html_text}")
+            print(f"\n--- {user.name} ({email}): {len(new)} new message(s) ---\n  reply: {result['reply']}")
             return result
-        sent = teams.send(email, html_text)
-        if not sent.ok:
-            logger.error(f"Reply to {email} not sent: {sent.error}")
+        if html_text:
+            sent = teams.send(email, html_text)
+            if not sent.ok:
+                logger.error(f"Reply to {email} not sent: {sent.error}")
+        for _, card, fallback in cards:
+            sent = teams.send_card(email, card, fallback)
+            if not sent.ok:
+                logger.error(f"Card to {email} not sent: {sent.error}")
         return result
+
+    def _card(self, part: str, card: Dict, replace: bool = True) -> str:
+        """Send this card with the reply where the chat can show cards (the Teams app). replace: the card says
+        the same as the text part, so only the card is sent; else both."""
+        if getattr(self, "_cards_ok", False):
+            self._cards.append((part if replace else None, card, part))
+        return part
+
+    def _card_submit(self, store, user, message, value: Dict, sheet) -> str:
+        """A pressed card button or submitted card form."""
+        from database.agent_store import _utcnow
+        action = value.get("action")
+        if action in ("plan_yes", "plan_no"):
+            return self._answer(store, user, message, "yes" if action == "plan_yes" else "no")
+        if action in ("timesheet_submit", "timesheet_cancel"):
+            if sheet is None:
+                part = ("<p>That timesheet is already saved or cancelled. Send <b>timesheet</b> to start "
+                        "again.</p>")
+            elif action == "timesheet_cancel":
+                if not self.dry_run:
+                    sheet.status, sheet.updated_at = "cancelled", _utcnow()
+                part = cts.CANCELLED_HTML
+            elif value.get("date") != self.today.isoformat() or value.get("sheet") not in (None, sheet.id):
+                part = "<p>That form is out of date; please use the latest timesheet form.</p>"
+            else:
+                part = self._timesheet_form(store, user, sheet, value)
+            self._mark(store, [message], user.id, "timesheet", part)
+            return part
+        part = "<p>That button is no longer active. Send <b>help</b> to see what I can do.</p>"
+        self._mark(store, [message], user.id, "card", part)
+        return part
+
+    def _timesheet_form(self, store, user, sheet, value: Dict) -> str:
+        """The timesheet card submitted: apply its fields; save in TaskSprint when complete, else ask again."""
+        from database.agent_store import _utcnow
+        mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
+        lines = cts.from_form(cts.lines_from_json(sheet.data), value)
+        if not self.dry_run:
+            sheet.data, sheet.updated_at = cts.lines_to_json(lines), _utcnow()
+        if cts.ready(lines):
+            return self._save_timesheet(store, user, sheet, lines, mode)
+        part = cts.summary_html(self.today, lines, mode=mode)
+        return self._card(part, teams_cards.timesheet_card(self.today, lines, sheet.id, mode,
+                                                           todo=cts.problems(lines)))
 
     def _intent(self, m, earlier, ctx) -> Intent:
         """Keywords first (certain), else the AI. Names come from the AI; a missing period from the sender's
@@ -445,6 +506,8 @@ class ChatAllocationAgent:
             store.add(ChatPendingPlan(user_id=user.id, work_date=self.today, rows=rows_to_json(plan.rows),
                                       status="pending"))
         part = reply_html(self.today, plan, pm_notes, state="pending")
+        if plan.rows:
+            self._card(part, teams_cards.plan_card(self.today, plan.rows), replace=False)
         self._mark(store, messages, user.id, "pending" if plan.rows else "needs_fix", part)
         logger.info(f"{user.name}: plan read ({len(plan.rows)} row(s) waiting for yes, {len(plan.requests)} PM request(s)).")
         return part
@@ -881,23 +944,26 @@ class ChatAllocationAgent:
         lines, skipped = cts.plan_lines(plan, done)
         return lines, skipped, unclear
 
-    def _new_timesheet(self, store, user, lines) -> None:
+    def _new_timesheet(self, store, user, lines):
         from database.agent_store import ChatTimesheetDraft, _utcnow
         if self.dry_run:
-            return
+            return None
         old = self._open_timesheet(store, user.id)
         if old is not None:
             old.status, old.updated_at = "cancelled", _utcnow()
-        store.add(ChatTimesheetDraft(user_id=user.id, work_date=self.today, data=cts.lines_to_json(lines),
-                                     status="open"))
+        row = ChatTimesheetDraft(user_id=user.id, work_date=self.today, data=cts.lines_to_json(lines), status="open")
+        store.add(row)
         store.commit()
+        return row
 
     def _start_timesheet(self, store, user, message) -> str:
         lines, skipped, unclear = self._day_lines(user)
-        self._new_timesheet(store, user, lines)
+        row = self._new_timesheet(store, user, lines)
         part = cts.prompt_html(self.today, lines, skipped, unclear)
         self._mark(store, [message], user.id, "timesheet", part)
-        return part
+        mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
+        return self._card(part, teams_cards.timesheet_card(self.today, lines, getattr(row, "id", None), mode,
+                                                           skipped=skipped, unclear=unclear))
 
     def _find_task_line(self, ctx):
         """For work the person adds: (line, problem) when they are on that project's task."""
@@ -950,6 +1016,8 @@ class ChatAllocationAgent:
             if not self.dry_run:
                 sheet.data, sheet.updated_at = cts.lines_to_json(lines), _utcnow()
             part = cts.summary_html(self.today, lines, notes, mode)
+            part = self._card(part, teams_cards.timesheet_card(self.today, lines, sheet.id, mode, notes=notes,
+                                                               todo=cts.problems(lines)))
         self._mark(store, [message], user.id, "timesheet", part)
         return part
 
@@ -971,6 +1039,19 @@ class ChatAllocationAgent:
         store.commit()
         logger.info(f"{user.name}: timesheet for {self.today} saved in TaskSprint ({len(lines)} entries, {mode}).")
         return cts.saved_html(self.today, lines, mode, settings.tasksprint_url)
+
+    @staticmethod
+    def _app_sender(store, email: str):
+        """The Teams app's sender when the app is set up, TEAMS_SEND_VIA allows it and the person installed it."""
+        try:
+            from services import teams_bot as tb
+            if not tb.bot_configured() or tb.send_mode() == "user":
+                return None
+            bot = tb.BotSender(store)
+            return bot if bot.has(email) else None
+        except Exception:
+            logger.exception("Teams app sender not available; using the chat")
+            return None
 
     def prompt_timesheets(self, only: Optional[str] = None) -> List[Dict]:
         """Evening (cron): ask each TIMESHEET_CHAT_USERS person with a plan today for their timesheet descriptions.
@@ -1004,8 +1085,15 @@ class ChatAllocationAgent:
                 if self.dry_run:
                     print(f"\n--- {user.name} ({email}) ---\n  {html_text}")
                     continue
-                self._new_timesheet(store, user, lines)
-                sent = teams.send(email, html_text)
+                row = self._new_timesheet(store, user, lines)
+                app = self._app_sender(store, email)
+                if app is not None:            # they use the Teams app: the form instead of the text
+                    mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
+                    sent = app.send_card(email, teams_cards.timesheet_card(
+                        self.today, lines, getattr(row, "id", None), mode, skipped=skipped, unclear=unclear),
+                        html_text)
+                else:
+                    sent = teams.send(email, html_text)
                 if not sent.ok:
                     logger.error(f"Timesheet message to {email} not sent: {sent.error}")
             return results

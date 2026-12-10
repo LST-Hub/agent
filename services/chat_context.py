@@ -12,7 +12,11 @@ DAY_BUDGET = 24000       # characters of all earlier messages together (about 6,
 
 
 def plain(text: str) -> str:
-    """Agent replies are Teams HTML: keep the words."""
+    """Agent replies are Teams HTML: keep the words. A card button / form submit reads as what was pressed."""
+    from services import teams_cards
+    value = teams_cards.parse(text)
+    if value is not None:
+        return teams_cards.describe(value)
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text or "")).strip()
 
 

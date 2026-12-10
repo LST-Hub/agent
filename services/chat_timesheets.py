@@ -300,6 +300,30 @@ def apply(lines: Sequence[Line], got: Dict,
     return [l for i, l in enumerate(out) if i not in drop], notes
 
 
+def from_form(lines: Sequence[Line], value: Dict) -> List[Line]:
+    """The timesheet card's fields applied to the lines: hours_N (0 or empty removes the line when it was set
+    before), desc_N, ticket_N for line N (1-based)."""
+    out = []
+    for i, l in enumerate(lines, 1):
+        line = Line(**asdict(l))
+        raw = value.get(f"hours_{i}")
+        if raw not in (None, ""):
+            try:
+                hours = float(str(raw).replace(",", "."))
+            except ValueError:
+                hours = None
+            if hours is not None:
+                if hours <= 0:
+                    continue                                   # 0 h: work not done, line removed
+                line.seconds = int(round(min(hours, 24) * 3600))
+        if f"desc_{i}" in value:
+            line.description = str(value.get(f"desc_{i}") or "").strip()[:2000]
+        if f"ticket_{i}" in value:
+            line.ticket = str(value.get(f"ticket_{i}") or "").strip()[:200]
+        out.append(line)
+    return out
+
+
 def entries(lines: Sequence[Line]) -> List[Dict]:
     """The body lines for TaskSprint's /agent/timesheet."""
     out = []

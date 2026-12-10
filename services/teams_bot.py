@@ -343,6 +343,26 @@ class BotSender:
                          plain(html_text, limit=4000))
         return result
 
+    def send_card(self, recipient_email: str, card: Dict, fallback_html: str) -> SendResult:
+        """An Adaptive Card; the fallback text is what the chat history keeps (and what notifications show)."""
+        from services import audit
+        from services.audit import plain
+        from services.teams_cards import attachment
+        conv = find_conversation(self.session, recipient_email)
+        if conv is None:
+            result = SendResult(False, f"{recipient_email} has not installed the {APP_NAME} app in Teams")
+        else:
+            result = self.connector.send(conv.service_url, conv.conversation_id,
+                                         {"type": "message", "summary": plain(fallback_html, limit=200),
+                                          "attachments": [attachment(card)]})
+            if result.ok:
+                save_message(self.session, f"out:{uuid.uuid4().hex}", conv.email, False, APP_NAME,
+                             plain(fallback_html, limit=4000))
+        audit.record("teams_message", target=recipient_email,
+                     params={"text": audit.plain(fallback_html), "via": "app", "card": True},
+                     result=result.error or "sent", ok=result.ok)
+        return result
+
     def typing(self, recipient_email: str) -> None:
         conv = find_conversation(self.session, recipient_email)
         if conv is not None:
@@ -381,6 +401,12 @@ class RoutedSender:
         rest = f"the Teams account of {login.display_name}" if login else "nobody (no teams-signin)"
         return f"{self.bot.sender_name} (people without it: {rest})"
 
+    def send_card(self, recipient_email: str, card: Dict, fallback_html: str) -> SendResult:
+        """The card for people who installed the app; the text for the rest."""
+        if self.bot.has(recipient_email):
+            return self.bot.send_card(recipient_email, card, fallback_html)
+        return self.send(recipient_email, fallback_html)
+
     def send(self, recipient_email: str, html_text: str) -> SendResult:
         if self.bot.has(recipient_email):
             return self.bot.send(recipient_email, html_text)
@@ -412,6 +438,7 @@ class BotChat:
     """What ChatAllocationAgent needs from 'Teams' (open_chat / read_chat / send / sender_id), on bot_messages."""
 
     sender_id = BOT_SENDER_ID
+    supports_cards = True              # the chat agent may answer with Adaptive Cards here
 
     def __init__(self, session, sender):
         self.session = session
@@ -435,6 +462,11 @@ class BotChat:
 
     def send(self, to: str, html_text: str) -> SendResult:
         return self.sender.send(to, html_text)
+
+    def send_card(self, to: str, card: Dict, fallback_html: str) -> SendResult:
+        if hasattr(self.sender, "send_card"):
+            return self.sender.send_card(to, card, fallback_html)
+        return self.sender.send(to, fallback_html)
 
 
 def welcome_html(name: str, can_post_plans: bool) -> str:

@@ -149,6 +149,9 @@ def handle_activity(activity: dict, store_factory: Callable, connector: tb.BotCo
         if kind != "message":
             return f"{kind} from {conv.email}"
         text = tb.message_text(activity)
+        if not text and isinstance(activity.get("value"), dict):    # a card button / form: acted on without the AI
+            from services.teams_cards import value_text
+            text = value_text(activity["value"])
         if not text:
             return f"empty message from {conv.email}"
         from services.teams_chat_service import clean_sender

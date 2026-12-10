@@ -83,6 +83,10 @@ def manifest(app_id: str, version: str = "1.0.0", website: str = None) -> dict:
             "isNotificationOnly": False,
             "commandLists": [{"scopes": ["personal"], "commands": [
                 {"title": "my tasks", "description": "Your exact project and task names in TaskSprint"},
+                {"title": "timesheet", "description": "Fill in and submit today's timesheet"},
+                {"title": "my hours this week", "description": "What you logged this week"},
+                {"title": "team today", "description": "PMs: who planned what today on your projects"},
+                {"title": "who hasn't posted", "description": "PMs: who has not posted today's plan"},
                 {"title": "help", "description": "How to post a day plan"},
             ]}],
         }],
