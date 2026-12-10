@@ -339,6 +339,7 @@ class ChatAllocationAgent:
                 parts.append(self._confirm_change(store, user, m, change, kind) if change is not None
                              else self._answer(store, user, m, kind))
                 continue
+            self._text = m.text
             intent = (Intent("my_tasks") if kind == "my_tasks"
                       else self._intent(m, before(m), ctx))
             if intent.intent == "plan":
@@ -554,7 +555,11 @@ class ChatAllocationAgent:
         if intent.intent == "request":
             part = self._request(store, teams, user, intent, ctx)
         elif intent.intent == "my_tasks":
-            part = my_tasks_html(my_tasks(ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"]))
+            mine = my_tasks(ctx["names"], ctx["active"], ctx["member_ids"], ctx["tasks"])
+            part = my_tasks_html(mine)
+            table = teams_cards.my_tasks_card(mine)
+            if table is not None:
+                part = self._card(part, table)
         else:
             help_html = pmc.PM_HELP_HTML if ctx["managed"] else HELP_HTML
             part = self._natural_reply(store, user, message, ctx, context) or \
@@ -722,6 +727,9 @@ class ChatAllocationAgent:
             logger.exception(f"PM question from {user.name} failed; using the fixed answer")
             return self._pm_command(store, teams, email, user, message, intent, ctx)
         self._mark(store, [message], user.id, "pm_question", part)
+        table = teams_cards.answer_card(getattr(self._get_assistant(), "last_text", "") or "")
+        if table is not None:
+            part = self._card(part, table)
         from services import audit
         audit.record("pm_question", params={"question": message.text[:500], "lookups": data.calls},
                      result=audit.plain(part, 1000))
@@ -1173,10 +1181,14 @@ class ChatAllocationAgent:
         from services import pm_changes as pc
         if user.id not in set(settings.get_chat_change_pm_ids()):
             return "<p>Removing people from the chat is not switched on for you yet; please do it in TaskSprint.</p>"
+        if intent.project and not intent.people and "inactive" in (getattr(self, "_text", "") or "").lower():
+            intent.people = ["inactive"]
         if not intent.project or not intent.people:
             return ("<p>Tell me who and from which project, like <b>remove Mayur from Protecta</b>, or "
                     "<b>remove Mayur from Protecta - Testing</b> for one task.</p>")
         m = ctx["all_matcher"].match(intent.project)
+        if m.id is None:                   # "Presales project", "LST Training proojject": without the last word
+            m = ctx["all_matcher"].match(pc._drop_project_word(intent.project))
         if m.id is None:
             found = suggest(intent.project, ctx["all_names"], ctx["all_names"].keys(), ctx["member_ids"], {})
             did = f" Did you mean: {', '.join(found)}?" if found else ""

@@ -304,3 +304,48 @@ class PmButtonsAndProjectForm(unittest.TestCase):
         late = self.press({"action": "project_create", "draft": draft.id}, client)  # an old card pressed again
         self.assertIn("already created or cancelled", late.sent[-1][1])
         self.assertEqual(len([c for c in client.calls if c[0] == "create_project"]), 1)
+
+
+class TableAndButtonTests(unittest.TestCase):
+    def test_cancel_skips_the_form_checks(self):
+        card = tc.project_form_card({}, 5, [], [], [])
+        cancel = card["actions"][1]
+        self.assertEqual((cancel["data"]["action"], cancel["associatedInputs"]), ("project_cancel", "none"))
+        self.assertNotIn("associatedInputs", card["actions"][0])           # Check details sends the fields
+        ts = tc.timesheet_card(TODAY, [cts.Line(1, "Protecta", 11, "Development", 3600)], 1)
+        self.assertEqual(ts["actions"][-1]["associatedInputs"], "none")
+
+    def test_my_tasks_table(self):
+        card = tc.my_tasks_card([("Protecta", ["Development", "Testing"]), ("Apollo", [])])
+        self.assertEqual(card["version"], "1.5")
+        rows = card["body"][1]["rows"]
+        self.assertEqual([[c["items"][0]["text"] for c in r["cells"]] for r in rows],
+                         [["Project", "Task"], ["Protecta", "Development"], ["Protecta", "Testing"],
+                          ["Apollo", "(no task yet: ask your PM)"]])
+        self.assertIsNone(tc.my_tasks_card([]))
+
+    def test_answer_with_a_markdown_table(self):
+        answer = ("Hours on Protecta, 01-11-2026 to 27-11-2026:\n| Person | Hours |\n|---|---:|\n"
+                  "| Mayur Malode | 40.5 h |\n| **Total** | **40.5 h** |\nAsk for last month too.")
+        card = tc.answer_card(answer)
+        kinds = [b["type"] for b in card["body"]]
+        self.assertEqual(kinds, ["TextBlock", "Table", "TextBlock"])
+        tbl = card["body"][1]
+        self.assertEqual(tbl["rows"][2]["cells"][1]["items"][0]["text"], "40.5 h")       # ** removed
+        self.assertEqual(tbl["rows"][1]["cells"][1]["items"][0]["horizontalAlignment"], "Right")
+        self.assertIsNone(tc.answer_card("Mayur logged **8 h**.\n- Protecta: 8 h"))      # no table: text only
+        from services.pm_assistant import text_html
+        html_text = text_html(answer)
+        self.assertIn("<table><tr><th>Person</th><th>Hours</th></tr>", html_text)
+        self.assertIn("<p>Ask for last month too.</p>", html_text)
+
+    def test_remove_inactive_wordings(self):
+        from services import pm_changes as pc
+        self.assertEqual(pc.remove_intent("please remove the inactive users present in Presales project"),
+                         (["the inactive users"], "Presales", ""))
+        self.assertTrue(pc.is_inactive_group("the inactive users"))
+        self.assertEqual(pc.remove_intent("remove inactive members of LST Training proojject")[1],
+                         "LST Training proojject")
+        self.assertEqual(pc._drop_project_word("LST Training proojject"), "LST Training")
+        self.assertEqual(pc._drop_project_word("Presales"), "Presales")
+        self.assertIsNone(pc.remove_intent("remove Mayur in Protecta"))     # "in" only for the inactive people

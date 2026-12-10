@@ -709,14 +709,17 @@ If an hours result has similar_projects_not_counted, say so in one line with the
 Development has 7 h") and offer to include them.
 If a lookup returns an error (unknown or ambiguous name, not their project), tell the asker in one line what to
 change, e.g. which full names match. If a question is not about TaskSprint data, answer briefly.
-The agent cannot change TaskSprint. To send plan reminders the asker writes "remind" and the names (or "remind
+Changes to TaskSprint are fixed commands, not lookups: "remove <person> from <project>" (or "remove all inactive
+from <project>"), "new project <name>", and "add" on a request the agent sent. To send plan reminders the asker writes "remind" and the names (or "remind
 everyone who hasn't posted"); after adding someone to a project or task they write "done". Their own day plan:
 lines of "Project - Task - Hours" (e.g. "LST AI Agent - Development - 3h"), then "yes" to save it; "my tasks" lists
 their projects and tasks.
 
 Answer format: plain text, short. First line: the answer with the filters and dates used (dates as DD-MM-YYYY).
-Then "- " bullet lines if there is a list (at most 25). **bold** for key numbers. Hours as "8.5 h". No greeting
-(it is added), no tables, no markdown headings."""
+Then "- " bullet lines for a simple list (at most 25). When the answer compares several people, projects, tasks,
+days or weeks with numbers (two or more columns), use ONE markdown table instead (| Person | Project | Hours |, a
+header row, a --- row, at most 25 rows, a Total row when it helps). **bold** for key numbers outside tables. Hours as
+"8.5 h". No greeting (it is added), no markdown headings."""
 
 
 def billable_share(groups: Dict[tuple, int], keys: Sequence[str]) -> List[Dict]:
@@ -793,7 +796,19 @@ def text_html(text: str) -> str:
             lines[0] = rest
             break
         lines.pop(0)
-    for line in lines:
+    from services.teams_cards import answer_blocks
+    blocks = answer_blocks("\n".join(lines))
+    lines = []
+    for b in blocks:                                    # a markdown table -> an HTML table (Teams chat shows it)
+        if b[0] == "table":
+            if items:
+                out.append("<ul>" + "".join(items) + "</ul>")
+                items = []
+            head = "".join(f"<th>{inline(h)}</th>" for h in b[1])
+            body = "".join("<tr>" + "".join(f"<td>{inline(c)}</td>" for c in r) + "</tr>" for r in b[2])
+            out.append(f"<table><tr>{head}</tr>{body}</table>")
+            continue
+        line = b[1]
         bullet = re.match(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)", line)
         if bullet:
             items.append(f"<li>{inline(bullet.group(1).strip())}</li>")
@@ -828,6 +843,7 @@ class OpenAIPmAssistant:
                                                       tools=TOOLS).choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
             if not calls:
+                self.last_text = msg.content or ""
                 return text_html(msg.content)
             messages.append({"role": "assistant", "content": msg.content or "",
                              "tool_calls": [{"id": c.id, "type": "function",
@@ -846,4 +862,5 @@ class OpenAIPmAssistant:
                                  "content": json.dumps(result, default=str)[:30000]})
         msg = self.client.chat.completions.create(model=self.model, temperature=0, messages=messages,
                                                   tools=TOOLS, tool_choice="none").choices[0].message
+        self.last_text = msg.content or ""
         return text_html(msg.content)

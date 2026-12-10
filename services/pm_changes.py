@@ -134,13 +134,29 @@ _REMOVE = re.compile(r"^\s*(?:please\s+)?(?:remove|unassign|take\s+off|drop)\s+(
                      r"(?:the\s+)?(?P<target>.+?)\s*[.!]*\s*$", re.IGNORECASE)
 
 
+# "remove the inactive users present in Presales", "remove inactive members of LST Training project"
+_REMOVE_IN = re.compile(r"^\s*(?:please\s+|pls\s+|kindly\s+)?(?:remove|unassign|drop|clean\s*up)\s+(?P<people>.+?)\s+"
+                        r"(?:(?:who\s+are|that\s+are|which\s+are|present|still)\s+)?(?:in|on|of|inside)\s+"
+                        r"(?:the\s+)?(?P<target>.+?)\s*[.!]*\s*$", re.IGNORECASE)
+
+
+def _drop_project_word(target: str) -> str:
+    """'Presales project', 'LST NetSuite ... proojject' (typo), 'project Presales' -> the name alone."""
+    words = target.split()
+    if len(words) > 1 and difflib.SequenceMatcher(None, words[-1].lower(), "project").ratio() >= 0.75:
+        words = words[:-1]
+    if len(words) > 1 and words[0].lower() == "project":
+        words = words[1:]
+    return " ".join(words)
+
+
 _TAKE_OFF = re.compile(r"^\s*(?:please\s+)?take\s+(?P<people>.+?)\s+off\s+(?:from\s+)?(?:the\s+)?(?P<target>.+?)"
                        r"\s*[.!]*\s*$", re.IGNORECASE)
 
 
 def is_inactive_group(name: str) -> bool:
     """'inactive', 'all the inactive resources', 'inactive members' ... in a remove command."""
-    words = [w for w in normalize(name).split() if w not in {"all", "the", "of"}]
+    words = [w for w in normalize(name).split() if w not in {"all", "the", "of", "those"}]
     return bool(words) and words[0] == "inactive" and all(
         w in {"inactive", "resources", "resource", "members", "member", "people", "users", "accounts", "employees"}
         for w in words)
@@ -152,7 +168,9 @@ def remove_intent(text: str) -> Optional[Tuple[List[str], str, str]]:
     clean = re.sub(r"<[^>]+>", " ", text or "")
     m = _REMOVE.match(clean) or _TAKE_OFF.match(clean)
     if not m:
-        return None
+        m = _REMOVE_IN.match(clean)
+        if not m or not is_inactive_group(m.group("people")):     # "in" only for the inactive people
+            return None
     people = [p.strip(" ,") for p in re.split(r",|\band\b|&", m.group("people")) if p.strip(" ,")]
     target = m.group("target").strip(" \"'")
     task = ""
@@ -161,7 +179,7 @@ def remove_intent(text: str) -> Optional[Tuple[List[str], str, str]]:
         task, target = t.group("task"), t.group("project")
     elif " - " in target:
         target, task = [x.strip() for x in target.split(" - ", 1)]
-    target = re.sub(r"^project\s+|\s+project$", "", target, flags=re.I).strip(" \"'")
+    target = re.sub(r"^project\s+|\s+project$", "", target, flags=re.I).strip(" \"'")  # a typo: see _drop_project_word
     return (people, target, task.strip(" \"'")) if people and target else None
 
 

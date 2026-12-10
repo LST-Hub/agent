@@ -24,9 +24,12 @@ PREFIX = "[[card]]"                      # marks a card submit stored as a chat 
 VERSION = "1.4"                          # what Teams supports everywhere (desktop, web, mobile)
 
 
-def card(body: List[Dict], actions: List[Dict] = ()) -> Dict:
+TABLE_VERSION = "1.5"                    # Table needs 1.5 (Teams desktop, web and mobile show it)
+
+
+def card(body: List[Dict], actions: List[Dict] = (), version: str = VERSION) -> Dict:
     c = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-         "version": VERSION, "body": body, "msteams": {"width": "Full"}}
+         "version": version, "body": body, "msteams": {"width": "Full"}}
     if actions:
         c["actions"] = list(actions)
     return c
@@ -40,8 +43,11 @@ def text(value: str, **kw) -> Dict:
     return {"type": "TextBlock", "text": value, "wrap": True, **kw}
 
 
-def submit(title: str, data: Dict, style: Optional[str] = None) -> Dict:
+def submit(title: str, data: Dict, style: Optional[str] = None, inputs: bool = True) -> Dict:
+    """inputs=False: the button sends no form fields and skips their checks (Cancel on a half-empty form)."""
     a = {"type": "Action.Submit", "title": title, "data": data}
+    if not inputs:
+        a["associatedInputs"] = "none"
     if style:
         a["style"] = style                    # positive / destructive
     return a
@@ -85,8 +91,8 @@ def plan_card(day: date, rows: Sequence) -> Dict:
     body = [text(f"Your plan for {day:%a %d-%m-%Y}", weight="Bolder", size="Medium"),
             {"type": "FactSet", "facts": facts},
             text(f"Total {total / 3600:g} h. Save it in TaskSprint?", isSubtle=True)]
-    return card(body, [submit("Save", {"action": "plan_yes"}, "positive"),
-                       submit("Cancel", {"action": "plan_no"}, "destructive")])
+    return card(body, [submit("Save", {"action": "plan_yes"}, "positive", inputs=False),
+                       submit("Cancel", {"action": "plan_no"}, "destructive", inputs=False)])
 
 
 # ------------------------------------------------------------------ the day's timesheet form
@@ -129,7 +135,7 @@ def timesheet_card(day: date, lines: Sequence, sheet_id: Optional[int], mode: st
         data["sheet"] = sheet_id
     title = "Submit timesheet" if mode == "submit" else "Save as Draft"
     actions = [submit(title, data, "positive")] if lines else []
-    actions.append(submit("Cancel", {"action": "timesheet_cancel"}, "destructive"))
+    actions.append(submit("Cancel", {"action": "timesheet_cancel"}, "destructive", inputs=False))
     return card(body, actions)
 
 
@@ -142,8 +148,8 @@ def pm_request_card(intro: str, facts: Sequence[tuple], request_id: int, add_tit
             {"type": "FactSet", "facts": [{"title": t, "value": v} for t, v in facts if v]}]
     actions = []
     if add_title:
-        actions.append(submit(add_title, {"action": "pm_add", "request": request_id}, "positive"))
-    actions.append(submit("I've done it", {"action": "pm_done", "request": request_id}))
+        actions.append(submit(add_title, {"action": "pm_add", "request": request_id}, "positive", inputs=False))
+    actions.append(submit("I've done it", {"action": "pm_done", "request": request_id}, inputs=False))
     body.append(text("Do it in TaskSprint yourself and press I've done it, and I will tell them."
                      if not add_title else
                      f"Press {add_title} and I will do it in TaskSprint, or do it yourself and press I've done it.",
@@ -208,7 +214,8 @@ def project_form_card(data: Dict, draft_id: int, clients: Sequence[str], types: 
                "value": data.get("description") or ""}),
     ]
     return card(body, [submit("Check details", {"action": "project_submit", "draft": draft_id}, "positive"),
-                       submit("Cancel", {"action": "project_cancel", "draft": draft_id}, "destructive")])
+                       submit("Cancel", {"action": "project_cancel", "draft": draft_id}, "destructive",
+                              inputs=False)])
 
 
 def project_summary_card(r, draft_id: int) -> Dict:
@@ -230,6 +237,80 @@ def project_summary_card(r, draft_id: int) -> Dict:
             for t in r.tasks]})
     if r.description:
         body.append(text(r.description, isSubtle=True))
-    return card(body, [submit("Create project", {"action": "project_create", "draft": draft_id}, "positive"),
-                       submit("Change", {"action": "project_edit", "draft": draft_id}),
-                       submit("Cancel", {"action": "project_cancel", "draft": draft_id}, "destructive")])
+    return card(body, [submit("Create project", {"action": "project_create", "draft": draft_id}, "positive",
+                              inputs=False),
+                       submit("Change", {"action": "project_edit", "draft": draft_id}, inputs=False),
+                       submit("Cancel", {"action": "project_cancel", "draft": draft_id}, "destructive",
+                              inputs=False)])
+
+
+# ------------------------------------------------------------------ tables
+
+def table(header: Sequence[str], rows: Sequence[Sequence], numeric: Sequence[int] = ()) -> Dict:
+    """An Adaptive Card Table; columns in `numeric` are right-aligned."""
+    def cell(value, i, bold=False):
+        return {"type": "TableCell", "items": [text(str(value), weight="Bolder" if bold else "Default",
+                                                     horizontalAlignment="Right" if i in numeric else "Left")]}
+    return {"type": "Table", "gridStyle": "accent", "firstRowAsHeader": True, "showGridLines": True,
+            "columns": [{"width": 1} for _ in header],
+            "rows": [{"type": "TableRow", "cells": [cell(h, i, True) for i, h in enumerate(header)]}] +
+                    [{"type": "TableRow", "cells": [cell(v, i) for i, v in enumerate(r)]} for r in rows]}
+
+
+def my_tasks_card(projects: Sequence[tuple]) -> Optional[Dict]:
+    """'my tasks': Project | Task, one row per task (names exactly as in TaskSprint)."""
+    rows = [(p, t) for p, tasks in projects for t in (tasks or ["(no task yet: ask your PM)"])]
+    if not rows:
+        return None
+    body = [text("Your projects and tasks", weight="Bolder", size="Medium"),
+            table(["Project", "Task"], rows),
+            text("Post your plan as Project - Task - Hours, one line per task, e.g. "
+                 f"{rows[0][0]} - {rows[0][1]} - 3h", isSubtle=True, size="Small")]
+    return card(body, version=TABLE_VERSION)
+
+
+_TABLE_LINE = __import__("re").compile(r"^\s*\|.*\|\s*$")
+_RULE_LINE = __import__("re").compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+def split_table_row(line: str) -> List[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def answer_blocks(answer: str) -> List[tuple]:
+    """The AI's text answer as ("text", line) / ("table", header, rows) blocks (markdown tables found)."""
+    out, lines, i = [], (answer or "").strip().splitlines(), 0
+    while i < len(lines):
+        if _TABLE_LINE.match(lines[i]) and i + 1 < len(lines) and _RULE_LINE.match(lines[i + 1]):
+            header, rows, i = split_table_row(lines[i]), [], i + 2
+            while i < len(lines) and _TABLE_LINE.match(lines[i]):
+                rows.append(split_table_row(lines[i]))
+                i += 1
+            out.append(("table", header, rows))
+            continue
+        if lines[i].strip():
+            out.append(("text", lines[i].strip()))
+        i += 1
+    return out
+
+
+def _numeric(header: Sequence[str], rows: Sequence[Sequence[str]]) -> List[int]:
+    num = __import__("re").compile(r"^-?[\d.,]+\s*(h|%|hrs?)?$", 2)
+    return [i for i in range(len(header)) if rows and all(num.match((r[i] if i < len(r) else "").strip("* "))
+                                                        for r in rows)]
+
+
+def answer_card(answer: str) -> Optional[Dict]:
+    """A PM answer that has a table, as a card (None when it has no table: the text is enough)."""
+    blocks = answer_blocks(answer)
+    if not any(b[0] == "table" for b in blocks):
+        return None
+    body = []
+    for b in blocks:
+        if b[0] == "text":
+            body.append(text(b[1]))
+        else:
+            header, rows = b[1], [r + [""] * (len(b[1]) - len(r)) for r in b[2]][:50]
+            rows = [[c.replace("**", "") for c in r[:len(header)]] for r in rows]
+            body.append(table(header, rows, _numeric(header, rows)))
+    return card(body, version=TABLE_VERSION)
