@@ -300,17 +300,65 @@ def _numeric(header: Sequence[str], rows: Sequence[Sequence[str]]) -> List[int]:
                                                         for r in rows)]
 
 
+SHOW_ROWS = 10                          # a longer table or list shows this many; the rest behind "Show all"
+_BULLET = __import__("re").compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)")
+
+
+def _folded(first: List[Dict], rest: List[Dict], n: int, key: str) -> List[Dict]:
+    """The first items, then the rest hidden behind a Show all / Show less button."""
+    if not rest:
+        return first
+    target = f"more_{key}"
+    return first + [
+        {"type": "Container", "id": target, "isVisible": False, "items": rest},
+        {"type": "ActionSet", "actions": [{"type": "Action.ToggleVisibility", "title": f"Show all {n}",
+                                           "targetElements": [target]}]}]
+
+
 def answer_card(answer: str) -> Optional[Dict]:
-    """A PM answer that has a table, as a card (None when it has no table: the text is enough)."""
+    """A PM answer with a table or a long list, as a card: long ones show the first rows and fold the rest away.
+    None when a short text is enough."""
     blocks = answer_blocks(answer)
-    if not any(b[0] == "table" for b in blocks):
+    bullets_run, longest = 0, 0
+    for b in blocks:
+        bullets_run = bullets_run + 1 if b[0] == "text" and _BULLET.match(b[1]) else 0
+        longest = max(longest, bullets_run)
+    if not any(b[0] == "table" for b in blocks) and longest <= SHOW_ROWS + 2 and len(blocks) <= SHOW_ROWS + 6:
         return None
-    body = []
+    body, items, n = [], [], 0
+
+    def flush_items():
+        nonlocal items
+        if items:
+            shown = [text("• " + i) for i in items[:SHOW_ROWS]]
+            rest = [text("• " + i) for i in items[SHOW_ROWS:]]
+            body.extend(_folded(shown, rest, len(items), f"list{len(body)}"))
+            items = []
+
+    plain_lines = []
     for b in blocks:
         if b[0] == "text":
+            m = _BULLET.match(b[1])
+            if m:
+                items.append(m.group(1).replace("**", ""))
+                continue
+            flush_items()
+            plain_lines.append(b[1])
             body.append(text(b[1]))
         else:
-            header, rows = b[1], [r + [""] * (len(b[1]) - len(r)) for r in b[2]][:50]
+            flush_items()
+            n += 1
+            header, rows = b[1], [r + [""] * (len(b[1]) - len(r)) for r in b[2]][:60]
             rows = [[c.replace("**", "") for c in r[:len(header)]] for r in rows]
-            body.append(table(header, rows, _numeric(header, rows)))
+            num = _numeric(header, rows)
+            if len(rows) <= SHOW_ROWS + 2:
+                body.append(table(header, rows, num))
+            else:
+                body.extend(_folded([table(header, rows[:SHOW_ROWS], num)],
+                                    [table(header, rows[SHOW_ROWS:], num)], len(rows), f"table{n}"))
+    flush_items()
+    # many plain "Name: value" lines (no bullets, no table): show the first ones, fold the rest
+    if not any(x.get("type") in ("Table", "Container") for x in body) and len(body) > SHOW_ROWS + 4:
+        head, middle, tail = body[:1], body[1:-1], body[-1:]
+        body = head + _folded(middle[:SHOW_ROWS], middle[SHOW_ROWS:], len(middle), "lines") + tail
     return card(body, version=TABLE_VERSION)

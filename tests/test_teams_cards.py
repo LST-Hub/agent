@@ -349,3 +349,26 @@ class TableAndButtonTests(unittest.TestCase):
         self.assertEqual(pc._drop_project_word("LST Training proojject"), "LST Training")
         self.assertEqual(pc._drop_project_word("Presales"), "Presales")
         self.assertIsNone(pc.remove_intent("remove Mayur in Protecta"))     # "in" only for the inactive people
+
+
+class LongAnswerTests(unittest.TestCase):
+    def test_long_table_shows_ten_rows_and_folds_the_rest(self):
+        answer = "62 projects\n| Project | Status |\n|---|---|\n" + "\n".join(f"| P{i} | Closed |" for i in range(30))
+        body = tc.answer_card(answer)["body"]
+        self.assertEqual([b["type"] for b in body], ["TextBlock", "Table", "Container", "ActionSet"])
+        self.assertEqual(len(body[1]["rows"]), 11)                     # header + 10
+        self.assertFalse(body[2]["isVisible"])
+        self.assertEqual(len(body[2]["items"][0]["rows"]), 21)         # header + the other 20
+        toggle = body[3]["actions"][0]
+        self.assertEqual((toggle["type"], toggle["title"], toggle["targetElements"]),
+                         ("Action.ToggleVisibility", "Show all 30", [body[2]["id"]]))
+
+    def test_long_plain_list_is_folded_short_one_is_text(self):
+        lines = ["All inactive projects:"] + [f"Project {i}: Inprogress" for i in range(40)] + ["Ask for more."]
+        body = tc.answer_card("\n".join(lines))["body"]
+        self.assertEqual(body[0]["text"], "All inactive projects:")
+        self.assertEqual(body[-1]["text"], "Ask for more.")
+        self.assertEqual(body[-2]["actions"][0]["title"], "Show all 40")
+        bullets = "Projects:\n" + "\n".join(f"- P{i}" for i in range(20))
+        self.assertEqual(tc.answer_card(bullets)["body"][-1]["actions"][0]["title"], "Show all 20")
+        self.assertIsNone(tc.answer_card("Two projects:\n- A\n- B"))

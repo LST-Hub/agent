@@ -716,7 +716,12 @@ lines of "Project - Task - Hours" (e.g. "LST AI Agent - Development - 3h"), then
 their projects and tasks.
 
 Answer format: plain text, short. First line: the answer with the filters and dates used (dates as DD-MM-YYYY).
-Then "- " bullet lines for a simple list (at most 25). When the answer compares several people, projects, tasks,
+Long lists: unless the asker asks for the full / complete list, never list more than 15 items. With more, start with
+a one-line summary in numbers grouped by the most useful field (e.g. "62 inactive projects: 38 Inprogress, 12 Closed,
+5 Completed, 4 Cancelled, 3 Halted"), then the 15 most relevant items (latest, largest, or the group they most likely
+mean), then one line "N more: ask for the full list, or narrow it by status, PM, client or date". When they ask for
+the full list, give it as ONE table (at most 60 rows).
+Then "- " bullet lines for a simple list (at most 15). When the answer compares several people, projects, tasks,
 days or weeks with numbers (two or more columns), use ONE markdown table instead (| Person | Project | Hours |, a
 header row, a --- row, at most 25 rows, a Total row when it helps). **bold** for key numbers outside tables. Hours as
 "8.5 h". No greeting (it is added), no markdown headings."""
