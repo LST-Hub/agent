@@ -127,7 +127,7 @@ TOOLS = [
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "people",
-        "description": "People facts: designation, billable_resource (the person's own HR flag), which projects "
+        "description": "People facts: designation, which projects "
                        "each person is a member of, which of those are billable projects, who is PM of what. "
                        "Give people, or projects to list their members.",
         "parameters": {"type": "object", "properties": {"people": _NAMES, "projects": _NAMES}, "required": []}}},
@@ -426,14 +426,22 @@ class PmData:
         try:
             details = ProjectRepository(session).get_project_details(ids)
             pairs = ProjectUserRepository(session).get_project_members(ids)
+            from database.repositories.user_repo import UserRepository
+            try:
+                inactive_users = {u.id: u.name for u in UserRepository(session).get_inactive_users()}
+            except Exception:                                   # a test session without the table
+                inactive_users = {}
             task_rows = TaskRepository(session).get_project_tasks(ids) if len(ids) <= TASKS_FOR_PROJECTS else []
         finally:
             session.close()
         unit = UNIT_TO_SECONDS.get(settings.estimated_time_unit, 1)
         members: Dict[int, List[str]] = defaultdict(list)
+        inactive: Dict[int, List[str]] = defaultdict(list)
         for pid, uid in pairs:
             if uid in self._users:
                 members[pid].append(self._users[uid].name)
+            elif uid in inactive_users:          # deactivated accounts are shown even when on IGNORE_ID
+                inactive[pid].append(inactive_users[uid])
         tasks: Dict[int, List[Dict]] = defaultdict(list)
         for t in task_rows:
             tasks[t["projectId"]].append({
@@ -452,7 +460,9 @@ class PmData:
                    "estimate_hours": round(int(d["estimatedTime"] or 0) * unit / 3600, 1) or None,
                    "logged_hours_all_time": round(int(d["loggedSeconds"] or 0) / 3600, 1),
                    "first_log": _iso_day(d["firstLog"]), "last_log": _iso_day(d["lastLog"]),
-                   "members": sorted(members.get(d["id"], []))}
+                   "members": sorted(members.get(d["id"], [])),
+                   # people still on the project whose TaskSprint account was made inactive ("inactive resources")
+                   "inactive_members": sorted(inactive.get(d["id"], []))}
             if d["id"] in tasks:
                 row["tasks"] = tasks[d["id"]]
             out.append(row)
@@ -496,7 +506,6 @@ class PmData:
                 continue
             member_of = sorted(projects_of.get(uid, []))
             out.append({"person": u.name, "designation": getattr(u, "designation", None) or "",
-                        "billable_resource": bool(getattr(u, "billable", False)),
                         "member_of": member_of,
                         "billable_projects": [p for p in member_of if p in billable_names],
                         "pm_of": sorted(pm_of.get(u.name, []))})
@@ -647,9 +656,11 @@ Which lookup:
 - PM, status, dates, estimate, budget used, members, tasks of a project: projects.
 - designation, who is on which project, members of a project: people.
 - "billable projects" = projects whose billable flag is true (projects lookup: billable; people lookup:
-  billable_projects per person). billable_resource is a flag on the person, not on projects: never conclude
-  there are no billable projects from it. "Resources on billable projects" = people's billable_projects
-  (leave out people with none).
+  billable_projects per person). LST does not mark people as billable: billable is about projects and hours only,
+  never a person. "Resources on billable projects" = people's billable_projects (leave out people with none).
+- "inactive resources / people / members" = people whose TaskSprint account was made inactive: the projects lookup
+  lists them per project as inactive_members (the active ones are members). Never use billable, hours or "not
+  working lately" for inactive. If inactive_members is empty, say all the project's members are active.
 - "allocated to a project" with no dates = project members (say so); with dates or "today" = allocations.
 - who is free / available / overloaded, capacity, utilisation in the coming weeks: forecast (it covers only the
   next 15 working days; never use it for a past period).

@@ -335,6 +335,28 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("nothing was changed", self.say("no", client).sent[0][1])
         self.assertEqual(client.calls, [])
 
+    def test_remove_inactive_accounts_even_on_ignore_id(self):
+        """Old Member (99): account made inactive, on IGNORE_ID, still on Protecta and its Testing task."""
+        from agents import chat_allocation_agent as ca
+        tasks = [{"id": 13, "name": "Testing", "active": True, "user_ids": [62, 99]}]
+        old = tca.Person(99, "Old Member")
+        for p in (mock.patch.object(ca.ChatAllocationAgent, "_project_people",
+                                    lambda s, pid: ({60, 61, 62, 99}, tasks)),
+                  mock.patch.object(ca.settings, "chat_manager_ids", ""),
+                  mock.patch.object(ca.settings, "ignore_ids", "64,99"),
+                  mock.patch.object(ca.UserRepository, "get_inactive_users", lambda s: [old], create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertTrue(pc.is_inactive_group("all the inactive resources"))
+        self.assertFalse(pc.is_inactive_group("Mayur"))
+        client = FakeChangeClient()
+        ask = self.say("remove all the inactive resources from Protecta", client).sent[0][1]
+        self.assertIn("Remove <b>Old Member</b> (inactive account) from project <b>Protecta</b>", ask)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("remove_task", 13, [99]), ("remove_project", 1, [99])])
+        by_name = self.say("remove Old Member from Protecta", FakeChangeClient()).sent[0][1]
+        self.assertIn("<b>Old Member</b> (inactive account)", by_name)
+
     def test_remove_limits(self):
         self.remove_setup()
         client = FakeChangeClient()

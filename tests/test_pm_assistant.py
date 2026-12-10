@@ -187,6 +187,18 @@ class PmDataTests(unittest.TestCase):
         p = r["projects"][0]
         self.assertEqual((p["estimate_hours"], p["logged_hours_all_time"], p["estimated_end"]), (100.0, 125.0, "2026-06-30"))
         self.assertEqual(p["members"], ["Sanket Bute", "Sanket Lokhande"])            # Igor (IGNORE_ID) left out
+        self.assertEqual(p["inactive_members"], [])
+        from database.repositories.projectuser_repo import ProjectUserRepository
+        from database.repositories.user_repo import UserRepository
+        with mock.patch.object(ProjectRepository, "get_project_details", lambda s, ids: [detail]), \
+                mock.patch.object(TaskRepository, "get_project_tasks", lambda s, ids: []), \
+                mock.patch.object(ProjectUserRepository, "get_project_members",
+                                  lambda s, ids: [(1, 61), (1, 62), (1, 64), (1, 99)]), \
+                mock.patch.object(pa.settings, "get_ignore_id_list", lambda: [64, 99]), \
+                mock.patch.object(UserRepository, "get_inactive_users", lambda s: [Person(99, "Old Member")]):
+            q = self.data().projects(["opportunity portal"])["projects"][0]
+        # an inactive account is shown even on IGNORE_ID; an active IGNORE_ID person (64) stays out of members
+        self.assertEqual((q["members"], q["inactive_members"]), (["Sanket Bute", "Sanket Lokhande"], ["Old Member"]))
         self.assertEqual(p["tasks"][0]["logged_hours"], 8.5)
         people = self.data().people(projects=["opportunity portal"])
         self.assertEqual([x["person"] for x in people["people"]], ["Sanket Lokhande", "Sanket Bute"])
@@ -200,7 +212,7 @@ class PmDataTests(unittest.TestCase):
         by = {x["person"]: x for x in r["people"]}
         self.assertEqual(by["Sanket Lokhande"]["billable_projects"], [PROJECTS[1]])
         self.assertEqual(by["PV Vasanth"]["billable_projects"], [])
-        self.assertIn("billable_resource", by["PV Vasanth"])
+        self.assertNotIn("billable_resource", by["PV Vasanth"])          # LST does not mark people as billable
 
     def test_forecast_keeps_a_pm_to_their_people_and_projects(self):
         from mcp_server import tools

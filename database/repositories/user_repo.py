@@ -49,6 +49,11 @@ class UserRepository(BaseRepository[User]):
         result = self.session.execute(query).fetchall()
         return [self._map_row(row) for row in result]
 
+    def get_inactive_users(self) -> List[User]:
+        """People whose TaskSprint account was made inactive (workspace 3)."""
+        query = text("SELECT * FROM User WHERE workspaceId = 3 AND active = 0")
+        return [self._map_row(row) for row in self.session.execute(query).fetchall()]
+
     def get_active_users(self) -> List[User]:
         """Fetch all active users with workspaceId = 3 and active = 1."""
         query = text("""

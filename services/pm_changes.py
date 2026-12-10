@@ -138,6 +138,14 @@ _TAKE_OFF = re.compile(r"^\s*(?:please\s+)?take\s+(?P<people>.+?)\s+off\s+(?:fro
                        r"\s*[.!]*\s*$", re.IGNORECASE)
 
 
+def is_inactive_group(name: str) -> bool:
+    """'inactive', 'all the inactive resources', 'inactive members' ... in a remove command."""
+    words = [w for w in normalize(name).split() if w not in {"all", "the", "of"}]
+    return bool(words) and words[0] == "inactive" and all(
+        w in {"inactive", "resources", "resource", "members", "member", "people", "users", "accounts", "employees"}
+        for w in words)
+
+
 def remove_intent(text: str) -> Optional[Tuple[List[str], str, str]]:
     """'remove Mayur from Protecta', 'remove Mayur and Poonam from Protecta - Testing', 'remove Mayur from task
     Testing in Protecta' -> (people, project, task or ""). None when the message is not one."""

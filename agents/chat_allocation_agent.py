@@ -1147,8 +1147,10 @@ class ChatAllocationAgent:
             session.close()
 
     def _pm_remove(self, store, teams, email, user, intent, ctx) -> str:
-        """'remove Mayur from Protecta' (or '- Testing' for one task): say what will change, do it after yes."""
+        """'remove Mayur from Protecta' (or '- Testing' for one task, or 'all inactive'): say what will change, do it
+        after yes."""
         from database.agent_store import ChatPendingChange
+        from services import pm_changes as pc
         if user.id not in set(settings.get_chat_change_pm_ids()):
             return "<p>Removing people from the chat is not switched on for you yet; please do it in TaskSprint.</p>"
         if not intent.project or not intent.people:
@@ -1172,13 +1174,31 @@ class ChatAllocationAgent:
                         f"{pmc._esc(', '.join(t['name'] for t in tasks) or 'none')}.</p>")
         session = next(get_db_session())
         try:
-            users = UserRepository(session).get_active_users()
+            repo = UserRepository(session)
+            active_users = repo.get_active_users()
+            inactive_users = repo.get_inactive_users()
         finally:
             session.close()
+        # Anyone on the project can be taken off: active or inactive accounts, IGNORE_ID or not (IGNORE_ID only
+        # keeps people out of reminders and reports). Names are looked up among the project's people first.
+        inactive_ids = {u.id for u in inactive_users}
+        everyone = list(active_users) + [u for u in inactive_users if u.id not in {a.id for a in active_users}]
+        on_project = set(members) | {i for t in tasks for i in t["user_ids"]}
+        pool = [u for u in everyone if u.id in on_project]
         from mcp_server import tools
-        people, notes = [], []
+        wanted = []
         for name in intent.people:
-            p = tools.resolve_person(name, users)          # ValueError: no one / several people (shown as is)
+            if pc.is_inactive_group(name):              # "all inactive": every deactivated account on it
+                wanted.extend(u for u in pool if u.id in inactive_ids)
+                continue
+            try:
+                wanted.append(tools.resolve_person(name, pool))
+            except ValueError:
+                wanted.append(tools.resolve_person(name, everyone))   # still unknown / several: shown as is
+        if not wanted and any(pc.is_inactive_group(n) for n in intent.people):
+            return f"<p>Nobody on {pmc._esc(m.name)} has an inactive TaskSprint account.</p>"
+        people, notes = [], []
+        for p in wanted:
             if p.id == project.get("pmId"):
                 notes.append(f"{p.name} is the PM of {m.name}; change the PM in TaskSprint instead.")
             elif task is not None and p.id not in task["user_ids"]:
@@ -1208,7 +1228,8 @@ class ChatAllocationAgent:
                 old.status = "replaced"
             store.add(ChatPendingChange(user_id=user.id, kind="remove", data=json.dumps(data), status="pending"))
             store.commit()
-        names = ", ".join(f"<b>{pmc._esc(p.name)}</b>" for p in people)
+        names = ", ".join(f"<b>{pmc._esc(p.name)}</b>" + (" (inactive account)" if p.id in inactive_ids else "")
+                          for p in people)
         return (note_html + f"<p>Remove {names} {what} in TaskSprint? Reply <b>yes</b> to do it, or <b>no</b>. "
                 "(Their logged hours stay.)</p>")
 
