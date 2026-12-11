@@ -188,6 +188,12 @@ class FakeChangeClient:
     def remove_project_users(self, project_id, user_ids):
         return self._do("remove_project", project_id, list(user_ids))
 
+    def set_project_active(self, project_id, active):
+        return self._do("activate" if active else "deactivate", project_id)
+
+    def delete_project(self, project_id):
+        return self._do("delete", project_id)
+
     def create_task(self, project_id, name, status_id, user_ids, billable=None):
         self._do("create_task", project_id, name, status_id, tuple(user_ids))
         return {"id": 99}
@@ -409,6 +415,98 @@ class ChatFlowTests(unittest.TestCase):
         self.assertNotIn("Apollo", ask)                     # not their project (4)
         self.say("yes", client)
         self.assertEqual(client.calls, [("remove_task", 13, [99]), ("remove_project", 1, [99])])
+
+    def test_project_action_wording(self):
+        self.assertEqual(pc.project_action_intent("delete projects Drew, Daniel"), ("delete", ["Drew", "Daniel"]))
+        self.assertEqual(pc.project_action_intent("please make Strikenow inactive"), ("deactivate", ["Strikenow"]))
+        self.assertEqual(pc.project_action_intent("archive the above listed projects")[0], "deactivate")
+        self.assertEqual(pc.project_action_intent("reactivate Drew"), ("activate", ["Drew"]))
+        self.assertEqual(pc.project_action_intent("delete the following projects:\n- Drew\n- Daniel"),
+                         ("delete", ["Drew", "Daniel"]))
+        self.assertEqual(pc.project_action_intent("remove project Drew"), ("delete", ["Drew"]))
+        for text in ("remove Mayur from Protecta", "remove all inactive users from Presales", "delete the draft",
+                     "take Poonam off Protecta"):
+            self.assertIsNone(pc.project_action_intent(text), text)
+        self.assertTrue(pc.is_everyone_group("all the members"))
+        self.assertFalse(pc.is_everyone_group("Mayur"))
+
+    def project_setup(self, usage):
+        from agents import chat_allocation_agent as ca
+        from database.repositories.lookup_repo import LookupRepository
+        self.pm_of = {1, 2, 3}
+        for p in (mock.patch.object(ca.settings, "chat_manager_ids", ""),
+                  mock.patch.object(LookupRepository, "project_usage",
+                                    lambda s, ids: {i: usage.get(i, {"tasks": 0, "timesheets": 0, "hours": 0,
+                                                                     "allocations": 0, "other": 0}) for i in ids})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_delete_projects_empty_ones_deleted_others_made_inactive(self):
+        """Protecta (1) has tasks and hours: made inactive. Minimalist (2) is empty: deleted. Apollo (4) is not theirs."""
+        self.project_setup({1: {"tasks": 3, "timesheets": 9, "hours": 42.5, "allocations": 0, "other": 0}})
+        client = FakeChangeClient()
+        ask = self.say("delete projects Protecta, Minimalist and Apollo", client).sent[0][1]
+        self.assertIn("Delete for good", ask)
+        self.assertIn("<li>Minimalist</li>", ask)
+        self.assertIn("Make inactive", ask)
+        self.assertIn("Protecta (3 task(s), 42.5 h logged)", ask)
+        self.assertIn("Apollo is not one of your projects", ask)
+        self.assertEqual(client.calls, [])                  # nothing before yes
+        done = self.say("yes", client).sent[0][1]
+        self.assertEqual(client.calls, [("deactivate", 1), ("delete", 2)])
+        self.assertIn("Deleted in TaskSprint: Minimalist", done)
+        self.assertIn("Made inactive in TaskSprint: Protecta", done)
+        self.assertEqual(self.store.of("ChatPendingChange")[-1].status, "done")
+
+    def test_deactivate_and_reactivate_or_say_no(self):
+        self.project_setup({})
+        client = FakeChangeClient()
+        ask = self.say("make Protecta and Minimalist inactive", client).sent[0][1]
+        self.assertIn("<li>Protecta</li>", ask)
+        self.assertIn("<li>Minimalist</li>", ask)
+        self.assertIn("nothing was changed", self.say("no", client).sent[0][1])
+        self.assertEqual(client.calls, [])
+        self.assertIn("already active", self.say("reactivate Protecta", client).sent[0][1])
+        ask = self.say("reactivate Old Project", client).sent[0][1]     # 3 is inactive
+        self.assertIn("Make active again", ask)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("activate", 3)])
+        self.change_ids = "4"
+        self.assertIn("not switched on", self.say("delete project Protecta", client).sent[0][1])
+
+    def test_inactive_project_with_data_cannot_be_deleted(self):
+        self.project_setup({3: {"tasks": 1, "timesheets": 0, "hours": 0, "allocations": 0, "other": 0}})
+        ask = self.say("delete project Old Project", FakeChangeClient()).sent[0][1]
+        self.assertIn("already inactive and has 1 task(s), so TaskSprint will not delete it", ask)
+
+    def test_remove_everyone_from_several_projects_in_one_line(self):
+        from agents import chat_allocation_agent as ca
+        self.pm_of = {1, 2}
+        people = {1: ({60, 61, 62}, [{"id": 13, "name": "Testing", "active": True, "user_ids": [62]}]),
+                  2: ({60, 61}, [])}
+        for p in (mock.patch.object(ca.ChatAllocationAgent, "_project_people", lambda s, pid: people[pid]),
+                  mock.patch.object(ca.settings, "chat_manager_ids", "")):
+            p.start()
+            self.addCleanup(p.stop)
+        client = FakeChangeClient()
+        ask = self.say("remove everyone from Protecta and Minimalist", client).sent[0][1]
+        self.assertIn("from 2 projects", ask)
+        self.assertNotIn("<b>Sachin", ask)                  # the PM stays
+        self.say("yes", client)
+        self.assertIn(("remove_project", 1, [61, 62]), client.calls)
+        self.assertIn(("remove_project", 2, [61]), client.calls)
+
+    def test_above_listed_projects_come_from_the_agents_last_answer(self):
+        from types import SimpleNamespace as NS
+        from agents import chat_allocation_agent as ca
+        agent = ca.ChatAllocationAgent.__new__(ca.ChatAllocationAgent)
+        ctx = {"all_names": {1: "Protecta", 2: "Minimalist", 6: "Power BI - Protecta", 4: "Apollo"}}
+        agent._person_name = "Sachin Ubale"
+        agent._earlier = [NS(sender="LST Ops", text="<p>Apollo</p>"),
+                          NS(sender="Sachin Ubale", text="list my inactive projects"),
+                          NS(sender="LST Ops", text="<ul><li>Power BI - Protecta: Closed</li><li>Minimalist</li></ul>"),
+                          NS(sender="Sachin Ubale", text="Protecta is fine")]
+        self.assertEqual(agent._listed_projects(ctx), [6, 2])          # not Protecta inside "Power BI - Protecta"
 
     def test_cancel_new_project(self):
         client = FakeChangeClient()

@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import List, Optional, Sequence
 
-PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "remove", "project_health",
+PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "remove", "project_status",
+              "project_health",
               "logged_hours", "idle_hours", "missing_timesheet")
 PERIOD_INTENTS = ("logged_hours", "idle_hours", "missing_timesheet")
 INTENTS = ("plan", "request", "my_tasks", "question", "greeting", "thanks", "other") + PM_INTENTS
@@ -59,8 +60,12 @@ intent:
   for client X"). project = the new project's name as written (null if not given).
 - "remove": a PM wants people taken OFF a project or a task in TaskSprint ("remove Mayur from Protecta", "take
   Poonam off Testing in Protecta", "please clean up the inactive users in Presales"), in any wording. people = the
-  names; for inactive / deactivated accounts people = ["inactive"]. project = the project, task = the task if one is
-  named.
+  names; for inactive / deactivated accounts people = ["inactive"]; for every member people = ["everyone"]. project =
+  the project (several projects: their names comma separated), task = the task if one is named.
+- "project_status": a PM wants whole PROJECTS deleted, made inactive (deactivate, archive, close) or made active
+  again ("delete projects Drew and Daniel", "make Strikenow inactive", "archive the projects listed above",
+  "reactivate Drew"), in any wording. task = "delete", "deactivate" or "activate"; project = the project names as
+  written, comma separated ("above listed" etc. as written). Not "remove <person> from <project>" (that is remove).
 - "project_health": delivery risks / status of projects ("project health", "how is Protecta doing", "any risks").
 - "logged_hours": hours logged in timesheets ("hours on Protecta this week", "how many hours did Mayur log last month"),
   and what people did: timesheet descriptions, "what did Rohan do in LST-Training", "summarise his work".

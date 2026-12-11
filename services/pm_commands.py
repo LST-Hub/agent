@@ -321,6 +321,9 @@ def keyword_intent(text: str, is_pm: bool):
         name = pm_changes.new_project_name(text)
         if name is not None:
             return Intent("new_project", project=name or None)
+        acting = pm_changes.project_action_intent(text)     # delete / deactivate / activate whole projects
+        if acting is not None:
+            return Intent("project_status", project=", ".join(acting[1]), task=acting[0])
         removing = pm_changes.remove_intents(text)      # one command, or several lines of them
         if removing:
             people, project, task = removing[0]

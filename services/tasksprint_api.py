@@ -209,6 +209,17 @@ class TaskSprintClient:
         self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body, what)
         return True
 
+    def set_project_active(self, project_id: int, active: bool) -> None:
+        """Make a project inactive (or active again): TaskSprint's PATCH /project/<id>, the list's on/off switch.
+        Nothing else of the project changes; its tasks, hours and people stay."""
+        self._write("PATCH", f"/project/{int(project_id)}", f"project {project_id}", {"active": bool(active)},
+                    "make project active" if active else "make project inactive")
+
+    def delete_project(self, project_id: int) -> None:
+        """Delete a project for good (TaskSprint's DELETE /project/<id>). TaskSprint refuses when the project still
+        has tasks, timesheets, allocations, today's tasks or expenses; its members go with it."""
+        self._write("DELETE", f"/project/{int(project_id)}", f"project {project_id}", {}, "delete project")
+
     def save_timesheet(self, user_id: int, day: date, entries: List[Dict], submit: bool = True) -> Dict:
         """
         Timesheet entries for a person (TaskSprint POST /agent/timesheet: only the agent account may call it;

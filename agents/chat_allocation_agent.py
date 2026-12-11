@@ -361,7 +361,7 @@ class ChatAllocationAgent:
                 parts.append(self._confirm_change(store, user, m, change, kind) if change is not None
                              else self._answer(store, user, m, kind))
                 continue
-            self._text = m.text
+            self._text, self._earlier, self._person_name = m.text, before(m), m.sender
             intent = (Intent("my_tasks") if kind == "my_tasks"
                       else self._intent(m, before(m), ctx))
             if intent.intent == "plan":
@@ -740,7 +740,8 @@ class ChatAllocationAgent:
         """For a PM / management: every message goes to the assistant, except their own plan ("plan" is handled
         before this), "my tasks", the actions remind / done, short greetings and thanks, and asking to be added
         THEMSELVES to a project or task. So a misread question still reaches the lookups."""
-        if intent.intent in ("my_tasks", "remind", "done", "approve", "new_project", "remove", "greeting", "thanks"):
+        if intent.intent in ("my_tasks", "remind", "done", "approve", "new_project", "remove", "project_status",
+                             "greeting", "thanks"):
             return False
         if intent.intent == "request":
             return not self_request(text)
@@ -794,7 +795,7 @@ class ChatAllocationAgent:
                 handler = {"team_today": self._pm_team_today, "not_posted": self._pm_not_posted,
                            "remind": self._pm_remind, "done": self._pm_done,
                            "approve": self._pm_approve, "new_project": self._pm_new_project,
-                           "remove": self._pm_remove,
+                           "remove": self._pm_remove, "project_status": self._pm_projects,
                            "project_health": self._pm_health, "logged_hours": self._pm_hours,
                            "idle_hours": self._pm_idle, "missing_timesheet": self._pm_timesheets}[intent.intent]
                 part = handler(store, teams, email, user, intent, ctx)
@@ -1256,6 +1257,22 @@ class ChatAllocationAgent:
         everyone = list(active_users) + [u for u in inactive_users if u.id not in {a.id for a in active_users}]
         changes, notes = [], []
         for people, target, task_text in commands:
+            if pc.is_project_group(target) and any(pc.is_everyone_group(n) for n in people):
+                # "remove everyone from the above listed projects": only the projects the agent's last answer named
+                listed = self._listed_projects(ctx)
+                if not listed:
+                    notes.append("Which projects? Name them, like remove everyone from Drew, Daniel.")
+                    continue
+                for pid in listed:
+                    project = ctx["all_projects"][pid]
+                    if not ctx["manager"] and project.get("pmId") != user.id:
+                        notes.append(f"{project['name']} is not one of your projects, so I cannot change its people.")
+                        continue
+                    data, more = self._remove_plan(project, project["name"], people, "", everyone, inactive_ids)
+                    notes += more
+                    if data is not None:
+                        changes.append(data)
+                continue
             if pc.is_project_group(target):
                 found = self._remove_from_group(user, ctx, people, everyone, inactive_ids)
                 if not found:
@@ -1275,22 +1292,28 @@ class ChatAllocationAgent:
                 head, tail = " ".join(parts[:-1]), parts[-1]
                 if ctx["all_matcher"].match(tail).id is not None:
                     task_text, target = head.strip(), tail.strip()
-            m = ctx["all_matcher"].match(target)
-            if m.id is None:               # "Presales project", "LST Training proojject": without the last word
-                m = ctx["all_matcher"].match(pc._drop_project_word(target))
-            if m.id is None:
-                found = suggest(target, ctx["all_names"], ctx["all_names"].keys(), ctx["member_ids"], {})
-                did = f" Did you mean: {', '.join(found)}?" if found else ""
-                notes.append(f"I could not find a project '{target}' in TaskSprint.{did}")
-                continue
-            project = ctx["all_projects"][m.id]
-            if not ctx["manager"] and project.get("pmId") != user.id:
-                notes.append(f"{m.name} is not one of your projects, so I cannot change its people.")
-                continue
-            data, more = self._remove_plan(project, m.name, people, task_text, everyone, inactive_ids)
-            notes += more
-            if data is not None:
-                changes.append(data)
+            targets = [target]
+            if not task_text and not exact:       # "remove everyone from Drew, Daniel and Ad- hoc"
+                parts = [p.strip() for p in re.split(r"\s*(?:,|;|\band\b|&)\s*", target) if p.strip()]
+                if len(parts) > 1 and all(ctx["all_matcher"].match(p).id is not None for p in parts):
+                    targets = parts
+            for target in targets:
+                m = ctx["all_matcher"].match(target)
+                if m.id is None:               # "Presales project", "LST Training proojject": without the last word
+                    m = ctx["all_matcher"].match(pc._drop_project_word(target))
+                if m.id is None:
+                    found = suggest(target, ctx["all_names"], ctx["all_names"].keys(), ctx["member_ids"], {})
+                    did = f" Did you mean: {', '.join(found)}?" if found else ""
+                    notes.append(f"I could not find a project '{target}' in TaskSprint.{did}")
+                    continue
+                project = ctx["all_projects"][m.id]
+                if not ctx["manager"] and project.get("pmId") != user.id:
+                    notes.append(f"{m.name} is not one of your projects, so I cannot change its people.")
+                    continue
+                data, more = self._remove_plan(project, m.name, people, task_text, everyone, inactive_ids)
+                notes += more
+                if data is not None:
+                    changes.append(data)
         # the same project twice (two lines): one change with everyone
         merged: Dict[tuple, Dict] = {}
         for c in changes:
@@ -1392,6 +1415,9 @@ class ChatAllocationAgent:
             if pc.is_inactive_group(n):                 # "all inactive": every deactivated account on it
                 wanted.extend(u for u in pool if u.id in inactive_ids)
                 continue
+            if pc.is_everyone_group(n):                 # "everyone": every member but the PM
+                wanted.extend(u for u in pool if u.id != project.get("pmId"))
+                continue
             try:
                 wanted.append(tools.resolve_person(n, pool))
             except ValueError:
@@ -1404,6 +1430,8 @@ class ChatAllocationAgent:
         notes = []
         if not wanted and any(pc.is_inactive_group(n) for n in people) and not quiet:
             return None, [f"Nobody on {name} has an inactive TaskSprint account."]
+        if not wanted and any(pc.is_everyone_group(n) for n in people) and not quiet:
+            return None, [f"Nobody but the PM is on {name}."]
         chosen = []
         for p in wanted:
             if p.id == project.get("pmId"):
@@ -1427,10 +1455,196 @@ class ChatAllocationAgent:
         return {"project_id": pid, "project": name, "people": [[p.id, p.name] for p in chosen],
                 "whole_project": task is None, "tasks": steps}, notes
 
+    def _listed_projects(self, ctx) -> List[int]:
+        """Projects named in the agent's latest answer today that names any ('the above listed projects')."""
+        from services.chat_context import plain
+        me = getattr(self, "_earlier", None) or []
+        person = getattr(self, "_person_name", None)
+        names = sorted(((pid, n) for pid, n in ctx["all_names"].items() if n and len(n.strip()) >= 3),
+                       key=lambda x: -len(x[1]))
+        for e in reversed(me):
+            if person is not None and e.sender == person:
+                continue
+            text = plain(getattr(e, "text", "") or "")
+            taken, found = [], []
+            for pid, n in names:
+                for hit in re.finditer(r"(?<![\w])" + re.escape(n.strip()) + r"(?![\w])", text, re.I):
+                    if any(a < hit.end() and hit.start() < b for a, b in taken):
+                        continue
+                    taken.append((hit.start(), hit.end()))
+                    if pid not in found:
+                        found.append(pid)
+            if found:
+                return found
+        return []
+
+    def _resolve_projects(self, targets: List[str], ctx):
+        """Project names as written -> ([project ids], notes, a group like 'the above listed' was named)."""
+        from services import pm_changes as pc
+        ids, notes, group = [], [], False
+        exact = lambda t: next((i for i, n in ctx["all_names"].items() if normalize(n) == normalize(t)), None)
+        for t in targets:
+            t = t.strip()
+            if not t:
+                continue
+            if pc.is_project_group(t):
+                group = True
+                continue
+            found = exact(t)
+            if found is None:
+                parts = [p.strip() for p in re.split(r"\s+(?:and|&)\s+", t) if p.strip()]
+                if len(parts) > 1 and all(exact(p) is not None or ctx["all_matcher"].match(p).id is not None
+                                          for p in parts):
+                    for p in parts:
+                        pid = exact(p) or ctx["all_matcher"].match(p).id
+                        if pid not in ids:
+                            ids.append(pid)
+                    continue
+                m = ctx["all_matcher"].match(t)
+                if m.id is None:
+                    m = ctx["all_matcher"].match(pc._drop_project_word(t))
+                found = m.id
+            if found is None:
+                hint = suggest(t, ctx["all_names"], ctx["all_names"].keys(), ctx["member_ids"], {})
+                did = f" Did you mean: {', '.join(hint)}?" if hint else ""
+                notes.append(f"I could not find a project '{t}' in TaskSprint.{did}")
+            elif found not in ids:
+                ids.append(found)
+        return ids, notes, group
+
+    def _pm_projects(self, store, teams, email, user, intent, ctx) -> str:
+        """'delete projects A, B', 'make A inactive', 'reactivate A', 'archive the above listed projects': say what
+        will happen to each project, do it after yes. A project with tasks or hours cannot be deleted in
+        TaskSprint; it is made inactive instead (its data stays)."""
+        from database.agent_store import ChatPendingChange
+        from database.repositories.lookup_repo import LookupRepository
+        from services import pm_changes as pc
+        if user.id not in set(settings.get_chat_change_pm_ids()):
+            return "<p>Changing projects from the chat is not switched on for you yet; please do it in TaskSprint.</p>"
+        parsed = pc.project_action_intent(getattr(self, "_text", "") or "")
+        if parsed is None and intent.task in ("delete", "deactivate", "activate") and intent.project:
+            parsed = (intent.task, [p for p in re.split(r"[,;\n]+", intent.project) if p.strip()])
+        if parsed is None:
+            return ("<p>Tell me what to do and which projects, like <b>delete projects Drew, Daniel</b>, "
+                    "<b>make Strikenow inactive</b> or <b>make Drew active</b>.</p>")
+        action, targets = parsed
+        ids, notes, group = self._resolve_projects(targets, ctx)
+        if group:
+            listed = self._listed_projects(ctx)
+            if not listed and not ids:
+                return "<p>Which projects? Name them, like <b>delete projects Drew, Daniel</b>.</p>"
+            ids += [i for i in listed if i not in ids]
+        mine = []
+        for pid in ids:
+            p = ctx["all_projects"][pid]
+            if not ctx["manager"] and p.get("pmId") != user.id:
+                notes.append(f"{p['name']} is not one of your projects, so I cannot change it.")
+            else:
+                mine.append(p)
+        usage = {}
+        if action == "delete" and mine:
+            session = next(get_db_session())
+            try:
+                usage = LookupRepository(session).project_usage([p["id"] for p in mine])
+            finally:
+                session.close()
+        plan = []
+        for p in mine:
+            active = bool(p.get("active"))
+            if action == "activate":
+                if active:
+                    notes.append(f"{p['name']} is already active.")
+                else:
+                    plan.append({"id": p["id"], "name": p["name"], "action": "activate", "why": ""})
+                continue
+            if action == "delete":
+                u = usage.get(p["id"]) or {}
+                held = [f"{u['tasks']} task(s)" if u.get("tasks") else "",
+                        f"{u['hours']:g} h logged" if u.get("timesheets") else "",
+                        f"{u['allocations']} allocation(s)" if u.get("allocations") else "",
+                        "other entries" if u.get("other") else ""]
+                held = ", ".join(h for h in held if h)
+                if not held:
+                    plan.append({"id": p["id"], "name": p["name"], "action": "delete", "why": ""})
+                    continue
+                if not active:
+                    notes.append(f"{p['name']} is already inactive and has {held}, so TaskSprint will not delete it.")
+                    continue
+                plan.append({"id": p["id"], "name": p["name"], "action": "deactivate", "why": held})
+                continue
+            if not active:
+                notes.append(f"{p['name']} is already inactive.")
+            else:
+                plan.append({"id": p["id"], "name": p["name"], "action": "deactivate", "why": ""})
+        note_html = "".join(f"<p>{pmc._esc(n)}</p>" for n in notes)
+        if not plan:
+            return note_html or "<p>Nothing to change.</p>"
+        if len(plan) > MAX_REMOVE_PROJECTS:
+            return (note_html + f"<p>That is {len(plan)} projects; I can do at most {MAX_REMOVE_PROJECTS} at a "
+                    "time. Please split it.</p>")
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="projects", data=json.dumps({"projects": plan}),
+                                        status="pending"))
+            store.commit()
+        e = pmc._esc
+        groups = [("delete", "<b>Delete for good</b> (nothing logged on them; this cannot be undone)"),
+                  ("deactivate", "<b>Make inactive</b>" + (" (they have tasks or hours, so TaskSprint will not delete "
+                                                           "them; all their data stays)" if action == "delete" else
+                                                           " (all their data stays; you can make them active again)")),
+                  ("activate", "<b>Make active again</b>")]
+        body = ""
+        for key, title in groups:
+            rows = [x for x in plan if x["action"] == key]
+            if rows:
+                body += f"<p>{title}:</p><ul>" + "".join(
+                    f"<li>{e(x['name'])}" + (f" ({e(x['why'])})" if x["why"] else "") + "</li>" for x in rows) + "</ul>"
+        return (note_html + f"<p>In TaskSprint ({len(plan)} project{'s' if len(plan) != 1 else ''}):</p>" + body +
+                "<p>Reply <b>yes</b> to do it, or <b>no</b>.</p>")
+
+    def _confirm_projects(self, store, user, message, change, data) -> str:
+        """The PM's yes to deleting / deactivating / reactivating projects."""
+        from database.agent_store import _utcnow
+        if self.dry_run:
+            return "<p>(dry run) yes would make the change in TaskSprint.</p>"
+        client = self._client or self._get_client()
+        done = {"delete": [], "deactivate": [], "activate": []}
+        failed = []
+        for x in data.get("projects") or []:
+            try:
+                if x["action"] == "delete":
+                    client.delete_project(x["id"])
+                else:
+                    client.set_project_active(x["id"], x["action"] == "activate")
+            except TaskSprintError as exc:
+                logger.error(f"{x['action']} project {x['name']} for {user.name} failed: {exc}")
+                failed.append(f"{x['name']}: {exc}" + pc_access_note(str(exc)))
+                continue
+            done[x["action"]].append(x["name"])
+            logger.info(f"{user.name}: {x['action']} project {x['name']} in TaskSprint.")
+        ok = sum(len(v) for v in done.values())
+        change.status = "failed" if failed and not ok else "partly" if failed else "done"
+        change.decided_at = _utcnow()
+        store.commit()
+        e = pmc._esc
+        part = ""
+        for key, title in (("delete", "Deleted"), ("deactivate", "Made inactive"), ("activate", "Made active")):
+            if done[key]:
+                part += f"<p>✅ {title} in TaskSprint: {e(', '.join(done[key]))}.</p>"
+        if failed:
+            part += ("<p>TaskSprint did not make these changes:</p><ul>"
+                     + "".join(f"<li>{e(l)}</li>" for l in failed) + "</ul>")
+        self._mark(store, [message], user.id, "change_yes", part)
+        return part
+
     def _confirm_change(self, store, user, message, change, kind: str) -> str:
         """The PM's yes / no to a change waiting for it (one project or several)."""
         from database.agent_store import _utcnow
         data = json.loads(change.data or "{}")
+        if kind == "yes" and change.kind == "projects":
+            return self._confirm_projects(store, user, message, change, data)
         if kind == "no":
             if not self.dry_run:
                 change.status, change.decided_at = "cancelled", _utcnow()

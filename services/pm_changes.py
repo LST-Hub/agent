@@ -211,6 +211,73 @@ def remove_intents(text: str) -> List[Tuple[List[str], str, str]]:
     return out
 
 
+EVERYONE_WORDS = {"everyone", "everybody", "all", "the", "of", "them", "members", "member", "users", "user", "people",
+                  "resources", "resource", "employees", "team", "whole", "entire", "its", "their", "current",
+                  "existing", "assigned", "accounts"}
+
+
+def is_everyone_group(name: str) -> bool:
+    """'everyone', 'all members', 'all the users', 'the whole team' in a remove command (every member but the PM)."""
+    words = normalize(name).split()
+    return bool(words) and all(w in EVERYONE_WORDS for w in words) and any(
+        w in {"everyone", "everybody", "all", "whole", "entire"} for w in words)
+
+
+_POLITE = (r"(?:(?:please|pls|plz|kindly|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|"
+           r"i\s+need\s+you\s+to|i\s+would\s+like\s+you\s+to|you\s+can|go\s+ahead\s+and|just|now|also|ok|okay)\s+)*")
+_PROJECT_VERB = re.compile(
+    r"^\s*" + _POLITE + r"(?P<verb>permanently\s+delete|delete|deactivate|inactivate|in-activate|archive|"
+    r"reactivate|re-activate|activate|restore|remove|drop)\s+(?P<rest>.*)$", re.IGNORECASE | re.DOTALL)
+_PROJECT_STATE = re.compile(
+    r"^\s*" + _POLITE + r"(?:make|mark|set|turn|change)\s+(?P<rest>.+?)\s+(?:as\s+|to\s+)?"
+    r"(?P<state>inactive|in-active|in\s+active|active)\s*[.!?]*\s*$", re.IGNORECASE | re.DOTALL)
+PROJECT_ACTIONS = {"permanently delete": "delete", "delete": "delete", "remove": "delete", "drop": "delete",
+                   "deactivate": "deactivate", "inactivate": "deactivate", "in-activate": "deactivate",
+                   "archive": "deactivate", "reactivate": "activate", "re-activate": "activate",
+                   "activate": "activate", "restore": "activate"}
+
+
+def _project_targets(rest: str) -> List[str]:
+    """'projects A, B and C' / 'the following projects:\nA\nB' -> ['A', 'B and C'] (', ' / ';' / lines; ' and '
+    is split later only when every part is a project, as names may contain 'and')."""
+    rest = re.sub(r"^(?:the\s+)?(?:following\s+)?(?:projects?\b\s*(?:named|called)?\s*:?)", "", rest.strip(),
+                  flags=re.I)
+    rest = re.sub(r"\s+projects?\s*[.!?]*\s*$", "", rest, flags=re.I)
+    out = []
+    for part in re.split(r"[\r\n;,]+", rest):
+        part = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", part).strip(" .!?\t\"'")
+        if part:
+            out.append(part)
+    return out
+
+
+def project_action_intent(text: str) -> Optional[Tuple[str, List[str]]]:
+    """A PM changing whole projects: 'delete projects A, B', 'deactivate A', 'make A and B inactive', 'archive the
+    above listed projects', 'reactivate A' -> (delete | deactivate | activate, [targets as written]).
+    None when it is not one; 'remove Mayur from A' (people) is never one."""
+    clean = re.sub(r"<br\s*/?>|</p>|</div>|</li>", "\n", text or "", flags=re.I)
+    clean = re.sub(r"<[^>]+>", " ", clean).strip()
+    if not clean or re.search(r"\s(?:from|off)\s", clean, re.I):
+        return None
+    m = _PROJECT_STATE.match(clean)
+    if m:
+        state = re.sub(r"\s+", "", m.group("state").lower()).replace("-", "")
+        targets = _project_targets(m.group("rest"))
+        return ("activate" if state == "active" else "deactivate", targets) if targets else None
+    m = _PROJECT_VERB.match(clean)
+    if not m:
+        return None
+    verb = re.sub(r"\s+", " ", m.group("verb").lower())
+    rest = m.group("rest")
+    # "remove / drop / restore ..." are about projects only when the word "project" follows
+    if verb in ("remove", "drop", "restore") and not re.match(r"^(?:the\s+)?(?:following\s+)?projects?\b", rest, re.I):
+        return None
+    if verb in ("delete", "permanently delete") and re.match(r"^(?:the\s+)?(?:draft|form|message|it|this)\b", rest, re.I):
+        return None
+    targets = _project_targets(rest)
+    return (PROJECT_ACTIONS[verb], targets) if targets else None
+
+
 def is_cancel(text: str) -> bool:
     return normalize(text) in CANCEL_WORDS
 

@@ -748,7 +748,9 @@ Development has 7 h") and offer to include them.
 If a lookup returns an error (unknown or ambiguous name, not their project), tell the asker in one line what to
 change, e.g. which full names match. If a question is not about TaskSprint data, answer briefly.
 Changes to TaskSprint are fixed commands, not lookups: "remove <person> from <project>" (or "remove all inactive
-from <project>"), "new project <name>", and "add" on a request the agent sent. To send plan reminders the asker writes "remind" and the names (or "remind
+from <project>", "remove everyone from A, B"), "delete projects A, B" (only projects with no tasks or hours can be
+deleted; the others are made inactive), "make A inactive" / "make A active", "new project <name>", and "add" on a
+request the agent sent. To send plan reminders the asker writes "remind" and the names (or "remind
 everyone who hasn't posted"); after adding someone to a project or task they write "done". Their own day plan:
 lines of "Project - Task - Hours" (e.g. "LST AI Agent - Development - 3h"), then "yes" to save it; "my tasks" lists
 their projects and tasks.
