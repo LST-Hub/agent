@@ -426,7 +426,8 @@ class OpenAIWriter:
     def __init__(self, api_key: str, project_model: str, narrative_model: str, client=None):
         if client is None:
             from openai import OpenAI
-            client = OpenAI(api_key=api_key)
+            from services.observability import tracked
+            client = tracked(OpenAI(api_key=api_key), "management_report")
         self.client, self.project_model, self.narrative_model = client, project_model, narrative_model
 
     def _json(self, model, system, user, name, schema):

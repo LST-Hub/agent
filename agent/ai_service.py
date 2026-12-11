@@ -18,7 +18,8 @@ class AIAgent:
     def __init__(self):
         self.api_key = settings.ai.api_key
         self.enabled = bool(self.api_key)
-        self.client = OpenAI(api_key=self.api_key) if self.enabled else None
+        from services.observability import tracked
+        self.client = tracked(OpenAI(api_key=self.api_key), "weekly_summary") if self.enabled else None
 
     def generate_weekly_summary(self, metrics_text: str) -> str:
         """

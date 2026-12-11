@@ -159,7 +159,8 @@ class OpenAIIntentClassifier:
             if not api_key:
                 raise ValueError("OPENAI_API_KEY must be set to read chat messages")
             from openai import OpenAI
-            client = OpenAI(api_key=api_key)
+            from services.observability import tracked
+            client = tracked(OpenAI(api_key=api_key), "intent")
         self.client, self.model = client, model
 
     def classify(self, text: str, context: Sequence = (), role: str = "employee", today: Optional[date] = None) -> Intent:

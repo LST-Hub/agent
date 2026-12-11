@@ -66,13 +66,17 @@ class Worker:
 
     def _loop(self):
         from services import audit
+        from services.observability import FailureCounter
         audit.set_actor("agent:teams-bot")
+        failures = FailureCounter("service:bot", "The LST Ops Teams app keeps failing", limit=3)
         while True:
             kind, email = self.jobs.get()
             try:
                 self.handle(kind, email)
-            except Exception:
+                failures.ok()
+            except Exception as exc:
                 logger.exception(f"Teams app: {kind} for {email} failed")
+                failures.failed(exc)
 
     def drain(self):
         """Handle every queued job now (tests)."""

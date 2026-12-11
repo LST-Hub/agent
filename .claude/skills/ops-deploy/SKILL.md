@@ -84,10 +84,14 @@ Check it with `docker logs --tail 50 <name>`, then remove it with `docker rm -f 
 # IST Mon 10:45 PMs: timesheets waiting for approval; IST 19:00 people: entries without descriptions
 15 5 * * 1     cd /opt/agent && /usr/bin/docker compose run --rm agent approval-reminders    >> /var/log/agent.log 2>&1
 30 13 * * 1-5  cd /opt/agent && /usr/bin/docker compose run --rm agent description-reminders >> /var/log/agent.log 2>&1
+# Observability: hourly (weekdays, 04-15 UTC) missed-job check; Mon 09:45 IST weekly ops summary (to OPS_ALERT_TO)
+10 4-15 * * 1-5 cd /opt/agent && /usr/bin/docker compose run --rm agent ops-status --check >> /var/log/agent.log 2>&1
+15 4 * * 1     cd /opt/agent && /usr/bin/docker compose run --rm agent ops-status --send  >> /var/log/agent.log 2>&1
 # IST 02:00 agent-db backup
 30 20 * * *    cd /opt/agent && /usr/bin/docker compose exec -T agent-db pg_dump -U ops_agent ops_agent | gzip > /opt/agent/backups/agent-db-$(date +\%F).sql.gz
 ```
 - `teams-plan-check` also reads and saves the Teams plans, so it runs before daily-ops and forecast.
+- A new cron job must also be added to `SCHEDULE` in `services/observability.py`, or a missed run is not noticed.
 - Chat plans (1:1 chats with the agent) are not in cron: the `chat` service checks every 10 s in office hours.
   Start / update: `docker compose -f docker-compose.yml -f docker-compose.chat.yml up -d --build chat`
   (after a `.env` change add `--force-recreate`). Logs: `... logs --tail 100 chat`.

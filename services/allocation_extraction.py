@@ -166,7 +166,8 @@ class OpenAIAllocationExtractor:
             if not api_key:
                 raise ValueError("OPENAI_API_KEY must be set to extract allocations")
             from openai import OpenAI
-            client = OpenAI(api_key=api_key)
+            from services.observability import tracked
+            client = tracked(OpenAI(api_key=api_key), "plan_extraction")
         self.client = client
         self.model = model
 

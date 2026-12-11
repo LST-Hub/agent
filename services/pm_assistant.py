@@ -884,7 +884,8 @@ class OpenAIPmAssistant:
             if not api_key:
                 raise ValueError("OPENAI_API_KEY must be set to answer PM questions")
             from openai import OpenAI
-            client = OpenAI(api_key=api_key)
+            from services.observability import tracked
+            client = tracked(OpenAI(api_key=api_key), "pm_assistant")
         self.client, self.model = client, model
 
     def answer(self, question: str, context: Sequence, data: PmData) -> str:

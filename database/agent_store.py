@@ -12,7 +12,7 @@ migrations once the schema starts changing.
 """
 
 from datetime import datetime, timezone
-from sqlalchemy import Column, Date, DateTime, Integer, String, Text, Boolean, create_engine
+from sqlalchemy import Column, Date, DateTime, Float, Integer, String, Text, Boolean, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 from config.settings import settings
 
@@ -218,6 +218,48 @@ class ChatPendingChange(Base):
     status = Column(String(16), nullable=False)                 # pending, done, cancelled, failed
     created_at = Column(DateTime, nullable=False, default=_utcnow)
     decided_at = Column(DateTime)
+
+
+class AiUsage(Base):
+    """One OpenAI call: feature, model, tokens, estimated cost, time (services/observability.py)."""
+    __tablename__ = "ai_usage"
+
+    id = Column(Integer, primary_key=True)
+    at = Column(DateTime, nullable=False, default=_utcnow, index=True)
+    feature = Column(String(64), nullable=False, index=True)    # pm_assistant, chat_reply, intent, ...
+    model = Column(String(64), nullable=False, default="")
+    actor = Column(String(255), nullable=False, default="agent")
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    cached_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    cost_usd = Column(Float)                                    # estimate; None for an unknown model
+    ms = Column(Integer, nullable=False, default=0)
+    ok = Column(Boolean, nullable=False, default=True)
+    error = Column(Text)
+
+
+class JobRun(Base):
+    """One `main.py <command>` run (services/observability.py)."""
+    __tablename__ = "job_runs"
+
+    id = Column(Integer, primary_key=True)
+    command = Column(String(64), nullable=False, index=True)
+    args = Column(String(255))
+    started_at = Column(DateTime, nullable=False, default=_utcnow, index=True)
+    seconds = Column(Float, nullable=False, default=0)
+    ok = Column(Boolean, nullable=False, default=True)
+    error = Column(Text)
+    host = Column(String(64))
+
+
+class OpsAlert(Base):
+    """When an alert was last sent, per problem, so one problem sends one message."""
+    __tablename__ = "ops_alerts"
+
+    id = Column(Integer, primary_key=True)
+    key = Column(String(128), nullable=False, unique=True, index=True)
+    last_at = Column(DateTime, nullable=False, default=_utcnow)
+    count = Column(Integer, nullable=False, default=1)          # times seen since the last message
 
 
 class AuditLog(Base):

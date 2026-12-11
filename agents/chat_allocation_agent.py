@@ -267,8 +267,12 @@ class ChatAllocationAgent:
             for email, user in people:
                 try:
                     results.append(self._handle_person(store, teams, email, user))
-                except Exception:    # one person's problem must not stop the others
+                except Exception as exc:    # one person's problem must not stop the others
                     logger.exception(f"chat-allocations failed for {email}")
+                    if not self.dry_run:
+                        from services.observability import alert
+                        alert(f"chat-person:{email}", f"The Agent chat could not answer {email}",
+                              f"{type(exc).__name__}: {exc}")
                     if hasattr(store, "rollback"):
                         store.rollback()
             return [r for r in results if r]
@@ -2353,6 +2357,8 @@ def watch(interval: int = None, sleep=time.sleep, now=office_now, rounds: Option
     teams = client = None
     logins_at = 0.0
     done = 0
+    from services.observability import FailureCounter
+    failures = FailureCounter("service:chat", "The Agent chat service keeps failing", limit=6)
     while rounds is None or done < rounds:
         done += 1
         if not in_office_hours(now()):
@@ -2371,9 +2377,11 @@ def watch(interval: int = None, sleep=time.sleep, now=office_now, rounds: Option
             agent = ChatAllocationAgent(teams=teams, client=client)
             agent.run()
             client = agent._client          # keep the TaskSprint login between rounds
-        except Exception:
+            failures.ok()
+        except Exception as exc:
             logger.exception("chat-allocations round failed; trying again next round")
             teams = client = None
+            failures.failed(exc)
         sleep(interval)
 
 

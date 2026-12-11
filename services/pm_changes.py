@@ -385,7 +385,8 @@ class OpenAIProjectExtractor:
             if not api_key:
                 raise ValueError("OPENAI_API_KEY must be set to read chat messages")
             from openai import OpenAI
-            client = OpenAI(api_key=api_key)
+            from services.observability import tracked
+            client = tracked(OpenAI(api_key=api_key), "new_project")
         self.client, self.model = client, model
 
     def extract(self, text: str, draft: Dict, today: date) -> Dict:

@@ -188,7 +188,8 @@ class OpenAISummariser:
     def __init__(self, api_key: str, model: str, client=None):
         if client is None:
             from openai import OpenAI
-            client = OpenAI(api_key=api_key)
+            from services.observability import tracked
+            client = tracked(OpenAI(api_key=api_key), "weekly_status")
         self.client, self.model = client, model
 
     def __call__(self, project: str, entries: Sequence[Dict]) -> Optional[Dict]:

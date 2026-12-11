@@ -227,7 +227,8 @@ class OpenAITimesheetExtractor:
             if not api_key:
                 raise ValueError("OPENAI_API_KEY must be set to read chat messages")
             from openai import OpenAI
-            client = OpenAI(api_key=api_key)
+            from services.observability import tracked
+            client = tracked(OpenAI(api_key=api_key), "timesheet_reading")
         self.client, self.model = client, model
 
     def extract(self, text: str, lines: Sequence[Line], context=()) -> Dict:

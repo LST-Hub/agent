@@ -170,8 +170,9 @@ def main():
         sys.exit(1)
 
     command = sys.argv[1].lower()
-    from services import audit
+    from services import audit, observability
     audit.set_actor(f"agent:{command}")
+    run = observability.start_job(command, " ".join(sys.argv[2:]))
 
     try:
         if command == "daily":
@@ -292,6 +293,17 @@ def main():
             tasksprint_check(int(sys.argv[sys.argv.index("--user") + 1]) if "--user" in sys.argv else None)
         elif command == "audit":
             print_audit(days=int(arg_value("--days") or 7), who=arg_value("--who"), action=arg_value("--action"))
+        elif command == "ops-status":
+            days = int(arg_value("--days") or 7)
+            if "--check" in sys.argv:
+                missed = observability.check()
+                print(f"{len(missed)} missed scheduled job(s): " + ", ".join(m["command"] for m in missed)
+                      if missed else "No missed scheduled jobs.")
+            elif "--send" in sys.argv:
+                if not observability.send_status(days):
+                    raise RuntimeError("Ops summary not sent (OPS_ALERT_TO empty or email failed)")
+            else:
+                print(observability.status_text(observability.collect(days)))
         elif command == "monday-summary":
             logger.info("Running Monday Summary Orchestrator...")
             run_monday_summary()
@@ -299,11 +311,15 @@ def main():
             print_tree(".")
         else:
             print(f"Unknown command: {command}")
-            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, chat-timesheets, tasksprint-check, audit, weekly-status, management-report, monday-summary, tree")
+            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, chat-timesheets, tasksprint-check, audit, weekly-status, management-report, ops-status, monday-summary, tree")
             sys.exit(1)
     except Exception as e:
         logger.error(f"Error executing {command} agent: {e}", exc_info=True)
+        if command != "ops-status":
+            observability.end_job(run, e)
         sys.exit(1)
+    if command != "ops-status":
+        observability.end_job(run)
 
 if __name__ == "__main__":
     main()
