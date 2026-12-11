@@ -46,6 +46,7 @@ from services.chat_allocations import (
     not_found_html, suggest,
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
+from services.management_report import is_report_request as mr_is_report_request
 from services import chat_timesheets as cts
 from services import teams_cards
 from services import pm_commands as pmc
@@ -393,6 +394,10 @@ class ChatAllocationAgent:
             if pc_is_undo(m.text) and user.id in set(settings.get_chat_change_pm_ids()):
                 flush()
                 parts.append(self._pm_undo(store, user, m))
+                continue
+            if mr_is_report_request(m.text) and self._may_see_report(user, email):
+                flush()
+                parts.append(self._management_report(store, user, m))
                 continue
             self._text, self._earlier, self._person_name = m.text, before(m), m.sender
             intent = (Intent("my_tasks") if kind == "my_tasks"
@@ -2296,6 +2301,33 @@ class ChatAllocationAgent:
         if self._client is None:
             self._client = tasksprint_client()
         return self._client
+
+    @staticmethod
+    def _may_see_report(user, email: str) -> bool:
+        """Management (CHAT_MANAGER_IDS) and the people the management report goes to (MANAGEMENT_REPORT_TO)."""
+        to = {e.lower() for e in settings.get_management_report_to()}
+        return user.id in set(settings.get_chat_manager_ids()) or (email or "").lower() in to
+
+    def _management_report(self, store, user, message) -> str:
+        """'management report': the latest sent report; in the app as its cards, else a short text."""
+        from database.agent_store import ManagementReportCards
+        row = store.query(ManagementReportCards).order_by(ManagementReportCards.week_start.desc()).first()
+        if row is None:
+            part = ("<p>No management report has been sent yet. It is made on Mondays at 09:30 IST for the "
+                    "previous week.</p>")
+        else:
+            data = json.loads(row.data or "{}")
+            part = data.get("text") or "<p>Weekly Management Intelligence Report.</p>"
+            if getattr(self, "_cards_ok", False) and data.get("cards"):
+                for card, _fallback in data["cards"]:
+                    self._card(part, card)
+            else:
+                part += "<p><i>Open the LST Ops app in Teams for the full report, or see the Monday email.</i></p>"
+        self._mark(store, [message], user.id, "mgmt_report", part)
+        from services import audit
+        audit.record("management_report", target=user.name, params={"week": str(row.week_start) if row else None},
+                     result="shown" if row else "none yet")
+        return part
 
     def _mark(self, store, messages, user_id: int, status: str, reply: str):
         """Remember that these messages are handled (never in a dry run)."""

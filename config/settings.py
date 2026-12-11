@@ -164,6 +164,8 @@ class AppSettings:
 
     # who gets the Weekly Management Intelligence Report (empty = PM_EMAIL)
     management_report_to: str = field(default_factory=lambda: os.getenv("MANAGEMENT_REPORT_TO", ""))
+    # email (default), teams (the LST Ops app; email for people who have not installed it) or both
+    management_report_via: str = field(default_factory=lambda: (os.getenv("MANAGEMENT_REPORT_VIA") or "email").strip().lower())
 
     def get_management_report_to(self) -> List[str]:
         emails = [e.strip() for e in self.management_report_to.split(",") if e.strip()]

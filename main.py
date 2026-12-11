@@ -286,7 +286,7 @@ def main():
             from agents.management_report_agent import ManagementReportAgent
             start = _date.fromisoformat(arg_value("--week-start")) if arg_value("--week-start") else None
             ManagementReportAgent(dry_run="--dry-run" in sys.argv, week_start=start,
-                                  email_to=arg_value("--email-to")).run()
+                                  email_to=arg_value("--email-to"), dm_to=arg_value("--dm-to")).run()
         elif command == "tasksprint-check":
             from agents.chat_allocation_agent import tasksprint_check
             tasksprint_check(int(sys.argv[sys.argv.index("--user") + 1]) if "--user" in sys.argv else None)

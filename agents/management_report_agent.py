@@ -1,11 +1,14 @@
 """
-management-report: the Weekly Management Intelligence Report, emailed to MANAGEMENT_REPORT_TO (default PM_EMAIL).
+management-report: the Weekly Management Intelligence Report for MANAGEMENT_REPORT_TO (default PM_EMAIL), by
+email or as cards in the LST Ops Teams app (MANAGEMENT_REPORT_VIA = email | teams | both; with teams, people who
+have not installed the app get the email).
 
-  python main.py management-report [--dry-run] [--week-start YYYY-MM-DD] [--email-to EMAIL]
+  python main.py management-report [--dry-run] [--week-start YYYY-MM-DD] [--email-to EMAIL] [--dm-to EMAIL]
 
-Mondays it reports the previous Monday-Friday (from Friday on: the current week). --dry-run writes the HTML to ./out
-(REPORT_DIR) and sends nothing; --email-to sends only to that address (a test) and does not save the week's
-snapshot. Reads TaskSprint only; the snapshot of a sent report is kept in agent-db (management_report_snapshots)
+Mondays it reports the previous Monday-Friday (from Friday on: the current week). --dry-run writes the HTML (and the
+Teams cards as JSON) to ./out (REPORT_DIR) and sends nothing; --email-to emails only that address and --dm-to sends
+the cards only to that person in the app (tests): neither saves the week's snapshot. A sent report's cards are kept
+in agent-db (management_report_cards) so management can send "management report" in the Agent chat. Reads TaskSprint only; the snapshot of a sent report is kept in agent-db (management_report_snapshots)
 so next week's "previous week" column matches it. See services/management_report.py for the rules.
 """
 
@@ -32,9 +35,9 @@ SYSTEM_ACCOUNTS = {114, 115, 116}         # Operations Agent, LST Operations Man
 
 class ManagementReportAgent:
     def __init__(self, dry_run: bool = False, week_start: Optional[date] = None, email_to: Optional[str] = None,
-                 writer=None, load=None, store=None, send=None):
-        self.dry_run, self.week_start, self.email_to = dry_run, week_start, email_to
-        self._writer, self._load, self._store, self._send = writer, load, store, send
+                 writer=None, load=None, store=None, send=None, dm_to: Optional[str] = None, teams=None):
+        self.dry_run, self.week_start, self.email_to, self.dm_to = dry_run, week_start, email_to, dm_to
+        self._writer, self._load, self._store, self._send, self._teams = writer, load, store, send, teams
 
     # ------------------------------------------------------------ data
 
@@ -95,6 +98,44 @@ class ManagementReportAgent:
         except Exception as exc:
             logger.warning(f"Management report snapshot not saved: {exc}")
 
+    def save_cards(self, report, cards) -> None:
+        """Keep the cards so management can ask for the report in the Agent chat."""
+        try:
+            from database.agent_store import ManagementReportCards
+            store = self._store_session()
+            data = json.dumps({"cards": [[c, f] for c, f in cards], "text": mr.text_summary_html(report)},
+                              ensure_ascii=False)
+            row = store.query(ManagementReportCards).filter_by(week_start=report.monday).first()
+            if row is None:
+                store.add(ManagementReportCards(week_start=report.monday, data=data))
+            else:
+                row.data = data
+            store.commit()
+        except Exception as exc:
+            logger.warning(f"Management report cards not saved: {exc}")
+
+    def teams(self):
+        """The LST Ops app's sender, or None when the app is not set up."""
+        if self._teams is None:
+            from services.teams_bot import BotSender, bot_configured
+            self._teams = BotSender(self._store_session()) if bot_configured() else False
+        return self._teams or None
+
+    def send_teams(self, recipients: List[str], cards) -> List[str]:
+        """The cards to each person who installed the app; returns who could not get them."""
+        app, missed = self.teams(), []
+        for email in recipients:
+            if app is None or not app.has(email):
+                missed.append(email)
+                continue
+            for card, fallback in cards:
+                sent = app.send_card(email, card, fallback)
+                if not sent.ok:
+                    logger.error(f"Management report card to {email} not sent: {sent.error}")
+                    missed.append(email)
+                    break
+        return missed
+
     def writer(self):
         if self._writer is None and settings.ai.api_key:
             self._writer = mr.OpenAIWriter(settings.ai.api_key, settings.ai.extraction_model,
@@ -140,20 +181,40 @@ class ManagementReportAgent:
         span = f"{report.monday:%d %b} - {report.friday:%d %b %Y}"
         subject = f"Weekly Management Intelligence Report ({span})"
         body = mr.render_html(report)
+        cards = mr.teams_cards(report)
         if self.dry_run:
             path = report_path(f"management_report_{report.monday.isoformat()}.html")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"<html><head><meta charset='utf-8'><title>{subject}</title></head><body>{body}</body></html>")
+            with open(path[:-5] + "_cards.json", "w", encoding="utf-8") as f:
+                json.dump([c for c, _ in cards], f, ensure_ascii=False, indent=1)
             logger.info(f"Dry run: management report for {span} written to {path} "
                         f"({len(report.projects)} projects, {len(report.people)} people, AI: {report.ai_used}).")
             return path
+        if self.dm_to:                            # a test in the app: nothing saved, no email
+            if self.send_teams([self.dm_to], cards):
+                raise RuntimeError(f"{self.dm_to} has not installed the LST Ops app (or the card was refused)")
+            logger.info(f"Management report for {span} sent to {self.dm_to} in Teams (test).")
+            return {"teams": [self.dm_to], "email": []}
         to = [self.email_to] if self.email_to else settings.get_management_report_to()
         if not to:
             raise ValueError("MANAGEMENT_REPORT_TO (or PM_EMAIL) is not set")
-        send = self._send or (lambda **kw: EmailService().send_alert(**kw))
-        if not send(to_email=to, subject=subject, body=body, is_html=True):
-            raise RuntimeError("Failed to send the management report")
+        via = "email" if self.email_to else settings.management_report_via
+        email_to, in_teams = list(to), []
+        if via in ("teams", "both"):
+            missed = self.send_teams(to, cards)
+            in_teams = [e for e in to if e not in missed]
+            if via == "teams":
+                email_to = missed
+                if missed:
+                    logger.info(f"Not in the LST Ops app, so by email: {', '.join(missed)}")
+        if email_to:
+            send = self._send or (lambda **kw: EmailService().send_alert(**kw))
+            if not send(to_email=email_to, subject=subject, body=body, is_html=True):
+                raise RuntimeError("Failed to send the management report")
         if not self.email_to:                     # a test send does not become "what was reported"
             self.save_snapshot(report)
-        logger.info(f"Management report for {span} sent to {', '.join(to)}.")
-        return to
+            self.save_cards(report, cards)
+        logger.info(f"Management report for {span} sent: Teams {', '.join(in_teams) or '-'}; "
+                    f"email {', '.join(email_to) or '-'}.")
+        return email_to if via == "email" else {"teams": in_teams, "email": email_to}

@@ -670,3 +670,185 @@ def render_html(r: Report) -> str:
 
 def snapshot_json(r: Report) -> str:
     return json.dumps(r.snapshot, sort_keys=True)
+
+
+# ------------------------------------------------------------------ Teams: the report as Adaptive Cards
+
+CARD_LIMIT = 26000                 # bytes of card JSON; Teams refuses a message over ~28 KB
+REPORT_WORDS = ("management report", "intelligence report", "mgmt report", "management weekly report",
+                "weekly management")
+
+
+def is_report_request(text: str) -> bool:
+    """'management report', 'send me the weekly management report', 'show the intelligence report'."""
+    key = " ".join((text or "").lower().replace("-", " ").split())
+    return 0 < len(key) <= 80 and any(w in key for w in REPORT_WORDS)
+
+
+def _cards_for(r: Report, rows: int, cell: int, cap: int) -> List[tuple]:
+    from services import teams_cards as tc
+    n, s, p = r.narrative or {}, r.snapshot, r.previous
+    health = overall_health(r)
+    span = f"{r.monday:%d %b} – {r.friday:%d %b %Y}"
+
+    def t(v) -> str:
+        return _short(str(v if v not in (None, "") else "–"), cell)
+
+    def more(total):
+        return [tc.text(f"… and {total - cap} more", isSubtle=True, size="Small")] if total > cap else []
+
+    def folded(header, data, key, numeric=()):
+        total, data = len(data), [[t(c) for c in row] for row in data[:cap]]
+        first = [tc.table(header, data[:rows], numeric)]
+        rest = [tc.table(header, data[rows:], numeric)] + more(total) if len(data) > rows else []
+        return tc._folded(first, rest, min(total, cap), key)
+
+    def bullets(items, key, empty=""):
+        items = [i for i in items if i]
+        if not items:
+            return [tc.text(empty, isSubtle=True)] if empty else []
+        lines = [tc.text("• " + _short(i, cell * 2)) for i in items[:cap]]
+        if len(lines) <= rows:
+            return lines
+        return tc._folded(lines[:rows], lines[rows:] + more(len(items)), len(lines), key)
+
+    def head(title):
+        return tc.text(title, weight="Bolder", size="Medium", separator=True, spacing="Medium")
+
+    def ai(text_):
+        return [tc.text("AI: " + _short(text_, cell * 3), isSubtle=True, size="Small")] if text_ else []
+
+    title = [tc.text("LST CONSULTANCY", size="Small", isSubtle=True, spacing="None"),
+             tc.text("Weekly Management Intelligence Report", weight="Bolder", size="Large", spacing="None")]
+
+    # 1: summary, attention, snapshot, trend
+    body = title + [
+        tc.text(f"Reporting period: {span}", spacing="None"),
+        tc.text(f"Overall portfolio health: {HEALTH_ICON[health]} **{health}**", size="Medium"),
+        head("1. Executive summary"), tc.text(n.get("executive_summary") or "–")]
+    if n.get("highlights"):
+        body += [tc.text("Key highlights", weight="Bolder")] + bullets(n["highlights"], "hl")
+    if n.get("concerns"):
+        body += [tc.text("Key concerns", weight="Bolder")] + bullets(n["concerns"], "cn")
+    body.append(head("2. Management attention required"))
+    att = n.get("attention") or []
+    body += (folded(["Priority", "Project", "Action", "Owner", "Target"],
+                    [[PRIORITY_ICON.get((a.get("priority") or "").lower(), a.get("priority")), a.get("project"),
+                      a.get("action"), a.get("owner"), a.get("target")] for a in att], "att")
+             if att else [tc.text("No critical management intervention required this week.")])
+    metrics = [("Active projects", "active_projects"), ("On track", "on_track"), ("Watch", "watch"),
+               ("At risk", "at_risk"), ("On hold", "on_hold"), ("Completed", "completed"),
+               ("Hours booked", "hours_booked"), ("Billable hours", "billable_hours"),
+               ("Approved billable", "approved_billable_hours"), ("Idle hours", "idle_hours")]
+    body += [head("3. Weekly snapshot"),
+             tc.table(["Metric", "This week", "Previous", "Change"],
+                      [[label, fmt(s.get(k)), fmt(p.get(k)), change(s.get(k), p.get(k))] for label, k in metrics],
+                      numeric=(1, 2, 3)),
+             tc.text("Hours booked, last 4 weeks", weight="Bolder"),
+             {"type": "FactSet", "facts": [{"title": str(label), "value": f"{fmt(h)} h"} for label, h in r.trend]}]
+    body += ai(n.get("hours_observation"))
+    cards = [(tc.card(body, version=tc.TABLE_VERSION),
+              f"<p>Weekly Management Intelligence Report ({span}): portfolio health {health}.</p>")]
+
+    # 2: projects, developments, client dependencies
+    body = title + [tc.text(span, spacing="None"), head("4. Project-wise performance")]
+    body += folded(["Project", "PM", "Status", "Hours", "vs last week", "Budget"],
+                   [[l.name, l.pm, f"{STATUS_ICON.get(l.status, '')} {l.status}", fmt(l.hours),
+                     f"{l.trend} from {fmt(l.prev_hours)}", f"{l.budget_pct}%" if l.budget_pct is not None else "–"]
+                    for l in r.projects], "proj", numeric=(3, 5))
+    reasons = [f"{l.name}: {l.reason}" for l in r.projects if l.reason and l.status in ("At Risk", "Watch", "On Hold")]
+    if reasons:
+        body += [tc.text("Why", weight="Bolder")] + bullets(reasons, "why")
+    updates = [f"{l.name}: {l.update}" for l in r.projects if l.update]
+    if updates:
+        body += [tc.text("Key updates (AI, from descriptions)", weight="Bolder")] + bullets(updates, "upd")
+    devs = n.get("developments") or []
+    if devs:
+        body.append(tc.text("Significant developments", weight="Bolder"))
+        for i, d in enumerate(devs[:rows]):
+            facts = [(k, d.get(f)) for k, f in (("Completed", "completed"), ("Pending", "pending"),
+                                                 ("Blockers", "blockers"), ("Next milestone", "next_milestone"),
+                                                 ("AI assessment", "assessment")) if d.get(f)]
+            body += [tc.text(str(d.get("project") or ""), weight="Bolder", spacing="Small"),
+                     {"type": "FactSet", "facts": [{"title": k, "value": _short(str(v), cell * 2)} for k, v in facts]}]
+    body.append(head("5. Client dependencies"))
+    deps = n.get("client_dependencies") or []
+    body += (folded(["Project", "Pending item", "Since", "Impact", "Next action"],
+                    [[d.get("project"), d.get("item"), d.get("since"), d.get("impact"), d.get("next_action")]
+                     for d in deps], "dep")
+             if deps else [tc.text("No client dependencies were found in this week's timesheet descriptions.")])
+    body += ai(n.get("client_observation"))
+    cards.append((tc.card(body, version=tc.TABLE_VERSION),
+                  f"<p>Management report ({span}): {len(r.projects)} projects.</p>"))
+
+    # 3: people
+    body = title + [tc.text(span, spacing="None"), head("6. Resource utilisation"),
+                    tc.text("Utilisation = hours booked without idle / available hours", isSubtle=True, size="Small")]
+    body += folded(["Employee", "Available", "Booked", "Idle", "Utilisation"],
+                   [[x.name, fmt(x.available), fmt(x.booked), fmt(x.idle),
+                     f"{x.utilisation}%" if x.utilisation is not None else "–"] for x in r.people],
+                   "ppl", numeric=(1, 2, 3, 4))
+    obs = [f"{x.name}: {x.observation}" for x in r.people if x.observation]
+    if obs:
+        body += [tc.text("Observations", weight="Bolder")] + bullets(obs, "obs")
+    if n.get("utilisation_observations"):
+        body += [tc.text("AI observations", weight="Bolder")] + bullets(n["utilisation_observations"], "aiobs")
+    cards.append((tc.card(body, version=tc.TABLE_VERSION),
+                  f"<p>Management report ({span}): utilisation of {len(r.people)} people.</p>"))
+
+    # 4: milestones, recommendations, priorities, exceptions, assessment
+    body = title + [tc.text(span, spacing="None"), head("7. Milestones, next 7 days")]
+    body += (folded(["Project", "Deliverable", "Responsible", "Due", "Status"],
+                    [[m.project, m.item, m.owner, f"{m.due:%a %d %b}", m.status] for m in r.milestones], "ms")
+             if r.milestones else [tc.text("No task or project end dates fall in the next 7 days.")])
+    body += ai(n.get("milestone_risks"))
+    body += [head("8. Recommendations")] + bullets(
+        [f"{x.get('action')} – {x.get('reason')}" for x in n.get("recommendations") or []], "rec",
+        "No recommendations this week.")
+    pr = n.get("priorities") or []
+    body.append(head("9. Priorities for next week"))
+    body += (folded(["#", "Expected outcome", "Responsible"],
+                    [[i + 1, x.get("outcome"), x.get("owner")] for i, x in enumerate(pr)], "pri")
+             if pr else [tc.text("No priorities drafted.", isSubtle=True)])
+    body += [head("10. Reporting exceptions")] + bullets(r.exceptions, "exc",
+                                                         "No significant reporting exceptions identified.")
+    if n.get("overall_assessment"):
+        body += [head("Overall assessment"), tc.text(n["overall_assessment"])]
+    body.append(tc.text("Numbers, statuses and exceptions follow fixed rules from TaskSprint (read-only); the "
+                        "summary, attention list, developments, dependencies, recommendations and priorities are "
+                        "written by AI from that data" + ("" if r.ai_used else " (AI was not available this time)")
+                        + ".", isSubtle=True, size="Small", separator=True))
+    cards.append((tc.card(body, version=tc.TABLE_VERSION),
+                  f"<p>Management report ({span}): milestones, recommendations and exceptions.</p>"))
+    return cards
+
+
+def teams_cards(r: Report) -> List[tuple]:
+    """The report as four Adaptive Cards (summary; projects; people; next week), each (card, fallback_html).
+    Long tables show 10 rows and fold the rest behind "Show all"; a card that would be too big for Teams is made
+    again with fewer rows and shorter cells (the email always has everything)."""
+    for rows, cell, cap in ((10, 160, 80), (10, 110, 50), (8, 80, 30), (6, 60, 20), (5, 50, 12)):
+        cards = _cards_for(r, rows, cell, cap)
+        if all(len(json.dumps(c, ensure_ascii=False).encode("utf-8")) <= CARD_LIMIT for c, _ in cards):
+            return cards
+    return cards
+
+
+def text_summary_html(r: Report) -> str:
+    """A short text version, for a chat that cannot show cards."""
+    s, p = r.snapshot, r.previous
+    health = overall_health(r)
+    span = f"{r.monday:%d %b} – {r.friday:%d %b %Y}"
+    risk = [l.name for l in r.projects if l.status == "At Risk"]
+    lines = [f"<b>Weekly Management Intelligence Report</b> ({_e(span)})",
+             f"Portfolio health: {HEALTH_ICON[health]} {health}",
+             f"Projects: {s['active_projects']} active, {s['on_track']} on track, {s['watch']} watch, "
+             f"{s['at_risk']} at risk, {s['on_hold']} on hold",
+             f"Hours booked: {fmt(s['hours_booked'])} h ({change(s['hours_booked'], p.get('hours_booked'))}), "
+             f"idle {fmt(s['idle_hours'])} h, approved billable {fmt(s['approved_billable_hours'])} h"]
+    if risk:
+        lines.append("At risk: " + _e(", ".join(risk)))
+    summary = (r.narrative or {}).get("executive_summary")
+    if summary:
+        lines.append(_e(summary))
+    return "<p>" + "<br>".join(lines) + "</p>"

@@ -169,6 +169,16 @@ class ManagementReportSnapshot(Base):
     created_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class ManagementReportCards(Base):
+    """The latest management reports as Teams cards, so management can ask for them in the Agent chat."""
+    __tablename__ = "management_report_cards"
+
+    id = Column(Integer, primary_key=True)
+    week_start = Column(Date, nullable=False, unique=True, index=True)
+    data = Column(Text, nullable=False)                         # JSON: {"cards": [[card, fallback], ...], "text": html}
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
 class ChatUserDraft(Base):
     """A new TaskSprint user a PM / manager is filling in from the Agent chat; invited after Create user / yes."""
     __tablename__ = "chat_user_drafts"

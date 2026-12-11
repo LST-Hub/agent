@@ -151,13 +151,15 @@ class AgentTests(unittest.TestCase):
         agent.previous_snapshot = lambda monday: {}
         self.saved = []
         agent.save_snapshot = lambda r: self.saved.append(r.monday)
+        agent.save_cards = lambda r, cards: None
         return agent
 
     def run_on(self, agent, today=date(2026, 12, 7)):
         from agents import management_report_agent as ma
         with mock.patch.object(ma, "get_current_date", lambda: today), \
                 mock.patch.object(ma.settings, "ignore_ids", "64"), \
-                mock.patch.object(ma.settings, "management_report_to", "boss@x.com"):
+                mock.patch.object(ma.settings, "management_report_to", "boss@x.com"), \
+                mock.patch.object(ma.settings, "management_report_via", "email"):
             return agent.run()
 
     def test_monday_sends_last_week_and_saves_snapshot(self):
@@ -183,6 +185,152 @@ class AgentTests(unittest.TestCase):
                 self.assertIn("Weekly Management Intelligence Report", f.read())
         self.assertEqual((self.sent, self.saved), ([], []))
 
+
+def card_text(card) -> str:
+    import json
+    return json.dumps(card, ensure_ascii=False)
+
+
+class TeamsCardTests(unittest.TestCase):
+    def test_four_cards_with_all_sections(self):
+        r = build(summaries={1: {"weekly_report": "Login module and payments."}})
+        r.narrative = {"executive_summary": "Busy week.", "recommendations": [{"action": "Move Poonam",
+                                                                               "reason": "idle"}]}
+        cards = mr.teams_cards(r)
+        self.assertEqual(len(cards), 4)
+        everything = " ".join(card_text(c) for c, _ in cards)
+        for n in range(1, 11):
+            self.assertIn(f"{n}. ", everything)
+        for text in ("Needs Attention", "Busy week.", "Login module and payments.", "Move Poonam – idle", "Protecta"):
+            self.assertIn(text, everything)
+        self.assertTrue(all(fallback.startswith("<p>") for _, fallback in cards))
+
+    def test_big_portfolio_folds_and_fits_teams(self):
+        r = build()
+        r.narrative = mr.fallback_narrative(r)
+        line = r.projects[0]
+        r.projects = [mr.ProjectLine(**{**line.__dict__, "id": i, "name": f"Project {i}", "update": "x" * 400,
+                                        "reason": "y" * 300, "status": "At Risk"}) for i in range(60)]
+        r.people = [mr.PersonLine(f"Person {i}", 40, 38, 2, 0, 90, "z" * 200) for i in range(60)]
+        r.exceptions = [f"Exception {i} " + "e" * 200 for i in range(80)]
+        cards = mr.teams_cards(r)
+        for card, _ in cards:
+            self.assertLessEqual(len(card_text(card).encode("utf-8")), mr.CARD_LIMIT)
+        self.assertIn("Show all", card_text(cards[1][0]))
+        self.assertIn("and 40 more", card_text(cards[1][0]))              # the email still has every row
+
+    def test_report_request_wording(self):
+        for text in ("management report", "send me the weekly management report", "Management-Report please"):
+            self.assertTrue(mr.is_report_request(text), text)
+        for text in ("my tasks", "project report for Protecta", ""):
+            self.assertFalse(mr.is_report_request(text), text)
+
+
+class FakeApp:
+    def __init__(self, installed):
+        self.installed, self.cards = set(installed), []
+
+    def has(self, email):
+        return email in self.installed
+
+    def send_card(self, email, card, fallback):
+        self.cards.append(email)
+        return SimpleNamespace(ok=True, error="")
+
+
+class TeamsDeliveryTests(AgentTests):
+    def run_via(self, agent, via, to="boss@x.com,ceo@x.com"):
+        from agents import management_report_agent as ma
+        with mock.patch.object(ma, "get_current_date", lambda: date(2026, 12, 7)), \
+                mock.patch.object(ma.settings, "ignore_ids", "64"), \
+                mock.patch.object(ma.settings, "management_report_to", to), \
+                mock.patch.object(ma.settings, "management_report_via", via):
+            return agent.run()
+
+    def agent(self, app=None, **kw):
+        agent = super().agent(teams=app or FakeApp([]), **kw)
+        self.cards_saved = []
+        agent.save_cards = lambda r, cards: self.cards_saved.append(len(cards))
+        return agent
+
+    def test_teams_for_app_users_email_for_the_rest(self):
+        app = FakeApp(["boss@x.com"])
+        result = self.run_via(self.agent(app), "teams")
+        self.assertEqual(result, {"teams": ["boss@x.com"], "email": ["ceo@x.com"]})
+        self.assertEqual(app.cards, ["boss@x.com"] * 4)
+        self.assertEqual(self.sent[0]["to_email"], ["ceo@x.com"])
+        self.assertEqual((self.saved, self.cards_saved), ([MON], [4]))
+
+    def test_teams_only_when_everyone_has_the_app(self):
+        app = FakeApp(["boss@x.com", "ceo@x.com"])
+        self.run_via(self.agent(app), "teams")
+        self.assertEqual(self.sent, [])
+
+    def test_both(self):
+        app = FakeApp(["boss@x.com"])
+        result = self.run_via(self.agent(app), "both")
+        self.assertEqual(result["email"], ["boss@x.com", "ceo@x.com"])
+        self.assertEqual(len(app.cards), 4)
+
+    def test_dm_to_is_a_test_in_the_app_only(self):
+        app = FakeApp(["me@x.com"])
+        self.run_via(self.agent(app, dm_to="me@x.com"), "email")
+        self.assertEqual(app.cards, ["me@x.com"] * 4)
+        self.assertEqual((self.sent, self.saved, self.cards_saved), ([], [], []))
+
+    def test_dm_to_without_the_app_fails(self):
+        with self.assertRaises(RuntimeError):
+            self.run_via(self.agent(FakeApp([]), dm_to="me@x.com"), "email")
+
+
+from tests import test_chat_allocations as tca      # noqa: E402
+from tests import test_pm_changes as tpc            # noqa: E402
+
+
+class ChatCommandTests(unittest.TestCase):
+    """'management report' in the Agent chat: management gets the latest saved cards."""
+    c = tpc.ChatFlowTests
+    test_to, ignore_ids, pm_ids, pm_of, change_ids = c.test_to, c.ignore_ids, c.pm_ids, c.pm_of, ""
+    run_agent, msg, setUp = c.run_agent, c.msg, c.setUp
+
+    def ask(self, managers="60", app=True):
+        from agents import chat_allocation_agent as ca
+        from tests.test_teams_cards import CardTeams
+        with mock.patch.object(ca.settings, "chat_manager_ids", managers), \
+                mock.patch.object(ca.settings, "management_report_to", ""):
+            if app:
+                with mock.patch.object(tca, "FakeTeams", CardTeams):
+                    return tpc.ChatFlowTests.say(self, "management report", None)
+            return tpc.ChatFlowTests.say(self, "management report", None)
+
+    def save(self):
+        import json
+        from database.agent_store import ManagementReportCards
+        r = build()
+        r.narrative = mr.fallback_narrative(r)
+        cards = mr.teams_cards(r)
+        self.store.add(ManagementReportCards(week_start=MON, data=json.dumps(
+            {"cards": [[c, f] for c, f in cards], "text": mr.text_summary_html(r)})))
+
+    def test_management_gets_the_cards(self):
+        self.save()
+        teams = self.ask()
+        self.assertEqual(len(teams.cards), 4)
+        self.assertIn("Weekly Management Intelligence Report", card_text(teams.cards[0][1]))
+
+    def test_text_chat_gets_the_summary(self):
+        self.save()
+        teams = self.ask(app=False)
+        self.assertIn("Portfolio health", teams.sent[0][1])
+        self.assertIn("LST Ops app", teams.sent[0][1])
+
+    def test_none_yet(self):
+        self.assertIn("No management report has been sent yet", self.ask(app=False).sent[0][1])
+
+    def test_not_management(self):
+        self.save()
+        teams = self.ask(managers="", app=False)
+        self.assertNotIn("Portfolio health", " ".join(t for _, t in teams.sent))
 
 if __name__ == "__main__":
     unittest.main()
