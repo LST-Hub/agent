@@ -278,6 +278,28 @@ def project_action_intent(text: str) -> Optional[Tuple[str, List[str]]]:
     return (PROJECT_ACTIONS[verb], targets) if targets else None
 
 
+CHANGE_YES_WORDS = {"yes", "y", "yes please", "yes do it", "do it", "confirm", "confirmed", "yes confirm", "go ahead",
+                    "yes go ahead", "yes remove", "yes remove them", "yes deactivate", "yes make inactive",
+                    "yes make them inactive", "yes make active", "haan", "han", "ho"}
+
+
+def is_change_yes(text: str) -> bool:
+    """A clear yes to a TaskSprint change (not 'ok', 'correct' or a thumbs-up, which also mean 'got it')."""
+    return normalize(text) in CHANGE_YES_WORDS
+
+
+_UNDO = re.compile(r"^\s*(?:please\s+|pls\s+|plz\s+|kindly\s+|can\s+you\s+|oops\s*,?\s*)*(?:undo|revert|roll\s*back|"
+                   r"reverse)(?:\s+(?:it|that|this|the\s+last\s+change|last\s+change|my\s+last\s+change|the\s+change|"
+                   r"the\s+changes|changes|the\s+removal|that\s+removal|what\s+you\s+did|what\s+you\s+just\s+did|"
+                   r"the\s+last\s+one|last\s+one))?\s*[.!]*\s*$", re.IGNORECASE)
+
+
+def is_undo(text: str) -> bool:
+    """'undo', 'please undo that', 'revert the last change', 'rollback'."""
+    clean = re.sub(r"<[^>]+>", " ", text or "")
+    return bool(_UNDO.match(clean))
+
+
 def is_cancel(text: str) -> bool:
     return normalize(text) in CANCEL_WORDS
 

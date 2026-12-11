@@ -191,9 +191,6 @@ class FakeChangeClient:
     def set_project_active(self, project_id, active):
         return self._do("activate" if active else "deactivate", project_id)
 
-    def delete_project(self, project_id):
-        return self._do("delete", project_id)
-
     def create_task(self, project_id, name, status_id, user_ids, billable=None):
         self._do("create_task", project_id, name, status_id, tuple(user_ids))
         return {"id": 99}
@@ -430,36 +427,36 @@ class ChatFlowTests(unittest.TestCase):
         self.assertTrue(pc.is_everyone_group("all the members"))
         self.assertFalse(pc.is_everyone_group("Mayur"))
 
-    def project_setup(self, usage):
+    def project_setup(self):
         from agents import chat_allocation_agent as ca
-        from database.repositories.lookup_repo import LookupRepository
         self.pm_of = {1, 2, 3}
-        for p in (mock.patch.object(ca.settings, "chat_manager_ids", ""),
-                  mock.patch.object(LookupRepository, "project_usage",
-                                    lambda s, ids: {i: usage.get(i, {"tasks": 0, "timesheets": 0, "hours": 0,
-                                                                     "allocations": 0, "other": 0}) for i in ids})):
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.object(ca.settings, "chat_manager_ids", "")
+        p.start()
+        self.addCleanup(p.stop)
 
-    def test_delete_projects_empty_ones_deleted_others_made_inactive(self):
-        """Protecta (1) has tasks and hours: made inactive. Minimalist (2) is empty: deleted. Apollo (4) is not theirs."""
-        self.project_setup({1: {"tasks": 3, "timesheets": 9, "hours": 42.5, "allocations": 0, "other": 0}})
+    def test_delete_projects_makes_them_inactive_never_deletes(self):
+        """Protecta (1) and Minimalist (2) are theirs; Apollo (4) is not. Nothing is deleted for good."""
+        self.project_setup()
         client = FakeChangeClient()
         ask = self.say("delete projects Protecta, Minimalist and Apollo", client).sent[0][1]
-        self.assertIn("Delete for good", ask)
-        self.assertIn("<li>Minimalist</li>", ask)
+        self.assertIn("I don't delete projects from the chat", ask)
         self.assertIn("Make inactive", ask)
-        self.assertIn("Protecta (3 task(s), 42.5 h logged)", ask)
+        self.assertIn("<li>Protecta</li>", ask)
+        self.assertIn("<li>Minimalist</li>", ask)
         self.assertIn("Apollo is not one of your projects", ask)
         self.assertEqual(client.calls, [])                  # nothing before yes
         done = self.say("yes", client).sent[0][1]
-        self.assertEqual(client.calls, [("deactivate", 1), ("delete", 2)])
-        self.assertIn("Deleted in TaskSprint: Minimalist", done)
-        self.assertIn("Made inactive in TaskSprint: Protecta", done)
+        self.assertEqual(client.calls, [("deactivate", 1), ("deactivate", 2)])
+        self.assertIn("Made inactive in TaskSprint: Protecta, Minimalist", done)
+        self.assertIn("undo", done)
         self.assertEqual(self.store.of("ChatPendingChange")[-1].status, "done")
+        back = self.say("undo", client).sent[0][1]          # the mistake is put right
+        self.assertEqual(client.calls[2:], [("activate", 1), ("activate", 2)])
+        self.assertIn("Protecta is active again", back)
+        self.assertEqual(self.store.of("ChatPendingChange")[-1].status, "undone")
 
     def test_deactivate_and_reactivate_or_say_no(self):
-        self.project_setup({})
+        self.project_setup()
         client = FakeChangeClient()
         ask = self.say("make Protecta and Minimalist inactive", client).sent[0][1]
         self.assertIn("<li>Protecta</li>", ask)
@@ -474,10 +471,34 @@ class ChatFlowTests(unittest.TestCase):
         self.change_ids = "4"
         self.assertIn("not switched on", self.say("delete project Protecta", client).sent[0][1])
 
-    def test_inactive_project_with_data_cannot_be_deleted(self):
-        self.project_setup({3: {"tasks": 1, "timesheets": 0, "hours": 0, "allocations": 0, "other": 0}})
-        ask = self.say("delete project Old Project", FakeChangeClient()).sent[0][1]
-        self.assertIn("already inactive and has 1 task(s), so TaskSprint will not delete it", ask)
+    def test_a_change_needs_a_clear_yes(self):
+        """'ok' or a thumbs-up often means 'got it': for a TaskSprint change only a clear yes counts."""
+        self.remove_setup()
+        client = FakeChangeClient()
+        self.say("remove Poonam from Protecta", client)
+        for text in ("ok", "\U0001F44D", "correct"):
+            self.assertIn("I need a clear <b>yes</b>", self.say(text, client).sent[0][1])
+        self.assertEqual(client.calls, [])
+        self.say("yes", client)
+        self.assertIn(("remove_project", 1, [62]), client.calls)
+        self.assertTrue(pc.is_undo("oops, please undo that"))
+        self.assertTrue(pc.is_undo("revert the last change"))
+        self.assertFalse(pc.is_undo("undo Mayur's timesheet entry from Monday and add 2h"))
+
+    def test_undo_puts_removed_people_back(self):
+        self.remove_setup()
+        client = FakeChangeClient()
+        self.say("remove Poonam from Protecta", client)
+        self.say("yes", client)
+        client.calls.clear()
+        back = self.say("undo", client).sent[0][1]
+        self.assertEqual(client.calls, [("project", 1, [62]), ("task", 11, [62]), ("task", 13, [62])])
+        self.assertIn("Poonam Shah back on project Protecta and task(s) Development, Testing", back)
+        self.assertIn("no change of yours", self.say("undo", client).sent[0][1])   # nothing more to undo
+        self.change_ids = "4"                                    # not switched on: undo is just a message
+        client.calls.clear()
+        self.say("undo", client)
+        self.assertEqual(client.calls, [])
 
     def test_remove_everyone_from_several_projects_in_one_line(self):
         from agents import chat_allocation_agent as ca

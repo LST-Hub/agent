@@ -144,6 +144,19 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
     return plan
 
 
+
+def pc_is_change_yes(text: str) -> bool:
+    from services.pm_changes import is_change_yes
+    return is_change_yes(text)
+
+
+def pc_is_undo(text: str) -> bool:
+    from services.pm_changes import is_undo
+    return is_undo(text)
+
+UNDO_DAYS = 30          # a PM's "undo" reaches their changes of the last 30 days, newest first
+UNDO_HINT = "<p>Made a mistake? Send <b>undo</b> to put it back.</p>"
+
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
@@ -211,15 +224,13 @@ class ChatAllocationAgent:
         for u in users.values():
             if u.email:
                 by_email.setdefault(u.email.strip().lower(), u.id)
-        # IGNORE_ID people are skipped, except PMs / management explicitly allowed to use the agent
-        ignored = set(settings.get_ignore_id_list()) - set(settings.get_chat_pm_ids()) - set(settings.get_chat_manager_ids())
+        # Being listed is enough: IGNORE_ID only keeps people out of reports, reminders and timesheet checks
+        # (e.g. a tester who does not log timesheets still uses the chat)
         people = []
         for email in emails:
             uid = by_email.get(email)
             if uid is None or uid not in users:
                 logger.warning(f"CHAT_ALLOCATION_USERS: {email} is not an active TaskSprint person; skipped.")
-            elif uid in ignored:
-                logger.warning(f"CHAT_ALLOCATION_USERS: {email} (user {uid}) is on IGNORE_ID; skipped.")
             else:
                 people.append((email, users[uid]))
         return people
@@ -358,8 +369,18 @@ class ChatAllocationAgent:
             if kind in ("yes", "no"):
                 flush()
                 change = self._pending_change(store, user.id)      # a PM's "remove ..." waiting for yes first
+                if change is not None and kind == "yes" and not pc_is_change_yes(m.text):
+                    part = ("<p>This changes TaskSprint, so I need a clear <b>yes</b> to do it "
+                            "(or <b>no</b> to drop it).</p>")
+                    self._mark(store, [m], user.id, "change_unclear", part)
+                    parts.append(part)
+                    continue
                 parts.append(self._confirm_change(store, user, m, change, kind) if change is not None
                              else self._answer(store, user, m, kind))
+                continue
+            if pc_is_undo(m.text) and user.id in set(settings.get_chat_change_pm_ids()):
+                flush()
+                parts.append(self._pm_undo(store, user, m))
                 continue
             self._text, self._earlier, self._person_name = m.text, before(m), m.sender
             intent = (Intent("my_tasks") if kind == "my_tasks"
@@ -1361,7 +1382,8 @@ class ChatAllocationAgent:
             total = len({p[0] for c in changes for p in c["people"]})
             ask = (f"<p>Remove these people ({total}) from {len(changes)} projects in TaskSprint?</p><ul>"
                    + "".join(f"<li>{line(c)}</li>" for c in changes) + "</ul><p>")
-        return note_html + ask + " Reply <b>yes</b> to do it, or <b>no</b>. (Their logged hours stay.)</p>"
+        return (note_html + ask + " Reply <b>yes</b> to do it, or <b>no</b>. (Their logged hours stay, and "
+                "<b>undo</b> puts them back afterwards.)</p>")
 
     def _remove_from_group(self, user, ctx, people, everyone, inactive_ids) -> List[Dict]:
         """'from all my projects / the above listed projects': each project the PM may change (management: all)
@@ -1517,7 +1539,6 @@ class ChatAllocationAgent:
         will happen to each project, do it after yes. A project with tasks or hours cannot be deleted in
         TaskSprint; it is made inactive instead (its data stays)."""
         from database.agent_store import ChatPendingChange
-        from database.repositories.lookup_repo import LookupRepository
         from services import pm_changes as pc
         if user.id not in set(settings.get_chat_change_pm_ids()):
             return "<p>Changing projects from the chat is not switched on for you yet; please do it in TaskSprint.</p>"
@@ -1541,13 +1562,13 @@ class ChatAllocationAgent:
                 notes.append(f"{p['name']} is not one of your projects, so I cannot change it.")
             else:
                 mine.append(p)
-        usage = {}
-        if action == "delete" and mine:
-            session = next(get_db_session())
-            try:
-                usage = LookupRepository(session).project_usage([p["id"] for p in mine])
-            finally:
-                session.close()
+        if action == "delete":
+            # Never deleted from the chat: a deleted project cannot be brought back. Inactive hides it everywhere
+            # and keeps its data, and undo makes it active again. Deleting for good is done in TaskSprint.
+            notes.append("I don't delete projects from the chat, so nothing can be lost by mistake. I'll make them "
+                         "inactive instead: hidden from lists, all data kept, and undo brings them back. To delete "
+                         "a project for good, do it in TaskSprint.")
+            action = "deactivate"
         plan = []
         for p in mine:
             active = bool(p.get("active"))
@@ -1556,21 +1577,6 @@ class ChatAllocationAgent:
                     notes.append(f"{p['name']} is already active.")
                 else:
                     plan.append({"id": p["id"], "name": p["name"], "action": "activate", "why": ""})
-                continue
-            if action == "delete":
-                u = usage.get(p["id"]) or {}
-                held = [f"{u['tasks']} task(s)" if u.get("tasks") else "",
-                        f"{u['hours']:g} h logged" if u.get("timesheets") else "",
-                        f"{u['allocations']} allocation(s)" if u.get("allocations") else "",
-                        "other entries" if u.get("other") else ""]
-                held = ", ".join(h for h in held if h)
-                if not held:
-                    plan.append({"id": p["id"], "name": p["name"], "action": "delete", "why": ""})
-                    continue
-                if not active:
-                    notes.append(f"{p['name']} is already inactive and has {held}, so TaskSprint will not delete it.")
-                    continue
-                plan.append({"id": p["id"], "name": p["name"], "action": "deactivate", "why": held})
                 continue
             if not active:
                 notes.append(f"{p['name']} is already inactive.")
@@ -1590,10 +1596,7 @@ class ChatAllocationAgent:
                                         status="pending"))
             store.commit()
         e = pmc._esc
-        groups = [("delete", "<b>Delete for good</b> (nothing logged on them; this cannot be undone)"),
-                  ("deactivate", "<b>Make inactive</b>" + (" (they have tasks or hours, so TaskSprint will not delete "
-                                                           "them; all their data stays)" if action == "delete" else
-                                                           " (all their data stays; you can make them active again)")),
+        groups = [("deactivate", "<b>Make inactive</b> (all their data stays; <b>undo</b> makes them active again)"),
                   ("activate", "<b>Make active again</b>")]
         body = ""
         for key, title in groups:
@@ -1610,33 +1613,99 @@ class ChatAllocationAgent:
         if self.dry_run:
             return "<p>(dry run) yes would make the change in TaskSprint.</p>"
         client = self._client or self._get_client()
-        done = {"delete": [], "deactivate": [], "activate": []}
+        done = {"deactivate": [], "activate": []}
         failed = []
         for x in data.get("projects") or []:
+            if x.get("action") not in done:          # never delete (older waiting rows included)
+                continue
             try:
-                if x["action"] == "delete":
-                    client.delete_project(x["id"])
-                else:
-                    client.set_project_active(x["id"], x["action"] == "activate")
+                client.set_project_active(x["id"], x["action"] == "activate")
             except TaskSprintError as exc:
                 logger.error(f"{x['action']} project {x['name']} for {user.name} failed: {exc}")
                 failed.append(f"{x['name']}: {exc}" + pc_access_note(str(exc)))
                 continue
+            x["ok"] = True
             done[x["action"]].append(x["name"])
             logger.info(f"{user.name}: {x['action']} project {x['name']} in TaskSprint.")
         ok = sum(len(v) for v in done.values())
         change.status = "failed" if failed and not ok else "partly" if failed else "done"
         change.decided_at = _utcnow()
+        change.data = json.dumps(data)
         store.commit()
         e = pmc._esc
         part = ""
-        for key, title in (("delete", "Deleted"), ("deactivate", "Made inactive"), ("activate", "Made active")):
+        for key, title in (("deactivate", "Made inactive"), ("activate", "Made active")):
             if done[key]:
                 part += f"<p>✅ {title} in TaskSprint: {e(', '.join(done[key]))}.</p>"
         if failed:
             part += ("<p>TaskSprint did not make these changes:</p><ul>"
                      + "".join(f"<li>{e(l)}</li>" for l in failed) + "</ul>")
+        if ok:
+            part += UNDO_HINT
         self._mark(store, [message], user.id, "change_yes", part)
+        return part
+
+    def _pm_undo(self, store, user, message) -> str:
+        """'undo': put back the PM's latest change made from the chat (last UNDO_DAYS days): people go back on the
+        projects and tasks they were taken off, projects get their old active / inactive state. Each undo reaches
+        one change further back."""
+        from database.agent_store import ChatPendingChange, _utcnow
+        since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=UNDO_DAYS)
+        rows = (store.query(ChatPendingChange).filter_by(user_id=user.id).order_by(ChatPendingChange.id.desc()).all())
+        change = next((r for r in rows if r.status in ("done", "partly") and r.decided_at is not None
+                       and r.decided_at.replace(tzinfo=None) >= since), None)
+        if change is None:
+            part = f"<p>There is no change of yours from the last {UNDO_DAYS} days to undo.</p>"
+            self._mark(store, [message], user.id, "undo", part)
+            return part
+        if self.dry_run:
+            return "<p>(dry run) undo would put the last change back in TaskSprint.</p>"
+        data = json.loads(change.data or "{}")
+        client = self._client or self._get_client()
+        back, failed = [], []
+        if change.kind == "projects":
+            for x in data.get("projects") or []:
+                if not x.get("ok", change.status == "done") or x.get("action") not in ("deactivate", "activate"):
+                    continue
+                try:
+                    client.set_project_active(x["id"], x["action"] == "deactivate")
+                    back.append(f"{x['name']} is {'active' if x['action'] == 'deactivate' else 'inactive'} again")
+                except TaskSprintError as exc:
+                    failed.append(f"{x['name']}: {exc}{pc_access_note(str(exc))}")
+        else:
+            for c in data.get("changes") or [data]:
+                if not c.get("ok", change.status == "done"):
+                    continue
+                ids = [p[0] for p in c.get("people", [])]
+                names = ", ".join(p[1] for p in c.get("people", []))
+                try:
+                    if c.get("whole_project"):
+                        client.add_project_users(c["project_id"], ids)
+                    tasks = []
+                    for task_id, task_name, on in c.get("tasks", []):
+                        if on:
+                            client.add_task_users(task_id, on)
+                            tasks.append(task_name)
+                    where = (f"project {c.get('project')}" + (f" and task(s) {', '.join(tasks)}" if tasks else "")
+                             if c.get("whole_project") else f"task {', '.join(tasks)} in {c.get('project')}")
+                    back.append(f"{names} back on {where}")
+                except TaskSprintError as exc:
+                    failed.append(f"{c.get('project')}: {exc}{pc_access_note(str(exc))}")
+        change.status = "undone" if back and not failed else "undo_partly" if back else change.status
+        if back:
+            change.decided_at = _utcnow()
+        store.commit()
+        logger.info(f"{user.name}: undo of change {change.id}: {len(back)} put back, {len(failed)} failed.")
+        e = pmc._esc
+        part = ""
+        if back:
+            part += "<p>\u21a9\ufe0f Undone in TaskSprint:</p><ul>" + "".join(f"<li>{e(b)}</li>" for b in back) + "</ul>"
+        if failed:
+            part += ("<p>TaskSprint did not take these back:</p><ul>"
+                     + "".join(f"<li>{e(f)}</li>" for f in failed) + "</ul>")
+        if not part:
+            part = "<p>Nothing from that change could be put back.</p>"
+        self._mark(store, [message], user.id, "undo", part)
         return part
 
     def _confirm_change(self, store, user, message, change, kind: str) -> str:
@@ -1672,12 +1741,14 @@ class ChatAllocationAgent:
                                     (f" (already off task(s) {', '.join(done)})" if done else "") +
                                     pc_access_note(str(exc)))
                 continue
+            c["ok"] = True                   # what undo puts back
             where = (f"project {c.get('project')}" + (f" and task(s) {', '.join(done)}" if done else "")
                      if c.get("whole_project") else f"task {', '.join(done)} in {c.get('project')}")
             ok_lines.append(f"{names} removed from {where}")
             logger.info(f"{user.name}: removed {names} from {where} in TaskSprint.")
         change.status = "failed" if failed_lines and not ok_lines else "partly" if failed_lines else "done"
         change.decided_at = _utcnow()
+        change.data = json.dumps(data)
         store.commit()
         if len(ok_lines) == 1 and not failed_lines:
             part = f"<p>\u2705 Done in TaskSprint: {pmc._esc(ok_lines[0])}.</p>"
@@ -1689,6 +1760,8 @@ class ChatAllocationAgent:
             if failed_lines:
                 part += ("<p>TaskSprint did not make these changes:</p><ul>"
                          + "".join(f"<li>{pmc._esc(l)}</li>" for l in failed_lines) + "</ul>")
+        if ok_lines:
+            part += UNDO_HINT
         self._mark(store, [message], user.id, "change_yes", part)
         return part
 
