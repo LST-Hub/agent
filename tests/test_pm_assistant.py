@@ -300,6 +300,16 @@ class PmDataTests(unittest.TestCase):
         self.assertEqual(r["people"][0]["nothing_logged"],
                          ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"])
 
+    def test_timesheet_gaps_include_the_asker(self):
+        """'missing timesheets last week': the PM asking is checked too, marked (you)."""
+        from database.repositories.timesheet_repo import TimesheetRepository
+        with mock.patch.object(TimesheetRepository, "get_user_day_submitted_totals", lambda s, a, b: []), \
+                mock.patch("utils.date_utils.is_holiday", lambda d: False), \
+                mock.patch("utils.date_utils.is_floater_holiday", lambda d, u: False):
+            d = self.data()
+            r = d.timesheet_gaps("2026-11-23", "2026-11-27")
+        self.assertIn(f"{d.user.name} (you)", [p["person"] for p in r["people"]])
+
     def test_plans(self):
         from database.repositories.allocation_repo import ResourceAllocationRepository
         alloc = [{"userId": 61, "projectId": 1, "projectName": "Project Waypoint - Opportunity Portal", "seconds": 4 * 3600}]

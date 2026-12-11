@@ -902,3 +902,16 @@ class WatchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChatUsersOnIgnoreIdTests(unittest.TestCase):
+    def test_listed_people_use_the_chat_even_on_ignore_id(self):
+        from agents import chat_allocation_agent as ca
+        tester, gone = Person(59, "Sanket Bute"), Person(70, "Old")
+        tester.email, gone.email = "sanket@x.com", "old@x.com"
+        with mock.patch.object(ca, "get_db_session", lambda: iter([mock.MagicMock()])), \
+                mock.patch.object(ca.UserRepository, "get_active_users", lambda s: [tester]), \
+                mock.patch.object(ca, "_email_maps", lambda: {}), \
+                mock.patch.object(ca.settings, "ignore_ids", "59"):
+            people = ca.ChatAllocationAgent(dry_run=True, today=TODAY)._load_people(["sanket@x.com", "old@x.com"])
+        self.assertEqual([(e, u.id) for e, u in people], [("sanket@x.com", 59)])     # not active: skipped

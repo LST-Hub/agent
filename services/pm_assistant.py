@@ -609,7 +609,8 @@ class PmData:
                     "note": "no working days to check (today is not counted)", "people": []}
         who = self._people(people)
         members = who or {uid: u.name for uid, u in self.visible_people().items()}
-        members = {uid: n for uid, n in members.items() if uid != self.user.id or who}
+        if not who and self.user.id not in set(settings.get_ignore_id_list()):
+            members[self.user.id] = self.user.name          # the asker's own gaps count too ("I have not filled")
         session = self._session_factory()
         try:
             rows = TimesheetRepository(session).get_user_day_submitted_totals(days[0], days[-1])
@@ -619,7 +620,8 @@ class PmData:
         gaps = pmc.timesheet_gaps(rows, members, days_of)
         return {"from": days[0].isoformat(), "to": days[-1].isoformat(), "checked_people": len(members),
                 "rule": "8 h per working day; Leave and Idle count as logged",
-                "people": [{"person": g.person,
+                "asker": self.user.name,
+                "people": [{"person": g.person + (" (you)" if g.person == self.user.name else ""),
                             "nothing_logged": [d.isoformat() for d in g.missing],
                             "only_draft_not_submitted": [d.isoformat() for d in g.draft],
                             "short": [{"day": d.isoformat(), "hours_missing": h} for d, h in g.short]}
@@ -748,8 +750,8 @@ Development has 7 h") and offer to include them.
 If a lookup returns an error (unknown or ambiguous name, not their project), tell the asker in one line what to
 change, e.g. which full names match. If a question is not about TaskSprint data, answer briefly.
 Changes to TaskSprint are fixed commands, not lookups: "remove <person> from <project>" (or "remove all inactive
-from <project>", "remove everyone from A, B"), "delete projects A, B" (only projects with no tasks or hours can be
-deleted; the others are made inactive), "make A inactive" / "make A active", "new project <name>", and "add" on a
+from <project>", "remove everyone from A, B"), "make A inactive" / "make A active" ("delete" also makes them inactive:
+the chat never deletes projects for good), "undo" (puts back their last change), "new project <name>", and "add" on a
 request the agent sent. To send plan reminders the asker writes "remind" and the names (or "remind
 everyone who hasn't posted"); after adding someone to a project or task they write "done". Their own day plan:
 lines of "Project - Task - Hours" (e.g. "LST AI Agent - Development - 3h"), then "yes" to save it; "my tasks" lists
