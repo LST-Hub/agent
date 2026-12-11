@@ -285,6 +285,8 @@ PM_HELP_HTML = ("<p>As a PM you can send me, in your own words:</p><ul>"
                 "I do it in TaskSprint for you and tell them</li>"
                 "<li><b>done</b>: after you added someone in TaskSprint, I check it and tell them</li>"
                 "<li><b>new project</b> Acme Portal: I ask for the details and create it in TaskSprint</li>"
+                "<li><b>new user</b>: a form for a new joiner; I create them in TaskSprint and TaskSprint emails "
+                "the invite</li>"
                 "<li><b>project health</b> (optionally a project name)</li>"
                 "<li><b>hours on</b> Protecta this week / last month, or <b>hours of</b> Mayur last week</li>"
                 "<li><b>idle hours</b> last week (everyone on your projects, or a name)</li>"
@@ -317,7 +319,9 @@ def keyword_intent(text: str, is_pm: bool):
     if not key:
         return None
     if is_pm:
-        from services import pm_changes
+        from services import pm_changes, user_changes
+        if user_changes.new_user_intent(text) is not None:   # a new TaskSprint user (account), not a project member
+            return Intent("new_user")
         name = pm_changes.new_project_name(text)
         if name is not None:
             return Intent("new_project", project=name or None)

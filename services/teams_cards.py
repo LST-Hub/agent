@@ -79,7 +79,9 @@ def describe(value: Dict) -> str:
             "timesheet_cancel": "(cancelled the timesheet)",
             "pm_add": "(pressed Add them on a PM request)", "pm_done": "(pressed I've done it on a PM request)",
             "project_submit": "(sent the new project form)", "project_create": "(pressed Create project)", "project_edit": "(pressed Change on the new project)",
-            "project_cancel": "(cancelled the new project)"}.get((value or {}).get("action"), "(pressed a card button)")
+            "project_cancel": "(cancelled the new project)",
+            "user_submit": "(sent the new user form)", "user_create": "(pressed Create user)",
+            "user_edit": "(pressed Change on the new user)", "user_cancel": "(cancelled the new user)"}.get((value or {}).get("action"), "(pressed a card button)")
 
 
 # ------------------------------------------------------------------ the day plan waiting for yes
@@ -242,6 +244,66 @@ def project_summary_card(r, draft_id: int) -> Dict:
                        submit("Change", {"action": "project_edit", "draft": draft_id}, inputs=False),
                        submit("Cancel", {"action": "project_cancel", "draft": draft_id}, "destructive",
                               inputs=False)])
+
+
+def user_form_card(data: Dict, draft_id: int, roles: Sequence[str], departments: Sequence[str],
+                   supervisors: Sequence[tuple], todo: Sequence[str] = ()) -> Dict:
+    """A new TaskSprint user as a form. supervisors: (user id, name). What the draft has so far is filled in."""
+    by_name = {n.lower(): str(i) for i, n in supervisors}
+    sup = by_name.get((data.get("supervisor") or "").lower(), "")
+    billable = {True: "yes", False: "no"}.get(data.get("billable"), "no")
+
+    def field(item: Dict) -> Dict:
+        return {k: v for k, v in item.items() if v not in (None, "")}
+
+    def cols(*items) -> Dict:
+        return {"type": "ColumnSet", "columns": [{"type": "Column", "width": "stretch", "items": [field(i)]}
+                                                 for i in items]}
+
+    body = [text("New TaskSprint user", weight="Bolder", size="Medium")]
+    if todo:
+        body.append(text("Please fix: " + " ".join(todo), color="Attention"))
+    body += [
+        cols({"type": "Input.Text", "id": "first_name", "label": "First name", "isRequired": True,
+              "errorMessage": "Needed", "value": data.get("first_name") or ""},
+             {"type": "Input.Text", "id": "last_name", "label": "Last name", "isRequired": True,
+              "errorMessage": "Needed", "value": data.get("last_name") or ""}),
+        field({"type": "Input.Text", "id": "email", "label": "Office email", "style": "Email", "isRequired": True,
+               "errorMessage": "Needed", "placeholder": "name@lstconsultancy.com", "value": data.get("email") or ""}),
+        field({"type": "Input.Text", "id": "designation", "label": "Designation", "isRequired": True,
+               "errorMessage": "Needed", "placeholder": "e.g. Software Developer",
+               "value": data.get("designation") or ""}),
+        cols({"type": "Input.ChoiceSet", "id": "role", "label": "TaskSprint role",
+              "value": data.get("role") or "Employee", "choices": _choices([(r, r) for r in roles])},
+             {"type": "Input.ChoiceSet", "id": "department", "label": "Department (optional)",
+              "placeholder": "Choose", "value": data.get("department") or "",
+              "choices": _choices([(d, d) for d in departments])}),
+        field({"type": "Input.ChoiceSet", "id": "supervisor", "label": "Supervisor (optional)", "style": "filtered",
+               "placeholder": "Choose", "value": sup, "choices": _choices([(n, i) for i, n in supervisors])}),
+        cols({"type": "Input.ChoiceSet", "id": "type", "label": "Type", "value": data.get("type") or "Employee",
+              "choices": _choices([("Employee", "Employee"), ("Contractor", "Contractor")])},
+             {"type": "Input.Date", "id": "hiring_date", "label": "Hiring date (optional)",
+              "value": data.get("hiring_date") or None},
+             {"type": "Input.ChoiceSet", "id": "billable", "label": "Billable", "value": billable,
+              "choices": _choices([("No", "no"), ("Yes", "yes")])}),
+        field({"type": "Input.Text", "id": "phone", "label": "Phone (optional)", "style": "Tel",
+               "value": data.get("phone") or ""}),
+    ]
+    return card(body, [submit("Check details", {"action": "user_submit", "draft": draft_id}, "positive"),
+                       submit("Cancel", {"action": "user_cancel", "draft": draft_id}, "destructive", inputs=False)])
+
+
+def user_summary_card(facts: Sequence[tuple], notes: Sequence[str], email: str, draft_id: int) -> Dict:
+    """The checked new user with Create user / Change / Cancel."""
+    body = [text(f"Create {dict(facts).get('Name', 'this user')} in TaskSprint?", weight="Bolder", size="Medium"),
+            {"type": "FactSet", "facts": [{"title": t, "value": v} for t, v in facts]}]
+    for n in notes:
+        body.append(text(n, color="Warning"))
+    body.append(text(f"TaskSprint will email an invitation to {email} and put them on Idle and Leave.",
+                     isSubtle=True))
+    return card(body, [submit("Create user", {"action": "user_create", "draft": draft_id}, "positive", inputs=False),
+                       submit("Change", {"action": "user_edit", "draft": draft_id}, inputs=False),
+                       submit("Cancel", {"action": "user_cancel", "draft": draft_id}, "destructive", inputs=False)])
 
 
 # ------------------------------------------------------------------ tables

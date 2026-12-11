@@ -751,7 +751,8 @@ If a lookup returns an error (unknown or ambiguous name, not their project), tel
 change, e.g. which full names match. If a question is not about TaskSprint data, answer briefly.
 Changes to TaskSprint are fixed commands, not lookups: "remove <person> from <project>" (or "remove all inactive
 from <project>", "remove everyone from A, B"), "make A inactive" / "make A active" ("delete" also makes them inactive:
-the chat never deletes projects for good), "undo" (puts back their last change), "new project <name>", and "add" on a
+the chat never deletes projects for good), "undo" (puts back their last change), "new project <name>", "new user" (a form to create a new joiner's
+TaskSprint account; TaskSprint emails them the invite), and "add" on a
 request the agent sent. To send plan reminders the asker writes "remind" and the names (or "remind
 everyone who hasn't posted"); after adding someone to a project or task they write "done". Their own day plan:
 lines of "Project - Task - Hours" (e.g. "LST AI Agent - Development - 3h"), then "yes" to save it; "my tasks" lists

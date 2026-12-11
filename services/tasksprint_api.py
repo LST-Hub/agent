@@ -235,6 +235,12 @@ class TaskSprintClient:
                      result=f"{result.get('status') or 'saved'}: ids {result.get('ids')}")
         return result
 
+    def invite_user(self, body: Dict) -> Dict:
+        """Create a TaskSprint user the way its Users page invites one (POST /users/invite): TaskSprint emails the
+        person a sign-up link and puts them on the Idle and Leave projects. Needs the Users create right."""
+        return self._first(self._write("POST", "/users/invite", f"new user {body.get('email')}", body,
+                                       "invite user"))
+
     def create_task(self, project_id: int, name: str, status_id: int, user_ids: List[int], billable=None) -> Dict:
         body = {"taskName": name, "projectId": int(project_id), "statusId": int(status_id),
                 "assignUsers": [{"id": int(u)} for u in user_ids], "estimatedTime": 0}

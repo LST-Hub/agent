@@ -159,6 +159,19 @@ class ChatProjectDraft(Base):
     updated_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class ChatUserDraft(Base):
+    """A new TaskSprint user a PM / manager is filling in from the Agent chat; invited after Create user / yes."""
+    __tablename__ = "chat_user_drafts"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)       # the PM / manager who asked
+    data = Column(Text, nullable=False)                         # JSON: the fields as written so far
+    status = Column(String(16), nullable=False)                 # open, created, cancelled, failed
+    new_user_id = Column(Integer)                               # TaskSprint id once created
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
 class ChatTimesheetDraft(Base):
     """A person's timesheet for one day being filled in through the Agent chat (chat-timesheets); submitted to
     TaskSprint (API, agent account) after they reply yes."""

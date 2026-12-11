@@ -22,6 +22,27 @@ class LookupRepository:
     def statuses(self) -> List[Dict]:
         return self._rows("SELECT id, name FROM Status WHERE workspaceId = 3 AND active = 1 ORDER BY id")
 
+    def roles(self) -> List[Dict]:
+        return self._rows("SELECT id, name, isAdmin FROM Role WHERE workspaceId = 3 AND active = 1 ORDER BY id")
+
+    def departments(self) -> List[Dict]:
+        return self._rows("SELECT id, name FROM Department WHERE workspaceId = 3 AND active = 1 ORDER BY name")
+
+    def work_calendars(self) -> List[Dict]:
+        return self._rows("SELECT id, name FROM WorkCalendar WHERE workspaceId = 3 AND active = 1 ORDER BY id")
+
+    def supervisors(self) -> List[Dict]:
+        """Active people TaskSprint lets be a supervisor (canBeSupervisor)."""
+        return self._rows("SELECT id, name FROM User WHERE workspaceId = 3 AND active = 1 AND canBeSupervisor = 1 "
+                          "AND deleted = 0 ORDER BY name")
+
+    def user_by_email(self, email: str) -> List[Dict]:
+        """Any TaskSprint account with this email, in any workspace (emails are unique across TaskSprint)."""
+        rows = self.session.execute(text(
+            "SELECT id, name, workspaceId, active, invited, acceptedinvite FROM User WHERE LOWER(email) = :e"),
+            {"e": (email or "").strip().lower()}).fetchall()
+        return [dict(r._mapping) for r in rows]
+
     def project_names(self) -> List[Dict]:
         return self._rows("SELECT id, name, clientId, active FROM Project WHERE workspaceId = 3")
 

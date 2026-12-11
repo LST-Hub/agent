@@ -12,7 +12,7 @@ Everyone:
   thanks    - thank you, ok thanks
   other     - anything else
 Project managers (see pm_commands):
-  team_today, not_posted, remind, done, approve, new_project, remove, project_health, logged_hours, idle_hours,
+  team_today, not_posted, remind, done, approve, new_project, new_user, remove, project_health, logged_hours, idle_hours,
   missing_timesheet
 """
 
@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import List, Optional, Sequence
 
-PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "remove", "project_status",
+PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "new_user", "remove", "project_status",
               "project_health",
               "logged_hours", "idle_hours", "missing_timesheet")
 PERIOD_INTENTS = ("logged_hours", "idle_hours", "missing_timesheet")
@@ -58,6 +58,9 @@ intent:
   "create the task", "approve"). people = the names written, if any. Not "done" (the PM made it).
 - "new_project": a PM wants a new project created in TaskSprint ("create a new project Acme Portal", "new project
   for client X"). project = the new project's name as written (null if not given).
+- "new_user": a PM / manager wants a NEW person (account) created in TaskSprint: a new joiner, employee or user
+  ("add a new user", "create an account for our new developer Rohan", "onboard a new employee"). Not putting an
+  existing person on a project or task (that is "request" / "approve").
 - "remove": a PM wants people taken OFF a project or a task in TaskSprint ("remove Mayur from Protecta", "take
   Poonam off Testing in Protecta", "please clean up the inactive users in Presales"), in any wording. people = the
   names; for inactive / deactivated accounts people = ["inactive"]; for every member people = ["everyone"]. project =

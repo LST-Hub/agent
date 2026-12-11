@@ -68,6 +68,7 @@ LOCK_KEY = 7310_0001          # Postgres advisory lock: one chat-allocations run
 OFFICE_START = (8, 30)        # --watch checks chats between these office times (Mon-Fri)
 OFFICE_END = (20, 30)
 LOGIN_REFRESH_SECONDS = 30 * 60   # --watch renews the Teams and TaskSprint logins this often
+AGENT_ACCOUNT_ID = 116            # the agent's own TaskSprint account (agent@lstconsultancy.com)
 DRAFT_IDLE = timedelta(hours=4)   # a new-project draft nobody touched for this long is no longer open
 CHANGE_TTL = timedelta(minutes=30)
 MAX_REMOVE_PROJECTS = 40          # one remove request at most changes this many projects
@@ -161,7 +162,7 @@ class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
                  remind=None, assistant=None, lock_key: int = None, project_extractor=None, lookups=None,
-                 timesheet_extractor=None):
+                 timesheet_extractor=None, user_lookups=None):
         self.dry_run = dry_run
         self.lock_key = lock_key or LOCK_KEY   # the Teams app (bot) uses its own, so it never waits for the chat service
         self.ack = ((os.getenv("CHAT_ACK") or "off").strip().lower() in ("on", "1", "yes", "true")
@@ -173,6 +174,7 @@ class ChatAllocationAgent:
         self._project_extractor = project_extractor
         self._lookups = lookups              # tests: (clients, types, statuses, projects)
         self._timesheet_extractor = timesheet_extractor
+        self._user_lookups = user_lookups    # tests: (roles, departments, calendars, supervisors, email_taken)
 
     # ------------------------------------------------------------ setup
 
@@ -336,6 +338,8 @@ class ChatAllocationAgent:
 
         draft = self._open_draft(store, user.id) if ctx["managed"] else None
         draft_waiting = None               # an open draft a message went past: say it is still open
+        udraft = self._open_user_draft(store, user.id) if ctx["managed"] else None
+        udraft_waiting = None
         timesheet_on = email in set(settings.get_timesheet_chat_users())
         sheet = self._open_timesheet(store, user.id) if timesheet_on else None
         for m in new:
@@ -357,6 +361,14 @@ class ChatAllocationAgent:
                     parts.append(part)
                     sheet = self._open_timesheet(store, user.id)
                     continue
+            if udraft is not None:         # a new TaskSprint user being filled in: Key: value lines, yes, cancel
+                part = self._user_draft_message(store, user, m, udraft, ctx)
+                if part is not None:
+                    flush()
+                    parts.append(part)
+                    udraft = self._open_user_draft(store, user.id)
+                    continue
+                udraft_waiting = udraft
             if draft is not None:          # a PM describing a new project: their messages go there first
                 part = self._draft_message(store, teams, user, m, draft, ctx)
                 if part is not None:
@@ -404,6 +416,9 @@ class ChatAllocationAgent:
             name = json.loads(draft_waiting.data or "{}").get("name") or "(no name yet)"
             parts.append(f"<p><i>Your new project '{pmc._esc(name)}' is still open: send its details, or "
                          "<b>cancel</b> to drop it.</i></p>")
+        if udraft_waiting is not None and self._open_user_draft(store, user.id) is not None:
+            parts.append("<p><i>Your new TaskSprint user is still open: fill in the form, or <b>cancel</b> to "
+                         "drop it.</i></p>")
 
         result = {"user": user.name, "messages": len(new), "reply": ""}
         cards = list(self._cards)
@@ -476,6 +491,10 @@ class ChatAllocationAgent:
         if action in ("project_submit", "project_create", "project_edit", "project_cancel"):
             part = self._project_card(store, user, value)
             self._mark(store, [message], user.id, "new_project", part)
+            return part
+        if action in ("user_submit", "user_create", "user_edit", "user_cancel"):
+            part = self._user_card(store, user, value, ctx)
+            self._mark(store, [message], user.id, "new_user", part)
             return part
         if action in ("plan_yes", "plan_no"):
             return self._answer(store, user, message, "yes" if action == "plan_yes" else "no")
@@ -761,8 +780,8 @@ class ChatAllocationAgent:
         """For a PM / management: every message goes to the assistant, except their own plan ("plan" is handled
         before this), "my tasks", the actions remind / done, short greetings and thanks, and asking to be added
         THEMSELVES to a project or task. So a misread question still reaches the lookups."""
-        if intent.intent in ("my_tasks", "remind", "done", "approve", "new_project", "remove", "project_status",
-                             "greeting", "thanks"):
+        if intent.intent in ("my_tasks", "remind", "done", "approve", "new_project", "new_user", "remove",
+                             "project_status", "greeting", "thanks"):
             return False
         if intent.intent == "request":
             return not self_request(text)
@@ -815,7 +834,7 @@ class ChatAllocationAgent:
             try:
                 handler = {"team_today": self._pm_team_today, "not_posted": self._pm_not_posted,
                            "remind": self._pm_remind, "done": self._pm_done,
-                           "approve": self._pm_approve, "new_project": self._pm_new_project,
+                           "approve": self._pm_approve, "new_project": self._pm_new_project, "new_user": self._pm_new_user,
                            "remove": self._pm_remove, "project_status": self._pm_projects,
                            "project_health": self._pm_health, "logged_hours": self._pm_hours,
                            "idle_hours": self._pm_idle, "missing_timesheet": self._pm_timesheets}[intent.intent]
@@ -1932,6 +1951,185 @@ class ChatAllocationAgent:
                 failed.append((name, str(exc)))
         logger.info(f"{user.name}: created project {r.name} (id {pid}) with {len(ok)} task(s) in TaskSprint.")
         return pc.created_html(r.name, pid, ok, failed)
+
+    # ------------------------------------------------------------ new TaskSprint user (form, then Create user)
+
+    def _may_add_users(self, user) -> bool:
+        return user.id in set(settings.get_chat_change_pm_ids()) | set(settings.get_chat_manager_ids())
+
+    def _open_user_draft(self, store, user_id: int):
+        """The new-user draft still being filled in (changed in the last DRAFT_IDLE), or None."""
+        from database.agent_store import ChatUserDraft
+        draft = (store.query(ChatUserDraft).filter_by(user_id=user_id, status="open")
+                 .order_by(ChatUserDraft.id.desc()).first())
+        if draft is None:
+            return None
+        changed = draft.updated_at.replace(tzinfo=None) if draft.updated_at else None
+        if changed and datetime.now(timezone.utc).replace(tzinfo=None) - changed > DRAFT_IDLE:
+            return None
+        return draft
+
+    def _new_user_lookups(self):
+        """(roles, departments, work calendars, supervisors, email_taken) from TaskSprint, read-only."""
+        if self._user_lookups is not None:
+            return self._user_lookups
+        from types import SimpleNamespace
+        from database.repositories.lookup_repo import LookupRepository
+        session = next(get_db_session())
+        try:
+            repo = LookupRepository(session)
+            found = (repo.roles(), repo.departments(), repo.work_calendars(),
+                     [SimpleNamespace(**u) for u in repo.supervisors()
+                      if u["id"] > 0 and u["id"] != AGENT_ACCOUNT_ID])    # not placeholders or the agent itself
+        finally:
+            session.close()
+
+        def email_taken(email: str) -> str:
+            s2 = next(get_db_session())
+            try:
+                rows = LookupRepository(s2).user_by_email(email)
+            finally:
+                s2.close()
+            if not rows:
+                return ""
+            mine = [r for r in rows if r.get("workspaceId") == 3]
+            if mine:
+                r = mine[0]
+                state = "active" if r.get("active") else "inactive"
+                return f"TaskSprint already has {r.get('name')} (user {r.get('id')}, {state}) with {email}."
+            return f"{email} is already used in another TaskSprint workspace; use a different email."
+        self._user_lookups = found + (email_taken,)
+        return self._user_lookups
+
+    def _resolve_user(self, data: Dict, ctx):
+        from services import user_changes as uc
+        roles, departments, calendars, supervisors, email_taken = self._new_user_lookups()
+        return uc.resolve(data, roles, departments, supervisors, calendars, email_taken, bool(ctx.get("manager")))
+
+    def _user_form(self, draft, data: Dict, ctx, todo=()) -> Dict:
+        from services import user_changes as uc
+        roles, departments, _, supervisors, _ = self._new_user_lookups()
+        return teams_cards.user_form_card(
+            data, draft.id, [r["name"] for r in uc.allowed_roles(roles, bool(ctx.get("manager")))],
+            [d["name"] for d in departments], [(u.id, u.name) for u in supervisors], todo)
+
+    def _pm_new_user(self, store, teams, email, user, intent, ctx) -> str:
+        """'new user' / 'add a new employee Rohan Patil ...': start a draft and show the form."""
+        from database.agent_store import ChatUserDraft, _utcnow
+        from services import user_changes as uc
+        if not self._may_add_users(user):
+            return "<p>Adding TaskSprint users from the chat is not switched on for you. Please add them in TaskSprint.</p>"
+        old = self._open_user_draft(store, user.id)
+        if old is not None and not self.dry_run:
+            old.status, old.updated_at = "cancelled", _utcnow()
+        data = uc.new_user_intent(getattr(self, "_text", "") or "") or {}
+        roles, departments, _, _, _ = self._new_user_lookups()
+        if self.dry_run:
+            return uc.form_html(data, uc.allowed_roles(roles, bool(ctx.get("manager"))), departments)
+        store.add(ChatUserDraft(user_id=user.id, data=json.dumps(data), status="open"))
+        store.commit()
+        part = uc.form_html(data, uc.allowed_roles(roles, bool(ctx.get("manager"))), departments)
+        if getattr(self, "_cards_ok", False):
+            draft = self._open_user_draft(store, user.id)
+            if draft is not None:
+                return self._card(part, self._user_form(draft, data, ctx))
+        return part
+
+    def _user_reply(self, draft, data: Dict, ctx) -> str:
+        """The summary text; in the app the summary card (ready) or the form with what to fix."""
+        from services import user_changes as uc
+        r = self._resolve_user(data, ctx)
+        part = uc.summary_html(r)
+        if not getattr(self, "_cards_ok", False):
+            return part
+        if r.ready:
+            return self._card(part, teams_cards.user_summary_card(uc.facts_of(r), r.notes, r.email, draft.id))
+        todo = list(r.problems) + ([f"Still needed: {', '.join(r.missing)}."] if r.missing else [])
+        return self._card(part, self._user_form(draft, data, ctx, todo))
+
+    def _user_draft_message(self, store, user, message, draft, ctx) -> Optional[str]:
+        """A message while a new-user draft is open: yes creates, cancel / no drops, Key: value lines fill it in.
+        None when the message is about something else (handled as usual; the draft waits)."""
+        from database.agent_store import _utcnow
+        from services import user_changes as uc
+        from services import pm_changes as pc
+        text = message.text or ""
+        if uc.new_user_intent(text) is not None:
+            return None                    # "new user ..." again: starts over (handled as a command)
+        kind = classify_reply(text)
+        if uc.is_cancel(text) or pc.is_cancel(text) or kind == "no":
+            if not self.dry_run:
+                draft.status, draft.updated_at = "cancelled", _utcnow()
+            part = "<p>OK, the new user is cancelled; nothing was created in TaskSprint.</p>"
+        elif kind == "yes":
+            if not pc_is_change_yes(text):
+                part = "<p>This creates a TaskSprint user, so I need a clear <b>yes</b> (or <b>cancel</b>).</p>"
+            else:
+                part = self._create_user(store, user, draft, json.loads(draft.data or "{}"), ctx)
+        else:
+            got = uc.parse_lines(text)
+            if not got:
+                return None
+            data = {**json.loads(draft.data or "{}"), **got}
+            if not self.dry_run:
+                draft.data, draft.updated_at = json.dumps(data), _utcnow()
+            part = self._user_reply(draft, data, ctx)
+        self._mark(store, [message], user.id, "new_user", part)
+        return part
+
+    def _user_card(self, store, user, value: Dict, ctx) -> str:
+        """A button or the form of the new-user card."""
+        from database.agent_store import _utcnow
+        from services import user_changes as uc
+        draft = self._open_user_draft(store, user.id)
+        if draft is None or value.get("draft") != draft.id:
+            return "<p>That new user is already created or cancelled. Send <b>new user</b> to start again.</p>"
+        if not self._may_add_users(user):
+            return "<p>Adding TaskSprint users from the chat is not switched on for you.</p>"
+        data = json.loads(draft.data or "{}")
+        action = value.get("action")
+        if action == "user_cancel":
+            if not self.dry_run:
+                draft.status, draft.updated_at = "cancelled", _utcnow()
+            return "<p>OK, the new user is cancelled; nothing was created in TaskSprint.</p>"
+        if action == "user_create":
+            return self._create_user(store, user, draft, data, ctx)
+        if action == "user_edit":
+            return self._card("<p>Change the details and press Check details.</p>", self._user_form(draft, data, ctx))
+        supervisors = self._new_user_lookups()[3]
+        data = uc.from_form(data, value, {u.id: u.name for u in supervisors})
+        if not self.dry_run:
+            draft.data, draft.updated_at = json.dumps(data), _utcnow()
+        return self._user_reply(draft, data, ctx)
+
+    def _create_user(self, store, user, draft, data: Dict, ctx) -> str:
+        """Invite the user in TaskSprint (after Create user / yes); checked again first."""
+        from database.agent_store import _utcnow
+        from services import user_changes as uc
+        if not self._may_add_users(user):
+            return "<p>Adding TaskSprint users from the chat is not switched on for you.</p>"
+        r = self._resolve_user(data, ctx)
+        if not r.ready:
+            return self._user_reply(draft, data, ctx)
+        if self.dry_run:
+            return f"<p>(dry run) would create TaskSprint user {uc.esc(r.name)} ({uc.esc(r.email)}).</p>"
+        client = self._client or self._get_client()
+        try:
+            made = client.invite_user(r.body())
+        except TaskSprintError as exc:
+            logger.error(f"Creating TaskSprint user {r.email} for {user.name} failed: {exc}")
+            if uc.partly_created(str(exc)):
+                draft.status, draft.updated_at = "created", _utcnow()
+                store.commit()
+                return (f"<p>TaskSprint created <b>{uc.esc(r.name)}</b> but then said: {uc.esc(exc)}. Please check "
+                        "the user in TaskSprint (Users) and re-send the invite from there if needed.</p>")
+            return (f"<p>TaskSprint did not create the user: {uc.esc(exc)}. Change the details, or "
+                    "<b>cancel</b>.</p>")
+        new_id = (made or {}).get("id")
+        draft.status, draft.new_user_id, draft.updated_at = "created", new_id, _utcnow()
+        store.commit()
+        logger.info(f"{user.name}: created TaskSprint user {r.name} (id {new_id}, {r.role['name']}).")
+        return uc.created_html(r, new_id)
 
     def _pm_project(self, intent, ctx):
         """The project named in a PM command, checked against the projects they may see (None = all of theirs)."""
