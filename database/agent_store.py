@@ -159,6 +159,16 @@ class ChatProjectDraft(Base):
     updated_at = Column(DateTime, nullable=False, default=_utcnow)
 
 
+class ManagementReportSnapshot(Base):
+    """The numbers of a sent management report, so next week's "previous week" matches what was reported."""
+    __tablename__ = "management_report_snapshots"
+
+    id = Column(Integer, primary_key=True)
+    week_start = Column(Date, nullable=False, unique=True, index=True)
+    data = Column(Text, nullable=False)                         # JSON: the snapshot numbers
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+
+
 class ChatUserDraft(Base):
     """A new TaskSprint user a PM / manager is filling in from the Agent chat; invited after Create user / yes."""
     __tablename__ = "chat_user_drafts"

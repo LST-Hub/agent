@@ -21,9 +21,12 @@ def _env_int(name: str, default: int) -> int:
     return int(value) if value else default
 
 
-@dataclass
+@dataclass(repr=False)
 class DatabaseConfig:
     """Database connection parameters."""
+
+    def __repr__(self) -> str:      # never print values: they include passwords and keys
+        return "DatabaseConfig(<hidden>)"
     url: str = field(default_factory=lambda: os.getenv("DATABASE_URL", ""))
     
     @property
@@ -46,9 +49,12 @@ class DatabaseConfig:
     def password(self) -> str:
         return urlparse(self.url).password or ""
 
-@dataclass
+@dataclass(repr=False)
 class SMTPConfig:
     """Email server configuration."""
+
+    def __repr__(self) -> str:      # never print values: they include passwords and keys
+        return "SMTPConfig(<hidden>)"
     service: str = field(default_factory=lambda: os.getenv("EMAIL_SERVICE"))
     host: str = field(default_factory=lambda: os.getenv("EMAIL_SERVER_HOST"))
     port: int = field(default_factory=lambda: _env_int("EMAIL_SERVER_PORT", 465))
@@ -58,18 +64,24 @@ class SMTPConfig:
     password: str = field(default_factory=lambda: os.getenv("EMAIL_SERVER_PASSWORD"))
     from_email: str = field(default_factory=lambda: os.getenv("EMAIL_FROM", os.getenv("EMAIL_SERVER_USER")))
 
-@dataclass
+@dataclass(repr=False)
 class AIConfig:
     """AI/LLM configuration."""
+
+    def __repr__(self) -> str:      # never print values: they include passwords and keys
+        return "AIConfig(<hidden>)"
     api_key: str | None = field(default_factory=lambda: os.getenv("OPENAI_API_KEY"))
     # Model used to extract allocations from Teams messages
     extraction_model: str = field(default_factory=lambda: (os.getenv("OPENAI_EXTRACTION_MODEL") or "gpt-4.1-mini").strip())
     # PM / management questions in the Agent chat: lookups, comparisons and arithmetic need the larger model
     assistant_model: str = field(default_factory=lambda: (os.getenv("OPENAI_ASSISTANT_MODEL") or "gpt-4.1").strip())
 
-@dataclass
+@dataclass(repr=False)
 class AppSettings:
     """Global application settings."""
+
+    def __repr__(self) -> str:      # never print values: they include passwords and keys
+        return "AppSettings(<hidden>)"
     db: DatabaseConfig = field(default_factory=DatabaseConfig)
     smtp: SMTPConfig = field(default_factory=SMTPConfig)
     ai: AIConfig = field(default_factory=AIConfig)
@@ -149,6 +161,13 @@ class AppSettings:
     weekly_status_to: str = field(default_factory=lambda: os.getenv("WEEKLY_STATUS_TO", ""))
     # SharePoint link to the PM's status workbook: each week is added as a new tab (empty = Excel attachment only)
     weekly_status_workbook_url: str = field(default_factory=lambda: os.getenv("WEEKLY_STATUS_WORKBOOK_URL", ""))
+
+    # who gets the Weekly Management Intelligence Report (empty = PM_EMAIL)
+    management_report_to: str = field(default_factory=lambda: os.getenv("MANAGEMENT_REPORT_TO", ""))
+
+    def get_management_report_to(self) -> List[str]:
+        emails = [e.strip() for e in self.management_report_to.split(",") if e.strip()]
+        return emails or self.get_pm_email()
 
     def get_weekly_status_to(self) -> List[str]:
         emails = [e.strip() for e in self.weekly_status_to.split(",") if e.strip()]

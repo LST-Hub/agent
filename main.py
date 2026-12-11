@@ -281,6 +281,12 @@ def main():
                      if "--week-start" in sys.argv else None)
             agent = WeeklyStatusAgent(dry_run="--dry-run" in sys.argv, week_start=start)
             agent.check_workbook() if "--check-workbook" in sys.argv else agent.run()
+        elif command == "management-report":
+            from datetime import date as _date
+            from agents.management_report_agent import ManagementReportAgent
+            start = _date.fromisoformat(arg_value("--week-start")) if arg_value("--week-start") else None
+            ManagementReportAgent(dry_run="--dry-run" in sys.argv, week_start=start,
+                                  email_to=arg_value("--email-to")).run()
         elif command == "tasksprint-check":
             from agents.chat_allocation_agent import tasksprint_check
             tasksprint_check(int(sys.argv[sys.argv.index("--user") + 1]) if "--user" in sys.argv else None)
@@ -293,7 +299,7 @@ def main():
             print_tree(".")
         else:
             print(f"Unknown command: {command}")
-            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, chat-timesheets, tasksprint-check, audit, weekly-status, monday-summary, tree")
+            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, chat-timesheets, tasksprint-check, audit, weekly-status, management-report, monday-summary, tree")
             sys.exit(1)
     except Exception as e:
         logger.error(f"Error executing {command} agent: {e}", exc_info=True)
