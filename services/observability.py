@@ -152,7 +152,10 @@ class _Completions:
             return self._once(**{**kw, "model": other})
 
     def _once(self, **kw):
-        from services import ai_router
+        from services import ai_router, guardrails
+        guardrails.check_budget(self._feature)    # OPENAI_DAILY_BUDGET_USD
+        kw, findings = guardrails.guard_request(kw, self._feature)    # private data, injection, safety rule
+        guardrails.report(self._feature, findings)
         kw = ai_router.adapt(kw)                  # GPT-5 settings (services/ai_router.py)
         started = time.monotonic()
         try:

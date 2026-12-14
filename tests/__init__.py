@@ -5,3 +5,5 @@ os.environ["OBSERVABILITY"] = "off"  # ... nor to ai_usage / job_runs, and send 
 os.environ.pop("OPS_ALERT_TO", None)
 os.environ["LOOKUP_CACHE_SECONDS"] = "0"   # no cached TaskSprint reads between tests
 os.environ["AI_ROUTER"] = "off"            # one model, as the tests expect (the router has its own tests)
+os.environ["GUARDRAILS"] = "off"           # prompts sent as written (the guardrails have their own tests)
+os.environ.pop("OPENAI_DAILY_BUDGET_USD", None)

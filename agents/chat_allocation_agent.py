@@ -47,6 +47,7 @@ from services.chat_allocations import (
 )
 from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
 from services.management_report import is_report_request as mr_is_report_request
+from services import guardrails
 from services import chat_timesheets as cts
 from services import teams_cards
 from services import pm_commands as pmc
@@ -353,6 +354,18 @@ class ChatAllocationAgent:
                 flush()
                 parts.append(self._card_submit(store, teams, email, user, m, value, sheet if timesheet_on else None, ctx))
                 sheet = self._open_timesheet(store, user.id) if timesheet_on else None
+                continue
+            allowed, tell = guardrails.allow_message(email)      # CHAT_RATE_LIMIT_PER_HOUR (buttons are not counted)
+            if not allowed:
+                flush()
+                note = guardrails.RATE_LIMIT_HTML if tell else ""
+                self._mark(store, [m], user.id, "rate_limited", note)
+                if tell:
+                    logger.warning(f"{email} reached the chat rate limit")
+                    from services import audit
+                    audit.record("guardrail", target=email, params={"rate_limit": guardrails.rate_limit()},
+                                 result="messages paused")
+                    parts.append(note)
                 continue
             if timesheet_on and cts.timesheet_request(m.text):    # "timesheet": start (again) today's timesheet
                 flush()

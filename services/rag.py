@@ -95,7 +95,10 @@ class Embedder:
 
     def __call__(self, texts: Sequence[str]) -> List[List[float]]:
         import time
-        from services import observability
+        from services import guardrails, observability
+        guardrails.check_budget(self.feature)
+        texts, findings = guardrails.guard_inputs(texts)          # no personal data or secrets to OpenAI
+        guardrails.report(self.feature, findings)
         started = time.monotonic()
         try:
             r = self.client.embeddings.create(model=self.model, input=list(texts), dimensions=self.dims)

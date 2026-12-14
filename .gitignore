@@ -234,3 +234,6 @@ Weekly_Project_Status_Report*.xlsx
 Weekly_Project_Status_Report*.csv
 weekly_status_*.html
 ~$*
+
+# agent-db backups on the VPS (pg_dump)
+backups/

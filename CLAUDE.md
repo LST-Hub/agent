@@ -130,6 +130,15 @@ Teams login) lives in its own PostgreSQL `agent-db`.
     (`ai_router.adapt`): no `max_tokens` (max_completion_tokens), `OPENAI_REASONING_EFFORT` (default none, as fast as
     gpt-4.1), temperature only without reasoning, and with function tools always none (chat completions refuses
     more). Prices for the cost estimate are in `services/observability.py` `PRICES`.
+  - Guardrails (`services/guardrails.py`, applied to every OpenAI call in `observability.tracked` and to RAG
+    embeddings): personal data and secrets are removed before text goes to OpenAI (emails outside
+    `GUARDRAIL_EMAIL_DOMAINS`, default lstconsultancy.com; phones; card / Aadhaar / PAN numbers; keys, passwords);
+    instruction-like text in descriptions, chat and lookup results ("ignore previous instructions", "you are now")
+    is replaced and every system prompt ends with a SAFETY rule; `OPENAI_DAILY_BUDGET_USD` (0 = no limit) stops AI
+    calls for the rest of the UTC day once reached (fixed fallbacks keep working; OPS_ALERT_TO is told);
+    `CHAT_RATE_LIMIT_PER_HOUR` (default 60) per person in the Agent chat; a PM answer with numbers but no lookup is
+    asked again with a lookup required. The person's own timesheet, plan and new-project text is never rewritten.
+    Findings: `audit --action guardrail`. `GUARDRAILS=off` turns them off (tests).
   - Cache + router (`services/ai_router.py`, `services/lookup_cache.py`): `AI_ROUTER` (off by default | on) sends short plain PM
     questions to `OPENAI_SIMPLE_MODEL` (default the extraction model) and summaries, comparisons, reasons and advice to
     the assistant model; an empty or "could not find" answer from the small model is asked again on the main one.

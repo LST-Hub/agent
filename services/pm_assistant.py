@@ -968,9 +968,19 @@ class OpenAIPmAssistant:
         """The answer, from the model the router picks; an unsure answer from the cheaper model is asked again with
         the main model (services/ai_router.py)."""
         from services import ai_router
+        from services import guardrails
         model = ai_router.choose(question, self.model)
         self.last_model = model
+        before = len(data.calls) if isinstance(data.calls, list) else None
         html_answer = self._answer(question, context, data, model)
+        if before is not None and guardrails.unbacked_numbers(getattr(self, "last_text", ""), len(data.calls) - before):
+            # numbers without any lookup cannot come from TaskSprint: ask again, a lookup required this time
+            logger.info(f"PM question from {data.user.name}: numbers without a lookup; asking again with a lookup")
+            data.calls.append({"lookup": "guardrail", "asked_again": "numbers without a lookup"})
+            from services import audit
+            audit.record("guardrail", target=data.user.name, params={"question": question[:200]},
+                         result="numbers without a lookup: asked again")
+            return self._answer(question, context, data, model, force_lookup=True)
         if model != self.model and ai_router.unsure(getattr(self, "last_text", "")):
             logger.info(f"PM question from {data.user.name}: {model} was unsure; asking {self.model}")
             self.last_model = self.model
@@ -978,15 +988,16 @@ class OpenAIPmAssistant:
             html_answer = self._answer(question, context, data, self.model)
         return html_answer
 
-    def _answer(self, question: str, context: Sequence, data: PmData, model: str) -> str:
+    def _answer(self, question: str, context: Sequence, data: PmData, model: str, force_lookup: bool = False) -> str:
         messages = [{"role": "system", "content": system_prompt(data.user, data.ctx, data.today)}]
         from services.chat_context import day_context
         for m, text in day_context(context, per_message=1500):
             messages.append({"role": "user" if m.sender == data.user.name else "assistant", "content": text})
         messages.append({"role": "user", "content": question[:2000]})
-        for _ in range(MAX_ROUNDS):
+        for round_no in range(MAX_ROUNDS):
+            extra = {"tool_choice": "required"} if force_lookup and round_no == 0 else {}
             msg = self.client.chat.completions.create(model=model, temperature=0, messages=messages,
-                                                      tools=TOOLS).choices[0].message
+                                                      tools=TOOLS, **extra).choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
             if not calls:
                 self.last_text = msg.content or ""
