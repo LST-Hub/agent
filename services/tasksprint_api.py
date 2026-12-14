@@ -86,6 +86,9 @@ class TaskSprintClient:
             body = r.json()
         except ValueError:
             raise TaskSprintError(f"{method} {path}: TaskSprint answered {r.status_code} without JSON")
+        if method.upper() != "GET":                 # the agent changed TaskSprint: cached reads are out of date
+            from services import lookup_cache
+            lookup_cache.clear()
         if r.status_code != 200 or not body.get("success"):
             raise TaskSprintError(f"{method} {path}: {r.status_code} {body.get('message') or ''}".strip())
         return body.get("data")

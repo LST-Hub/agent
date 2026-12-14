@@ -816,7 +816,8 @@ class ChatAllocationAgent:
     def _pm_ask(self, store, teams, email, user, message, intent: Intent, ctx, earlier) -> str:
         """Any data question from a PM / management: the AI picks read-only lookups, the code limits them."""
         from services.pm_assistant import PmData
-        data = PmData(user, ctx, self.today, lambda: next(get_db_session()),
+        from services.lookup_cache import caching
+        data = PmData(user, ctx, self.today, lambda: caching(next(get_db_session())),
                       pending_plans=lambda day: self._pending_lines(store, day))
         try:
             part = self._get_assistant().answer(message.text, earlier, data)

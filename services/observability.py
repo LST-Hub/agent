@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 # USD per 1M tokens: (input, cached input, output). Longest matching prefix wins ("gpt-4.1-mini-2025-04-14").
 PRICES = {
+    "gpt-5.5": (5.00, 0.50, 30.00),
+    "gpt-5.4-mini": (0.75, 0.075, 4.50),
     "gpt-4.1": (2.00, 0.50, 8.00),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gpt-4.1-nano": (0.10, 0.025, 0.40),
@@ -134,9 +136,31 @@ class _Completions:
         self._inner, self._feature, self._record = inner, feature, record
 
     def create(self, **kw):
+        """One call, recorded; on a rate limit, timeout or server error one more try with the fallback model
+        (services/ai_router.py), recorded too."""
+        from services import ai_router
+        try:
+            return self._once(**kw)
+        except Exception as exc:
+            other = ai_router.fallback_for(kw.get("model", "")) if ai_router.retryable(exc) else None
+            if not other:
+                raise
+            logger.warning(f"OpenAI {kw.get('model')} failed ({type(exc).__name__}); trying {other}")
+            return self._once(**{**kw, "model": other})
+
+    def _once(self, **kw):
+        from services import ai_router
+        kw = ai_router.adapt(kw)                  # GPT-5 settings (services/ai_router.py)
         started = time.monotonic()
         try:
-            response = self._inner.create(**kw)
+            try:
+                response = self._inner.create(**kw)
+            except Exception as exc:              # one unsupported setting: once more without it
+                relaxed = ai_router.relax(kw, exc)
+                if relaxed is None:
+                    raise
+                logger.warning(f"OpenAI {kw.get('model')} refused a setting; trying without it: {str(exc)[:160]}")
+                response = self._inner.create(**relaxed)
         except Exception as exc:
             self._record(self._feature, kw.get("model", ""), ms=(time.monotonic() - started) * 1000, ok=False,
                          error=f"{type(exc).__name__}: {exc}")

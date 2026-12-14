@@ -124,7 +124,18 @@ Teams login) lives in its own PostgreSQL `agent-db`.
   - Test recipients and email transport settings (`EMAIL_TRANSPORT` smtp|graph, `GRAPH_SENDER_MAILBOX`).
   - Teams app: `BOT_APP_ID`, `BOT_APP_PASSWORD` (secret), `BOT_TENANT_ID` (default `TENANT_ID`), `BOT_HOST`,
     `TEAMS_SEND_VIA` (user | auto | bot), `BOT_APP_TYPE` (SingleTenant, the default, for an Azure Bot and for bots made in the Teams Developer Portal now; MultiTenant only for an old multi-tenant registration. Wrong type: messages arrive but every call back to Teams gets 401).
-  - `OPENAI_ASSISTANT_MODEL`: model for PM / management questions in the Agent chat (default gpt-4.1; the rest uses `OPENAI_EXTRACTION_MODEL`, default gpt-4.1-mini).
+  - `OPENAI_ASSISTANT_MODEL`: model for PM / management questions and the management report narrative (default gpt-5.5;
+    the rest uses `OPENAI_EXTRACTION_MODEL`, default gpt-5.4-mini). GPT-5 settings are adapted in one place
+    (`ai_router.adapt`): no `max_tokens` (max_completion_tokens), `OPENAI_REASONING_EFFORT` (default none, as fast as
+    gpt-4.1), temperature only without reasoning, and with function tools always none (chat completions refuses
+    more). Prices for the cost estimate are in `services/observability.py` `PRICES`.
+  - Cache + router (`services/ai_router.py`, `services/lookup_cache.py`): `AI_ROUTER` (off by default | on) sends short plain PM
+    questions to `OPENAI_SIMPLE_MODEL` (default the extraction model) and summaries, comparisons, reasons and advice to
+    the assistant model; an empty or "could not find" answer from the small model is asked again on the main one.
+    Every OpenAI call that hits a rate limit, timeout or server error is tried once on `OPENAI_FALLBACK_MODEL`
+    (default the other family: gpt-5.5 -> gpt-4.1, gpt-5.4-mini -> gpt-4.1-mini). The PM assistant's TaskSprint SELECTs are cached for `LOOKUP_CACHE_SECONDS`
+    (default 120, 0 = off; raw rows, scoping applies after; cleared by every TaskSprint write the agent makes). Its
+    system prompt keeps the fixed instructions first and the asker / date part last, for OpenAI's prompt cache.
 - `data/teams_aliases.json`: Teams chat spelling -> exact TaskSprint person or project name.
 - `data/holidays.json`: company holidays, plus floaters `{"type": "floater", "employee_ids": [..]}`.
 - `data/employee_skills.json`: skills and roles for the forecast.

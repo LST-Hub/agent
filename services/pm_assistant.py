@@ -687,8 +687,11 @@ class PmData:
         return result
 
 
-SYSTEM_PROMPT = """You answer questions from {who} in a Microsoft Teams chat with LST Consultancy's operations agent.
-TODAY: {today} ({weekday}). The asker: {name}. {scope}
+# The fixed instructions come first and everything that changes per asker or day (ABOUT THIS CHAT) last, so the
+# long fixed part is the same for every question and OpenAI's prompt cache can reuse it (cheaper, faster).
+SYSTEM_PROMPT = """You answer questions from project managers and management in a Microsoft Teams chat with LST
+Consultancy's operations agent. Who is asking, what they may see, today's date and the exact dates of the usual
+periods are under ABOUT THIS CHAT at the end.
 
 Use the lookups for every number, name and date in your answer; never guess or reuse numbers from memory.
 Which lookup:
@@ -717,7 +720,7 @@ Which lookup:
 - utilisation, billable share, billable vs idle for a past period: hours with group_by ["person", "billable"]
   (utilisation = billable hours / all logged hours, or / 8 h per working day if they ask against capacity; say which).
 - approved / unapproved / pending / draft hours: hours with group_by ["status"] (add "pm" or "project" to rank).
-  "Right now", "still pending", "sitting" or no dates = the last 90 days up to today ({approval_from} to {today});
+  "Right now", "still pending", "sitting" or no dates = the last 90 days up to today (APPROVAL WINDOW at the end);
   say so.
 - with group_by including "billable", rank people by billable_share (already computed, lowest first).
 - any other hours question: hours, with the people, projects, tasks and dates the question names.
@@ -739,8 +742,7 @@ date, estimate vs logged, the day and hours); say plainly when none do.
 Answer only what was asked; do not add other lookups' results.
 Earlier chat messages are context: a short follow-up ("for sachin", "and last week?") repeats the earlier question with
 the change.
-Dates (worked out for you; use them exactly):
-{ranges}
+Dates: the usual periods are worked out for you under DATES at the end; use them exactly.
 "1st week of a month" = the 1st to the 7th, "2nd week" = 8th to 14th, "first half" = 1st to 15th. "From <month>" or
 "since <date>" = from that day to today. Quarters are calendar quarters (Q1 = Jan-Mar ...) unless they say financial
 year (FY Q1 = Apr-Jun). If a question names no dates, use this month for hours and last week for timesheet gaps,
@@ -817,9 +819,20 @@ def system_prompt(user, ctx: Dict, today: date) -> str:
                  if pid in set(ctx.get("member_ids") or ()) for t in ts if t.get("assigned"))
     if own:
         scope += (" Tasks the asker works on themselves (for 'my tasks' questions): " + "; ".join(own[:80]) + ".")
-    return SYSTEM_PROMPT.format(who=who, today=today.isoformat(),
-                                approval_from=(today - timedelta(days=90)).isoformat(), weekday=f"{today:%A}", name=user.name, scope=scope,
-                                ranges=date_ranges(today))
+    return SYSTEM_PROMPT + ABOUT_CHAT.format(who=who, today=today.isoformat(),
+                                             approval_from=(today - timedelta(days=90)).isoformat(),
+                                             weekday=f"{today:%A}", name=user.name, scope=scope,
+                                             ranges=date_ranges(today))
+
+
+ABOUT_CHAT = """
+
+ABOUT THIS CHAT
+TODAY: {today} ({weekday}). The asker: {name} ({who}). {scope}
+APPROVAL WINDOW ("right now", "still pending", no dates): {approval_from} to {today}.
+DATES (use them exactly):
+{ranges}
+"""
 
 
 def date_ranges(today: date) -> str:
@@ -889,13 +902,27 @@ class OpenAIPmAssistant:
         self.client, self.model = client, model
 
     def answer(self, question: str, context: Sequence, data: PmData) -> str:
+        """The answer, from the model the router picks; an unsure answer from the cheaper model is asked again with
+        the main model (services/ai_router.py)."""
+        from services import ai_router
+        model = ai_router.choose(question, self.model)
+        self.last_model = model
+        html_answer = self._answer(question, context, data, model)
+        if model != self.model and ai_router.unsure(getattr(self, "last_text", "")):
+            logger.info(f"PM question from {data.user.name}: {model} was unsure; asking {self.model}")
+            self.last_model = self.model
+            data.calls.append({"lookup": "router", "escalated_to": self.model})
+            html_answer = self._answer(question, context, data, self.model)
+        return html_answer
+
+    def _answer(self, question: str, context: Sequence, data: PmData, model: str) -> str:
         messages = [{"role": "system", "content": system_prompt(data.user, data.ctx, data.today)}]
         from services.chat_context import day_context
         for m, text in day_context(context, per_message=1500):
             messages.append({"role": "user" if m.sender == data.user.name else "assistant", "content": text})
         messages.append({"role": "user", "content": question[:2000]})
         for _ in range(MAX_ROUNDS):
-            msg = self.client.chat.completions.create(model=self.model, temperature=0, messages=messages,
+            msg = self.client.chat.completions.create(model=model, temperature=0, messages=messages,
                                                       tools=TOOLS).choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
             if not calls:
@@ -916,7 +943,7 @@ class OpenAIPmAssistant:
                             f"{'error: ' + result['error'] if 'error' in result else 'ok'}")
                 messages.append({"role": "tool", "tool_call_id": c.id,
                                  "content": json.dumps(result, default=str)[:30000]})
-        msg = self.client.chat.completions.create(model=self.model, temperature=0, messages=messages,
+        msg = self.client.chat.completions.create(model=model, temperature=0, messages=messages,
                                                   tools=TOOLS, tool_choice="none").choices[0].message
         self.last_text = msg.content or ""
         return text_html(msg.content)

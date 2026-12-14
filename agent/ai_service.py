@@ -59,7 +59,7 @@ Write a concise summary of the work completed:"""
 
         try:
             response = self.client.chat.completions.create(
-                model="gpt-4.1-mini",
+                model=settings.ai.extraction_model,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
