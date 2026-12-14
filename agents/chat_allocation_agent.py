@@ -2658,8 +2658,11 @@ class ChatAllocationAgent:
         if self.dry_run:
             return
         for m in messages:
+            text = getattr(m, "text", "") or ""
+            text = "(card button)" if text.startswith("[[card]]") else re.sub(r"<[^>]+>", " ", text).strip()[:2000]
             store.add(ChatAllocationMessage(message_id=m.id, user_id=user_id, work_date=self.today,
-                                            status=status[:STATUS_LEN], reply=reply))
+                                            status=status[:STATUS_LEN], reply=reply, text=text,
+                                            sent_at=getattr(m, "sent_at", None)))
         store.commit()
 
 

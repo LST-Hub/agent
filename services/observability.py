@@ -405,7 +405,15 @@ def collect(days: int = 7, now: datetime = None, session_factory=None) -> Dict:
         total["cost"] += u.cost_usd or 0
         total["unpriced"] += 1 if u.cost_usd is None and u.ok else 0
     from utils.date_utils import is_holiday
-    return {"since": since, "now": now, "days": days, "jobs": sorted(jobs.values(), key=lambda j: j["command"]),
+    try:
+        from services import misreads
+        misread = misreads.collect(since, _session_factory(session_factory),
+                                   None if session_factory is not None else misreads.tasksprint_names)
+    except Exception as exc:                         # never stops the summary
+        logger.warning(f"Misunderstood messages not read: {exc}")
+        misread = []
+    return {"misread": misread, "since": since, "now": now, "days": days,
+            "jobs": sorted(jobs.values(), key=lambda j: j["command"]),
             "features": sorted(by_feature.values(), key=lambda f: -f["cost"]), "by_day": sorted(by_day.items()),
             "by_actor": sorted(by_actor.items(), key=lambda a: -a[1])[:10], "total": total,
             "missed": missed_jobs(now, last_ok, seen, is_holiday)}
@@ -440,6 +448,13 @@ def status_text(s: Dict) -> str:
         lines += ["", "AI cost per day: " + ", ".join(f"{d:%a %d} ${c:.2f}" for d, c in s["by_day"])]
     if s["by_actor"]:
         lines += ["AI cost by who asked: " + ", ".join(f"{a} ${c:.2f}" for a, c in s["by_actor"] if c)]
+    from services.misreads import WHY
+    misread = s.get("misread") or []
+    lines += ["", f"Possibly misunderstood chat messages: {len(misread)}" +
+              (" (add them to data/evals/chat_cases.json with the right action)" if misread else "")]
+    for m in misread:
+        lines.append(f"  {_t(m['when'])}  {m['who'][:20]:20} {WHY[m['why']]:22} {m['text'][:70]!r}")
+        lines.append(f"  {'':40} agent: {m['reply'][:90]}")
     return "\n".join(lines)
 
 
@@ -478,6 +493,17 @@ def status_html(s: Dict) -> str:
     if s["by_actor"]:
         parts.append("<p><b>AI cost by who asked</b></p>" + table(
             ["Who", "Cost $"], [[a, f"{c:.2f}"] for a, c in s["by_actor"] if c]))
+    from services.misreads import WHY
+    misread = s.get("misread") or []
+    if misread:
+        parts.append(f"<p><b>Possibly misunderstood chat messages ({len(misread)})</b>: the agent could not help, "
+                     "the person asked again within a few minutes, or it failed. Add each one to the test set "
+                     "(data/evals/chat_cases.json) with the right action, then fix.</p>" + table(
+                         ["When (office time)", "Who", "Why", "Message", "Agent replied"],
+                         [[_t(m["when"]), m["who"], WHY[m["why"]], m["text"][:200], m["reply"][:200]]
+                          for m in misread]))
+    else:
+        parts.append("<p><b>Possibly misunderstood chat messages</b>: none this week.</p>")
     return "".join(parts)
 
 

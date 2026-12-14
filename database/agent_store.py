@@ -114,6 +114,8 @@ class ChatAllocationMessage(Base):
     written = Column(Text)                        # rows sent to TaskSprint: project/task/seconds
     reply = Column(Text)                          # what the agent answered
     processed_at = Column(DateTime, nullable=False, default=_utcnow)
+    text = Column(Text)                           # what the person wrote (for the misunderstood-messages list)
+    sent_at = Column(DateTime)                    # when they wrote it (office time)
 
 
 class ChatPendingPlan(Base):
@@ -311,6 +313,19 @@ class BotMessage(Base):
 _session_factory = None
 
 
+# Columns added to tables that already exist (create_all only creates missing tables).
+NEW_COLUMNS = [("chat_allocation_messages", "text", "TEXT"), ("chat_allocation_messages", "sent_at", "TIMESTAMP")]
+
+
+def _add_columns(engine) -> None:
+    if engine.dialect.name != "postgresql":
+        return
+    from sqlalchemy import text as sql
+    with engine.begin() as conn:
+        for table, column, kind in NEW_COLUMNS:
+            conn.execute(sql(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {kind}"))
+
+
 def get_agent_session(url: str = None):
     """Return a session on the agent store, creating tables on first use."""
     global _session_factory
@@ -320,5 +335,6 @@ def get_agent_session(url: str = None):
             raise ValueError("AGENT_DATABASE_URL environment variable is not set")
         engine = create_engine(url, pool_pre_ping=True)
         Base.metadata.create_all(engine)
+        _add_columns(engine)
         _session_factory = sessionmaker(bind=engine)
     return _session_factory()
