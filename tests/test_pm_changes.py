@@ -500,6 +500,53 @@ class ChatFlowTests(unittest.TestCase):
         self.say("undo", client)
         self.assertEqual(client.calls, [])
 
+    def test_add_intent(self):
+        self.assertEqual(pc.add_intent("Hi please add Sakshi and Shubham to Plaid Project in task sprint"),
+                         (["Sakshi", "Shubham"], "Plaid Project", ""))
+        self.assertEqual(pc.add_intent("assign Poonam to task Testing in Protecta"), (["Poonam"], "Protecta", "Testing"))
+        self.assertEqual(pc.add_intent("please add Mayur to Protecta - Testing"), (["Mayur"], "Protecta", "Testing"))
+        for text in ("add me to Protecta", "add task SOC 2 to Protecta", "add Poonam", "add them to it",
+                     "add 2h to Protecta", "add a description to my timesheet"):
+            self.assertIsNone(pc.add_intent(text), text)
+        self.assertEqual(pc.remove_intent("Hello agent, remove Mayur from Protecta"), (["Mayur"], "Protecta", ""))
+        from services import pm_commands as pmc
+        self.assertEqual(pmc.keyword_intent("Hi please add Ravi to Protecta", True).intent, "add_people")
+        self.assertIsNone(pmc.keyword_intent("Hi please add Ravi to Protecta", False))  # employees: not a command
+        self.assertEqual(pmc.keyword_intent("add Poonam", True).intent, "approve")      # a reply to the agent
+
+    def test_add_to_project_after_yes_and_undo(self):
+        self.remove_setup()                                     # Protecta members: 60, 61, 62
+        client = FakeChangeClient()
+        ask = self.say("Hi please add Ravi Patil and Poonam to Protecta Project in task sprint", client).sent[0][1]
+        self.assertIn("Poonam Shah is already on Protecta", ask)
+        self.assertIn("Add <b>Ravi Patil</b> to project <b>Protecta</b> in TaskSprint?", ask)
+        self.assertEqual(client.calls, [])                      # nothing before yes
+        self.assertIn("need a clear", self.say("ok", client).sent[0][1])
+        done = self.say("yes", client).sent[0][1]
+        self.assertEqual(client.calls, [("project", 1, [63])])
+        self.assertIn("Ravi Patil added to project Protecta", done)
+        client.calls.clear()
+        back = self.say("undo", client).sent[0][1]
+        self.assertEqual(client.calls, [("remove_project", 1, [63])])
+        self.assertIn("Ravi Patil off project Protecta again", back)
+
+    def test_add_to_a_task_and_limits(self):
+        self.remove_setup()                                     # Testing: only Poonam (62)
+        client = FakeChangeClient()
+        ask = self.say("add Ravi and Mayur to Protecta - Testing", client).sent[0][1]
+        self.assertIn("to task <b>Testing</b> in <b>Protecta</b>", ask)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("project", 1, [63]), ("task", 13, [63, 61])])
+        client.calls.clear()
+        self.assertIn("not one of your projects", self.say("add Ravi to Apollo", client).sent[0][1])
+        self.pm_of = {1, 3}                                     # Old Project (3) is inactive
+        self.assertIn("an inactive project", self.say("add Ravi to Old Project", client).sent[0][1])
+        self.say("no", client)
+        self.assertIn("could not find a project", self.say("add Ravi to Plaid", client).sent[0][1])
+        self.change_ids = "4"
+        self.assertIn("not switched on", self.say("add Ravi to Protecta", client).sent[0][1])
+        self.assertEqual(client.calls, [])
+
     def test_remove_everyone_from_several_projects_in_one_line(self):
         from agents import chat_allocation_agent as ca
         self.pm_of = {1, 2}

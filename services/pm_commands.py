@@ -332,6 +332,10 @@ def keyword_intent(text: str, is_pm: bool):
         if removing:
             people, project, task = removing[0]
             return Intent("remove", project=project, task=task or None, people=people)
+        adding = pm_changes.add_intents(text)           # "add Sakshi and Shubham to Plaid"
+        if adding:
+            people, project, task = adding[0]
+            return Intent("add_people", project=project, task=task or None, people=people)
     period = period_from_text(text)
     words = key.split()
     if is_pm and ("timesheet" in key or "timsheet" in key) and any(w in key for w in TIMESHEET_GAP_WORDS):

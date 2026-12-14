@@ -165,7 +165,7 @@ def is_inactive_group(name: str) -> bool:
 def remove_intent(text: str) -> Optional[Tuple[List[str], str, str]]:
     """'remove Mayur from Protecta', 'remove Mayur and Poonam from Protecta - Testing', 'remove Mayur from task
     Testing in Protecta' -> (people, project, task or ""). None when the message is not one."""
-    clean = re.sub(r"<[^>]+>", " ", text or "")
+    clean = strip_greeting(re.sub(r"<[^>]+>", " ", text or ""))
     m = _REMOVE.match(clean) or _TAKE_OFF.match(clean)
     if not m:
         m = _REMOVE_IN.match(clean)
@@ -278,9 +278,69 @@ def project_action_intent(text: str) -> Optional[Tuple[str, List[str]]]:
     return (PROJECT_ACTIONS[verb], targets) if targets else None
 
 
+# ------------------------------------------------------------ add people to a project / task (PM, after yes)
+
+_GREETING = re.compile(r"^\s*(?:(?:hi|hii+|hello|hey|dear|good\s+(?:morning|afternoon|evening))\b[\s,!.]*"
+                       r"(?:agent|team|there|ops)?[\s,!.:-]*)+", re.IGNORECASE)
+_ADD = re.compile(r"^\s*" + _POLITE + r"(?:add|assign|put|include|allocate)\s+(?P<people>.+?)\s+"
+                  r"(?:to|into|in|on|onto|as\s+(?:a\s+)?members?\s+(?:of|in|on))\s+(?:the\s+)?(?P<target>.+?)"
+                  r"\s*[.!?]*\s*$", re.IGNORECASE)
+_TASKSPRINT_TAIL = re.compile(r"\s+(?:in|on|at)\s+(?:the\s+)?(?:task\s*sprint|ts|pm\s+tool)\s*$", re.IGNORECASE)
+NOT_PEOPLE_START = ("task", "a task", "new task", "the task", "tasks", "new", "a new", "this", "these", "that", "it",
+                    "him", "her", "them", "both", "all", "everyone", "hours", "a description", "description")
+
+
+def strip_greeting(text: str) -> str:
+    """'Hi please add ...', 'Hello Agent, remove ...' -> the command alone."""
+    return _GREETING.sub("", text or "", count=1).strip()
+
+
+def add_intent(text: str) -> Optional[Tuple[List[str], str, str]]:
+    """'add Sakshi and Shubham to Plaid Project', 'please add Mayur to Protecta - Testing', 'assign Poonam to task
+    Testing in Protecta', 'put Ravi on Protecta in TaskSprint' -> (people, project, task or ""). None when it is
+    not one: 'add me to X' (asking for themselves), 'add task X to Y', 'add him' (a reply to the agent)."""
+    clean = strip_greeting(re.sub(r"<[^>]+>", " ", text or ""))
+    m = _ADD.match(clean)
+    if not m:
+        return None
+    raw = m.group("people").strip(" ,")
+    low = normalize(raw)
+    if not low or any(low == w or low.startswith(w + " ") for w in NOT_PEOPLE_START):
+        return None
+    words = low.split()
+    if {"me", "myself", "my", "i"} & set(words) or len(words) > 16 or re.search(r"\d", raw):
+        return None
+    people = [p.strip(" ,") for p in re.split(r",|\band\b|&", raw) if p.strip(" ,")]
+    target = _TASKSPRINT_TAIL.sub("", m.group("target").strip(" \"'")).strip(" \"'.")
+    if not target or normalize(target) in {"it", "them", "this", "that", "task sprint", "tasksprint"}:
+        return None
+    task = ""
+    t = re.match(r"^task\s+(?P<task>.+?)\s+(?:in|of|on)\s+(?:the\s+)?(?:project\s+)?(?P<project>.+)$", target, re.I)
+    if t:
+        task, target = t.group("task"), t.group("project")
+    elif " - " in target:
+        target, task = [x.strip() for x in target.split(" - ", 1)]
+    target = re.sub(r"^project\s+", "", target, flags=re.I).strip(" \"'")
+    return (people, target, task.strip(" \"'")) if people and target else None
+
+
+def add_intents(text: str) -> List[Tuple[List[str], str, str]]:
+    """Every add command in a message, one per line (or ';')."""
+    clean = re.sub(r"<br\s*/?>|</p>|</div>", "\n", text or "", flags=re.I)
+    clean = re.sub(r"<[^>]+>", " ", clean)
+    out = []
+    for line in re.split(r"[\r\n;]+", clean):
+        line = line.strip(" ,.-\t")
+        if line:
+            got = add_intent(line)
+            if got is not None:
+                out.append(got)
+    return out
+
+
 CHANGE_YES_WORDS = {"yes", "y", "yes please", "yes do it", "do it", "confirm", "confirmed", "yes confirm", "go ahead",
                     "yes go ahead", "yes remove", "yes remove them", "yes deactivate", "yes make inactive",
-                    "yes make them inactive", "yes make active", "haan", "han", "ho"}
+                    "yes make them inactive", "yes make active", "yes add", "yes add them", "haan", "han", "ho"}
 
 
 def is_change_yes(text: str) -> bool:

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import List, Optional, Sequence
 
-PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "new_project", "new_user", "remove", "project_status",
+PM_INTENTS = ("team_today", "not_posted", "remind", "done", "approve", "add_people", "new_project", "new_user", "remove", "project_status",
               "project_health",
               "logged_hours", "idle_hours", "missing_timesheet")
 PERIOD_INTENTS = ("logged_hours", "idle_hours", "missing_timesheet")
@@ -56,6 +56,10 @@ intent:
 - "done": a PM says they have made the change the agent asked for ("done", "added him", "I have assigned the task").
 - "approve": a PM tells the agent to make the change it asked for ITSELF ("add him", "yes add Sachin", "go ahead",
   "create the task", "approve"). people = the names written, if any. Not "done" (the PM made it).
+- "add_people": a PM wants named people put ON a project or a task in TaskSprint ("add Sakshi and Shubham to
+  Plaid", "assign Poonam to Testing in Protecta", "put Ravi on the Acme project"), in any wording, without the agent
+  having asked. people = the names, project = the project (several: comma separated), task = the task if one is
+  named. Not the sender asking for themselves (that is request), not "add him" / "go ahead" (that is approve).
 - "new_project": a PM wants a new project created in TaskSprint ("create a new project Acme Portal", "new project
   for client X"). project = the new project's name as written (null if not given).
 - "new_user": a PM / manager wants a NEW person (account) created in TaskSprint: a new joiner, employee or user
