@@ -139,6 +139,15 @@ Teams login) lives in its own PostgreSQL `agent-db`.
     `CHAT_RATE_LIMIT_PER_HOUR` (default 60) per person in the Agent chat; a PM answer with numbers but no lookup is
     asked again with a lookup required. The person's own timesheet, plan and new-project text is never rewritten.
     Findings: `audit --action guardrail`. `GUARDRAILS=off` turns them off (tests).
+  - `PM_AGENT` (tools by default | rules): with tools, every message from a PM / management (except exact replies:
+    yes / no / undo / cancel / add / done, card buttons, open drafts) goes to ONE AI (`services/pm_assistant.py`) with
+    the read-only lookups plus action tools (add_people, remove_people, change_projects, new_project, new_user,
+    remind_people, approve_request, pm_done, my_plan, my_tasks_list, add_me, fill_my_timesheet, management_report,
+    undo_last_change). An action only becomes the exact command text the fixed handlers read (`pm_changes.command_lines`),
+    so the checks, the yes step and undo are the code's; OpenAI down = the keyword rules. `rules`: the older keyword
+    rules + intent classifier. Test set: `python scripts/eval_chat.py [--mode new|old|both]` grades the first decision
+    for each case in `data/evals/chat_cases.json` (real chat messages: gitignored; ~$1 a run). Add every misread
+    message there before fixing it; a change ships only when the set stays at 100%.
   - Cache + router (`services/ai_router.py`, `services/lookup_cache.py`): `AI_ROUTER` (off by default | on) sends short plain PM
     questions to `OPENAI_SIMPLE_MODEL` (default the extraction model) and summaries, comparisons, reasons and advice to
     the assistant model; an empty or "could not find" answer from the small model is asked again on the main one.

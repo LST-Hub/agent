@@ -24,6 +24,7 @@ Actions (remind, done, saving plans) are not here: they stay fixed commands with
 
 import html
 import json
+from dataclasses import dataclass
 import logging
 import re
 from collections import defaultdict
@@ -865,7 +866,122 @@ def team_not_self(question: str, args: Dict, asker: str) -> Dict:
     return args if len(kept) == len(people) else {**args, "people": kept}
 
 
-def system_prompt(user, ctx: Dict, today: date) -> str:
+_ITEMS = {"type": "array", "items": {"type": "object", "properties": {
+    "people": {**_NAMES, "description": "names as written"},
+    "project": {"type": "string", "description": "the project as written"},
+    "task": {"type": "string", "description": "the task as written, or empty for the whole project"}},
+    "required": ["people", "project"]}}
+
+# Things the asker wants DONE. Calling one ends the AI's turn: the code checks who may do it, shows what will change
+# and waits for a clear yes (services/pm_changes.py and the chat agent). Never a change by itself.
+ACTION_TOOLS = [
+    {"type": "function", "function": {
+        "name": "add_people",
+        "description": "Put existing people ON a project or one of its tasks in TaskSprint ('please add Sakshi and "
+                       "Shubham to Plaid', 'assign Poonam to Testing in Protecta', 'Mayur should also be on Apollo'). "
+                       "Not the asker for themselves (add_me), not a new account (new_user).",
+        "parameters": {"type": "object", "properties": {"items": _ITEMS}, "required": ["items"]}}},
+    {"type": "function", "function": {
+        "name": "remove_people",
+        "description": "Take people OFF a project or task ('remove Mayur from Protecta', 'clean up the inactive users "
+                       "in Presales', 'take everyone off Drew'). people may be ['inactive'] (deactivated accounts) or "
+                       "['everyone'] (all but the PM); project may be 'the above listed projects' or 'all my "
+                       "projects' as written.",
+        "parameters": {"type": "object", "properties": {"items": _ITEMS}, "required": ["items"]}}},
+    {"type": "function", "function": {
+        "name": "change_projects",
+        "description": "Make whole projects inactive (deactivate, archive, close, delete) or active again.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["deactivate", "activate", "delete"]},
+            "projects": {**_NAMES, "description": "names as written, or ['the above listed projects']"}},
+            "required": ["action", "projects"]}}},
+    {"type": "function", "function": {
+        "name": "new_project",
+        "description": "Create a new project in TaskSprint (opens a form).",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "if given"}}}}},
+    {"type": "function", "function": {
+        "name": "new_user",
+        "description": "Create a new TaskSprint account for a new joiner / employee (opens a form). Not putting an "
+                       "existing person on a project.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "remind_people",
+        "description": "Send a Teams reminder to post today's work PLAN.",
+        "parameters": {"type": "object", "properties": {
+            "people": {**_NAMES, "description": "names as written; empty with everyone_not_posted"},
+            "everyone_not_posted": {"type": "boolean"}}, "required": ["people"]}}},
+    {"type": "function", "function": {
+        "name": "approve_request",
+        "description": "The asker tells the agent to make the change the AGENT asked them for earlier in this chat "
+                       "(an agent message like 'please add X to your project ... reply add'): 'yes add him', 'go "
+                       "ahead and add Sachin', 'you do it'.",
+        "parameters": {"type": "object", "properties": {"people": {**_NAMES, "description": "names, if written"}},
+                       "required": ["people"]}}},
+    {"type": "function", "function": {
+        "name": "pm_done",
+        "description": "The asker says THEY made that requested change themselves ('done', 'I added him').",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "my_plan",
+        "description": "The message IS the asker's own work plan for today: projects / tasks with hours ('Protecta - "
+                       "Development - 4h', 'also add r&d 2hr in lst agent'), or a change to the plan they sent today. "
+                       "Not a question about plans.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "my_tasks_list",
+        "description": "The asker wants their own copy-ready list of tasks to post a plan ('my tasks', 'what can I "
+                       "log today'). Projects they MANAGE are a question (lookups), not this.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "add_me",
+        "description": "The asker wants THEMSELVES put on a project or task ('add me to SOC 2', 'I need access to "
+                       "Protecta').",
+        "parameters": {"type": "object", "properties": {"project": {"type": "string"}, "task": {"type": "string"}},
+                       "required": ["project"]}}},
+    {"type": "function", "function": {
+        "name": "fill_my_timesheet",
+        "description": "The asker wants to fill / submit their own timesheet now.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "management_report",
+        "description": "The weekly management report ('management report', '... for last week', '... week of 30 "
+                       "Nov').",
+        "parameters": {"type": "object", "properties": {
+            "week": {"type": "string", "description": "the week as written, e.g. 'last week', '30 Nov'; empty"},
+            "refresh": {"type": "boolean", "description": "true when they ask to build it again"}}}}},
+    {"type": "function", "function": {
+        "name": "undo_last_change",
+        "description": "Put back the asker's last change made from this chat ('undo', 'revert what you did').",
+        "parameters": {"type": "object", "properties": {}}}},
+]
+ACTION_NAMES = {t["function"]["name"] for t in ACTION_TOOLS}
+
+
+@dataclass
+class Action:
+    """An action tool the AI chose: the chat agent carries it out (after the usual checks and the asker's yes)."""
+    name: str
+    args: Dict
+
+
+ACTIONS_PROMPT = """
+
+ACTIONS
+Besides questions, the asker may want the agent to DO something. Then call exactly one action tool (add_people,
+remove_people, change_projects, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
+my_tasks_list, add_me, fill_my_timesheet, management_report, undo_last_change) and nothing else: no lookup first, no
+text. The agent then checks the request, shows what will change and asks for a yes, so never say a change is done.
+Read the meaning, not the exact words: greetings, "please", typos, Hinglish / Marathi, "in TaskSprint" do not matter.
+Several lines with the same action are one call with several items. A question about data (hours, people, who is on
+which project, inactive users or projects, plans, timesheets) is never an action: use the lookups. An action needs an
+action word (add, remove, take off, assign, put, deactivate, close, create, remind, undo ...); a list or a phrase
+without one ("all the inactive users from all the projects", "inactive members on X", "full list") is a question. When a message
+could be an action or a question, or the action is missing who / which project, ask ONE short question in plain text
+instead of guessing (e.g. "Do you want me to add Sakshi and Shubham to NetSuite - Plaid Integration?"). Greetings,
+thanks and "what can you do" get a short plain answer that names what you can do."""
+
+
+def system_prompt(user, ctx: Dict, today: date, actions: bool = False) -> str:
     if ctx.get("manager"):
         who, scope = "management", "They may see all active projects and people."
     else:
@@ -882,7 +998,7 @@ def system_prompt(user, ctx: Dict, today: date) -> str:
                  if pid in set(ctx.get("member_ids") or ()) for t in ts if t.get("assigned"))
     if own:
         scope += (" Tasks the asker works on themselves (for 'my tasks' questions): " + "; ".join(own[:80]) + ".")
-    return SYSTEM_PROMPT + ABOUT_CHAT.format(who=who, today=today.isoformat(),
+    return SYSTEM_PROMPT + (ACTIONS_PROMPT if actions else "") + ABOUT_CHAT.format(who=who, today=today.isoformat(),
                                              approval_from=(today - timedelta(days=90)).isoformat(),
                                              weekday=f"{today:%A}", name=user.name, scope=scope,
                                              ranges=date_ranges(today))
@@ -964,7 +1080,7 @@ class OpenAIPmAssistant:
             client = tracked(OpenAI(api_key=api_key), "pm_assistant")
         self.client, self.model = client, model
 
-    def answer(self, question: str, context: Sequence, data: PmData) -> str:
+    def answer(self, question: str, context: Sequence, data: PmData, actions: bool = False):
         """The answer, from the model the router picks; an unsure answer from the cheaper model is asked again with
         the main model (services/ai_router.py)."""
         from services import ai_router
@@ -972,7 +1088,9 @@ class OpenAIPmAssistant:
         model = ai_router.choose(question, self.model)
         self.last_model = model
         before = len(data.calls) if isinstance(data.calls, list) else None
-        html_answer = self._answer(question, context, data, model)
+        html_answer = self._answer(question, context, data, model, actions=actions)
+        if isinstance(html_answer, Action):
+            return html_answer
         if before is not None and guardrails.unbacked_numbers(getattr(self, "last_text", ""), len(data.calls) - before):
             # numbers without any lookup cannot come from TaskSprint: ask again, a lookup required this time
             logger.info(f"PM question from {data.user.name}: numbers without a lookup; asking again with a lookup")
@@ -980,16 +1098,20 @@ class OpenAIPmAssistant:
             from services import audit
             audit.record("guardrail", target=data.user.name, params={"question": question[:200]},
                          result="numbers without a lookup: asked again")
-            return self._answer(question, context, data, model, force_lookup=True)
+            return self._answer(question, context, data, model, force_lookup=True, actions=actions)
         if model != self.model and ai_router.unsure(getattr(self, "last_text", "")):
             logger.info(f"PM question from {data.user.name}: {model} was unsure; asking {self.model}")
             self.last_model = self.model
             data.calls.append({"lookup": "router", "escalated_to": self.model})
-            html_answer = self._answer(question, context, data, self.model)
+            html_answer = self._answer(question, context, data, self.model, actions=actions)
         return html_answer
 
-    def _answer(self, question: str, context: Sequence, data: PmData, model: str, force_lookup: bool = False) -> str:
-        messages = [{"role": "system", "content": system_prompt(data.user, data.ctx, data.today)}]
+    def _answer(self, question: str, context: Sequence, data: PmData, model: str, force_lookup: bool = False,
+                actions: bool = False):
+        """Text (HTML) or, with actions, the Action the AI chose."""
+        self.last_action = None
+        tools = TOOLS + ACTION_TOOLS if actions else TOOLS
+        messages = [{"role": "system", "content": system_prompt(data.user, data.ctx, data.today, actions)}]
         from services.chat_context import day_context
         for m, text in day_context(context, per_message=1500):
             messages.append({"role": "user" if m.sender == data.user.name else "assistant", "content": text})
@@ -997,8 +1119,20 @@ class OpenAIPmAssistant:
         for round_no in range(MAX_ROUNDS):
             extra = {"tool_choice": "required"} if force_lookup and round_no == 0 else {}
             msg = self.client.chat.completions.create(model=model, temperature=0, messages=messages,
-                                                      tools=TOOLS, **extra).choices[0].message
+                                                      tools=tools, **extra).choices[0].message
             calls = getattr(msg, "tool_calls", None) or []
+            chosen = next((c for c in calls if c.function.name in ACTION_NAMES), None) if actions else None
+            if chosen is not None:
+                try:
+                    args = json.loads(chosen.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                self.last_action = Action(chosen.function.name, args if isinstance(args, dict) else {})
+                self.last_text = ""
+                if isinstance(getattr(data, "calls", None), list):
+                    data.calls.append({"action": chosen.function.name, "args": args})
+                logger.info(f"PM message from {data.user.name}: action {chosen.function.name}({args})")
+                return self.last_action
             if not calls:
                 self.last_text = msg.content or ""
                 return text_html(msg.content)
@@ -1018,6 +1152,6 @@ class OpenAIPmAssistant:
                 messages.append({"role": "tool", "tool_call_id": c.id,
                                  "content": json.dumps(result, default=str)[:30000]})
         msg = self.client.chat.completions.create(model=model, temperature=0, messages=messages,
-                                                  tools=TOOLS, tool_choice="none").choices[0].message
+                                                  tools=tools, tool_choice="none").choices[0].message
         self.last_text = msg.content or ""
         return text_html(msg.content)

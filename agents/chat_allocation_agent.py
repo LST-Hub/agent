@@ -418,6 +418,48 @@ class ChatAllocationAgent:
                 parts.append(self._management_report(store, user, m))
                 continue
             self._text, self._earlier, self._person_name = m.text, before(m), m.sender
+            if kind != "my_tasks" and self._brain_on(ctx):
+                # PM / management: one AI reads the message and either answers it (lookups) or picks an action;
+                # the action becomes the exact command the handlers below check and confirm (yes / undo)
+                from services import pm_changes as pc
+                fixed = pc.fixed_reply_intent(m.text)
+                what, value = (("intent", fixed) if fixed is not None
+                               else self._pm_brain(store, teams, email, user, m, ctx, before(m)))
+                if what == "plan":
+                    buffer.append(m)
+                    continue
+                flush()
+                if what == "html":
+                    parts.append(value)
+                elif what == "timesheet":
+                    if timesheet_on:
+                        parts.append(self._start_timesheet(store, user, m))
+                        sheet = self._open_timesheet(store, user.id)
+                    else:
+                        part = ("<p>Filling in your timesheet from the chat is not switched on for you yet; please "
+                                "fill it in TaskSprint.</p>")
+                        self._mark(store, [m], user.id, "timesheet_off", part)
+                        parts.append(part)
+                elif what == "report":
+                    if self._may_see_report(user, email):
+                        self._report_email = email
+                        parts.append(self._management_report(store, user, value))
+                    else:
+                        part = "<p>The management report is only for management.</p>"
+                        self._mark(store, [m], user.id, "report_denied", part)
+                        parts.append(part)
+                elif what == "undo":
+                    if user.id in set(settings.get_chat_change_pm_ids()):
+                        parts.append(self._pm_undo(store, user, m))
+                    else:
+                        part = "<p>There is no change of yours from the chat to undo.</p>"
+                        self._mark(store, [m], user.id, "undo", part)
+                        parts.append(part)
+                elif value.intent in PM_INTENTS:
+                    parts.append(self._pm_command(store, teams, email, user, m, value, ctx))
+                else:
+                    parts.append(self._other_message(store, teams, user, m, ctx, value, before(m)))
+                continue
             intent = (Intent("my_tasks") if kind == "my_tasks"
                       else self._intent(m, before(m), ctx))
             if intent.intent == "plan":
@@ -849,6 +891,75 @@ class ChatAllocationAgent:
                      result=audit.plain(part, 1000))
         logger.info(f"{user.name} (PM question, {intent.intent}) answered")
         return part
+
+    def _brain_on(self, ctx) -> bool:
+        """PM_AGENT=tools (default): a PM's / management's messages go to one AI with lookups and action tools.
+        PM_AGENT=rules: the older keyword rules + intent classifier."""
+        if os.getenv("PM_AGENT", "tools").strip().lower() == "rules" or self._assistant is False:
+            return False
+        return bool(ctx["managed"] or ctx.get("own_any") or ctx.get("manager"))
+
+    def _pm_brain(self, store, teams, email, user, m, ctx, earlier):
+        """('html', answer) | ('plan', None) | ('timesheet', None) | ('report', message) | ('undo', None) |
+        ('intent', Intent) for the handlers. OpenAI down / over budget: the fixed keyword rules, else the error."""
+        import copy
+        from services import audit
+        from services import pm_changes as pc
+        from services.lookup_cache import caching
+        from services.pm_assistant import Action, PmData
+        data = PmData(user, ctx, self.today, lambda: caching(next(get_db_session())),
+                      pending_plans=lambda day: self._pending_lines(store, day))
+        try:
+            got = self._get_assistant().answer(m.text, earlier, data, actions=True)
+        except Exception:
+            intent = pmc.keyword_intent(m.text, True)
+            if intent is None or intent.intent not in PM_INTENTS:
+                raise
+            logger.exception(f"PM message from {user.name} failed in the AI; using the fixed rules")
+            return "intent", intent
+        if not isinstance(got, Action):
+            part = got
+            self._mark(store, [m], user.id, "pm_question", part)
+            table = teams_cards.answer_card(getattr(self._get_assistant(), "last_text", "") or "")
+            if table is not None:
+                part = self._card(part, table)
+            audit.record("pm_question", params={"question": m.text[:500], "lookups": data.calls},
+                         result=audit.plain(part, 1000))
+            logger.info(f"{user.name} (PM message) answered")
+            return "html", part
+        a, name = got.args or {}, got.name
+        audit.record("pm_action", params={"message": m.text[:500], "action": name, "args": a})
+        if name == "my_plan":
+            return "plan", None
+        if name == "fill_my_timesheet":
+            return "timesheet", None
+        if name == "undo_last_change":
+            return "undo", None
+        if name == "management_report":
+            msg = copy.copy(m)
+            msg.text = " ".join(x for x in ("management report", str(a.get("week") or ""),
+                                            "refresh" if a.get("refresh") else "") if x).strip()
+            return "report", msg
+        first = next((it for it in (a.get("items") or []) if isinstance(it, dict)), {})
+        if name in ("add_people", "remove_people"):
+            verb = "add" if name == "add_people" else "remove"
+            self._text = pc.command_lines(verb, a.get("items"))
+            return "intent", Intent("add_people" if verb == "add" else "remove", project=first.get("project"),
+                                    task=first.get("task") or None, people=list(first.get("people") or []))
+        if name == "change_projects":
+            self._text = pc.project_command(a.get("action"), a.get("projects"))
+            return "intent", Intent("project_status", project=", ".join(a.get("projects") or []),
+                                    task=a.get("action") if a.get("action") in ("deactivate", "activate", "delete")
+                                    else "deactivate")
+        if name == "approve_request":
+            self._text = ""               # a reply to the agent's request, never a direct add
+            return "intent", Intent("approve", people=list(a.get("people") or []))
+        simple = {"new_project": Intent("new_project", project=(a.get("name") or "").strip() or None),
+                  "new_user": Intent("new_user"), "pm_done": Intent("done"), "my_tasks_list": Intent("my_tasks"),
+                  "remind_people": Intent("remind", people=list(a.get("people") or []),
+                                          everyone_not_posted=bool(a.get("everyone_not_posted"))),
+                  "add_me": Intent("request", project=a.get("project"), task=a.get("task") or None)}
+        return "intent", simple[name]
 
     def _pm_command(self, store, teams, email: str, user, message, intent: Intent, ctx) -> str:
         """team_today, not_posted, remind, done, project_health, logged_hours (PMs and management only)."""

@@ -547,6 +547,83 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("not switched on", self.say("add Ravi to Protecta", client).sent[0][1])
         self.assertEqual(client.calls, [])
 
+    def brain(self, text, client, answer):
+        """One message on the PM_AGENT=tools path; answer: what the AI returns (an Action, text, or an exception)."""
+        from agents import chat_allocation_agent as ca
+
+        class Brain:
+            calls = []
+
+            def answer(self, question, earlier, data, actions=False):
+                Brain.calls.append((question, actions))
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+        self.count = getattr(self, "count", 0) + 1
+        lookups = (CLIENTS, TYPES, STATUSES, PROJECTS, self.people)
+        with mock.patch.dict("os.environ", {"PM_AGENT": "tools"}), \
+                mock.patch.object(ca.ChatAllocationAgent, "_project_lookups", lambda s: lookups), \
+                mock.patch.object(ca.settings, "chat_change_pm_ids", self.change_ids), \
+                mock.patch("services.lookup_cache.caching", lambda s: s):
+            _, teams, _, _ = self.run_agent([self.msg(f"b{self.count}", text)], [], store=self.store,
+                                            client=client, assistant=Brain())
+        return teams, Brain.calls
+
+    def test_ai_action_add_people_then_yes(self):
+        from services.pm_assistant import Action
+        self.remove_setup()
+        client = FakeChangeClient()
+        action = Action("add_people", {"items": [{"people": ["Ravi Patil"], "project": "Protecta Project", "task": ""}]})
+        teams, calls = self.brain("Ravi should also be working on protecta from today", client, action)
+        self.assertEqual(calls, [("Ravi should also be working on protecta from today", True)])
+        self.assertIn("Add <b>Ravi Patil</b> to project <b>Protecta</b> in TaskSprint?", teams.sent[0][1])
+        self.assertEqual(client.calls, [])
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("project", 1, [63])])
+
+    def test_ai_action_remove_inactive_and_projects(self):
+        from services.pm_assistant import Action
+        self.remove_setup()
+        client = FakeChangeClient()
+        action = Action("remove_people", {"items": [{"people": ["Poonam"], "project": "Protecta", "task": "Testing"}]})
+        ask = self.brain("pls take poonam out of testing on protecta", client, action)[0].sent[0][1]
+        self.assertIn("from task <b>Testing</b>", ask)
+        self.say("no", client)
+        ask = self.brain("close protecta for now", client,
+                         Action("change_projects", {"action": "deactivate", "projects": ["Protecta"]}))[0].sent[0][1]
+        self.assertIn("Protecta", ask)
+        self.assertIn("yes", ask)
+        self.assertEqual(client.calls, [])
+
+    def test_ai_text_answer_and_fixed_replies(self):
+        teams, calls = self.brain("how is the team doing", FakeChangeClient(), "<p>All good.</p>")
+        self.assertIn("All good.", teams.sent[0][1])
+        self.request(12, "assign:1:testing", "put you on task 'Testing' in Protecta")
+        client = FakeChangeClient()
+        teams, calls = self.brain("add Poonam", client, RuntimeError("the AI must not be asked"))
+        self.assertEqual(calls, [])                                  # an exact reply needs no AI
+        self.assertEqual(client.calls, [("task", 13, [62])])
+
+    def test_ai_down_uses_the_fixed_rules(self):
+        self.remove_setup()
+        client = FakeChangeClient()
+        ask = self.brain("remove Poonam from Protecta", client, RuntimeError("OpenAI down"))[0].sent[0][1]
+        self.assertIn("Remove <b>Poonam Shah</b> from project <b>Protecta</b>", ask)
+
+    def test_command_lines(self):
+        self.assertEqual(pc.command_lines("add", [{"people": ["Sakshi", "Shubham"], "project": "Plaid", "task": ""},
+                                                  {"people": ["Ravi"], "project": "Protecta", "task": "Testing"}]),
+                         "add Sakshi, Shubham to Plaid\nadd Ravi to Protecta - Testing")
+        self.assertEqual(pc.command_lines("remove", [{"people": ["inactive"], "project": "Presales"}]),
+                         "remove all inactive from Presales")
+        self.assertEqual(pc.remove_intents("remove all inactive from Presales"), [(["all inactive"], "Presales", "")])
+        self.assertEqual(pc.project_command("deactivate", ["Drew", "Daniel"]), "deactivate projects Drew, Daniel")
+        self.assertEqual(pc.project_action_intent("deactivate projects Drew, Daniel"), ("deactivate", ["Drew", "Daniel"]))
+        self.assertEqual(pc.fixed_reply_intent("add him").intent, "approve")
+        self.assertEqual(pc.fixed_reply_intent("done").intent, "done")
+        self.assertIsNone(pc.fixed_reply_intent("please add Sakshi to Plaid"))
+        self.assertIsNone(pc.fixed_reply_intent("who is on Plaid"))
+
     def test_remove_everyone_from_several_projects_in_one_line(self):
         from agents import chat_allocation_agent as ca
         self.pm_of = {1, 2}

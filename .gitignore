@@ -237,3 +237,6 @@ weekly_status_*.html
 
 # agent-db backups on the VPS (pg_dump)
 backups/
+
+# Agent chat test set (real chat messages)
+data/evals/

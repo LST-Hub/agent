@@ -338,6 +338,60 @@ def add_intents(text: str) -> List[Tuple[List[str], str, str]]:
     return out
 
 
+# ------------------------------------------------------------ the AI's action -> the exact command text
+
+def _one_line(value) -> str:
+    return re.sub(r"[\r\n;]+", " ", str(value or "")).strip()
+
+
+def _names(people) -> str:
+    out = []
+    for n in people or []:
+        n = _one_line(n)
+        if not n:
+            continue
+        low = normalize(n)
+        out.append("all inactive" if low in ("inactive", "inactive users", "inactive people", "deactivated")
+                   else "everyone" if low in ("everyone", "all", "all members") else n)
+    return ", ".join(out)
+
+
+def command_lines(verb: str, items) -> str:
+    """The AI's add_people / remove_people items as the command lines add_intents / remove_intents read:
+    'add A, B to Project - Task' / 'remove A from Project'."""
+    joiner = " to " if verb == "add" else " from "
+    lines = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        people, project, task = _names(it.get("people")), _one_line(it.get("project")), _one_line(it.get("task"))
+        if people and project:
+            lines.append(f"{verb} {people}{joiner}{project}" + (f" - {task}" if task else ""))
+    return "\n".join(lines)
+
+
+def project_command(action: str, projects) -> str:
+    """'deactivate projects A, B' for project_action_intent."""
+    verb = {"deactivate": "deactivate", "activate": "activate", "delete": "delete"}.get(action or "", "deactivate")
+    names = [_one_line(p) for p in projects or [] if _one_line(p)]
+    return f"{verb} projects {', '.join(names)}" if names else ""
+
+
+def fixed_reply_intent(text: str):
+    """A PM's exact short reply that needs no AI: 'add', 'add him', 'add Poonam' (to the agent's request) or 'done'.
+    None for anything else, e.g. 'add Sakshi to Plaid'."""
+    from services.chat_intent import Intent
+    from services import pm_commands as pmc
+    key = normalize(text)
+    if key in pmc.DONE_WORDS:
+        return Intent("done")
+    if add_intent(text) is None:
+        names = approve_intent(text)
+        if names is not None:
+            return Intent("approve", people=names)
+    return None
+
+
 CHANGE_YES_WORDS = {"yes", "y", "yes please", "yes do it", "do it", "confirm", "confirmed", "yes confirm", "go ahead",
                     "yes go ahead", "yes remove", "yes remove them", "yes deactivate", "yes make inactive",
                     "yes make them inactive", "yes make active", "yes add", "yes add them", "haan", "han", "ho"}
