@@ -215,6 +215,20 @@ class FakeChangeClient:
     def review_timesheets(self, ids, approve, note="", email_rows=()):
         return self._do("review", list(ids), approve, note, len(list(email_rows)))
 
+    def get_user(self, user_id):
+        return {"name": "Poonam Shah", "firstName": "Poonam", "lastName": "Shah", "designation": "Developer",
+                "supervisorId": 60, "departmentId": 1, "roleId": 2, "type": "Employee", "active": True,
+                "workCalendarId": 1, "billableCost": None, "billableRate": None, "image": None}
+
+    @staticmethod
+    def user_body(u):
+        from services.tasksprint_api import TaskSprintClient
+        return TaskSprintClient.user_body(u)
+
+    def update_user(self, user_id, changes):
+        self._do("update_user", user_id, dict(changes))
+        return {}
+
     def get_task(self, task_id):
         return {"name": {11: "Development", 13: "Testing"}[task_id], "statusId": 3, "priorityId": None,
                 "taskTypeId": None, "estimatedTime": 0, "billable": False, "active": True,
@@ -817,6 +831,97 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("wrong task", ask)
         self.say("yes", client)
         self.assertEqual(client.calls, [("review", [1], False, "wrong task", 1)])
+
+    def user_setup(self, manager="60"):
+        from types import SimpleNamespace
+        from agents import chat_allocation_agent as ca
+        from database.repositories.allocation_repo import ResourceAllocationRepository
+        from database.repositories.lookup_repo import LookupRepository
+        from database.repositories.timesheet_repo import TimesheetRepository
+        roles = [{"id": 1, "name": "Admin", "isAdmin": 1}, {"id": 2, "name": "Employee", "isAdmin": 0},
+                 {"id": 3, "name": "Project Manager", "isAdmin": 0}]
+        departments = [{"id": 1, "name": "NetSuite"}, {"id": 2, "name": "Salesforce"}]
+        sups = [SimpleNamespace(id=60, name="Sachin Ubale", email="s@x.com"),
+                SimpleNamespace(id=61, name="Mayur Malode", email="m@x.com")]
+        lookups = (roles, departments, [], sups, lambda e: False)
+        for p in (mock.patch.object(ca.ChatAllocationAgent, "_new_user_lookups", lambda s: lookups),
+                  mock.patch.object(ca.settings, "chat_manager_ids", manager),
+                  mock.patch.object(ca.UserRepository, "get_inactive_users", lambda s: []),
+                  mock.patch.object(LookupRepository, "user_project_ids", lambda s, u: [1]),
+                  mock.patch.object(LookupRepository, "supervised_by", lambda s, u: [{"id": 63, "name": "Ravi Patil"}]),
+                  mock.patch.object(ResourceAllocationRepository, "get_user_allocations_from",
+                                    lambda s, u, d: [{"id": 801, "date": d, "seconds": 3600, "projectName": "Protecta"}]),
+                  mock.patch.object(TimesheetRepository, "get_pending_entries", lambda s, a, b: [])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_ai_edit_user_yes_and_undo(self):
+        from services.pm_assistant import Action
+        self.user_setup()
+        client = FakeChangeClient()
+        action = Action("edit_user", {"person": "Poonam", "changes": {"supervisor": "Mayur", "department": "salesforce",
+                                                                      "role": "project manager"}})
+        ask = self.brain("poonam reports to mayur now, salesforce team, make her a PM", client, action)[0].sent[0][1]
+        self.assertIn("Change <b>Poonam Shah</b> in TaskSprint?", ask)
+        self.assertIn("Supervisor: Sachin Ubale \u2192 <b>Mayur Malode</b>", ask)
+        self.assertIn("Department: NetSuite \u2192 <b>Salesforce</b>", ask)
+        self.assertIn("Role: Employee \u2192 <b>Project Manager</b>", ask)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("update_user", 62, {"supervisorId": 61, "departmentId": 2, "roleId": 3})])
+        client.calls.clear()
+        self.say("undo", client)
+        self.assertEqual(client.calls, [("update_user", 62, {"supervisorId": 60, "departmentId": 1, "roleId": 2})])
+
+    def test_ai_edit_user_only_management(self):
+        from services.pm_assistant import Action
+        self.user_setup(manager="")
+        client = FakeChangeClient()
+        ask = self.brain("x", client, Action("edit_user", {"person": "Poonam", "changes": {"designation": "Lead"}}))
+        self.assertIn("for management only", ask[0].sent[0][1])
+        ask = self.brain("x", client, Action("offboard_user", {"person": "Poonam"}))
+        self.assertIn("for management only", ask[0].sent[0][1])
+        self.assertEqual(client.calls, [])
+
+    def test_ai_offboard_yes_and_undo(self):
+        from services.pm_assistant import Action
+        self.remove_setup()                         # Protecta: members 60, 61, 62; Development 61, 62; Testing 62
+        self.user_setup()
+        client = FakeChangeClient()
+        ask = self.brain("Poonam has left, her last day was today", client,
+                         Action("offboard_user", {"person": "Poonam", "last_day": "2026-11-27"}))[0].sent[0][1]
+        self.assertIn("Offboard <b>Poonam Shah</b> (last day Fri 27 Nov)?", ask)
+        self.assertIn("Take them off 1 project and their tasks: Protecta", ask)
+        self.assertIn("Delete 1 allocation from Sat 28 Nov on", ask)
+        self.assertIn("They supervise Ravi Patil", ask)
+        self.assertEqual(client.calls, [])
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("remove_task", 11, [62]), ("remove_task", 13, [62]),
+                                        ("remove_project", 1, [62]), ("delete_allocation", 801),
+                                        ("update_user", 62, {"active": False})])
+        client.calls.clear()
+        back = self.say("undo", client).sent[0][1]
+        self.assertEqual(client.calls, [("update_user", 62, {"active": True}), ("project", 1, [62]),
+                                        ("task", 11, [62]), ("task", 13, [62])])
+        self.assertIn("account is active again", back)
+
+    def test_ai_offboard_refuses_a_pm_and_yourself(self):
+        from services.pm_assistant import Action
+        self.user_setup()
+        client = FakeChangeClient()
+        self.assertIn("cannot offboard yourself", self.brain("x", client, Action("offboard_user", {
+            "person": "Sachin"}))[0].sent[0][1])
+        self.pm_of = set()                          # Protecta's PM is now 71: make Mayur (61) a PM elsewhere
+        from agents import chat_allocation_agent as ca
+        real = ca.ChatAllocationAgent._context
+
+        def ctx(agent, user):
+            c = real(agent, user)
+            c["all_projects"][1]["pmId"] = 61
+            return c
+        with mock.patch.object(ca.ChatAllocationAgent, "_context", ctx):
+            ask = self.brain("x", client, Action("offboard_user", {"person": "Mayur"}))[0].sent[0][1]
+        self.assertIn("Mayur Malode is still the PM of Protecta", ask)
+        self.assertEqual(client.calls, [])
 
     def test_command_lines(self):
         self.assertEqual(pc.command_lines("add", [{"people": ["Sakshi", "Shubham"], "project": "Plaid", "task": ""},

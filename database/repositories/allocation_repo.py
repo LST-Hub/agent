@@ -74,6 +74,17 @@ class ResourceAllocationRepository(BaseRepository[ResourceAllocation]):
         """)
         return [dict(r._mapping) for r in self.session.execute(query, {"user_id": user_id, "day": day}).fetchall()]
 
+    def get_user_allocations_from(self, user_id: int, day: date) -> List[dict]:
+        """One person's allocation rows from a day on (a leaver's future plans)."""
+        query = text("""
+            SELECT ra.id, ra.date, ra.duration AS seconds, COALESCE(p.name, '') AS projectName
+            FROM ResourceAllocation ra
+            LEFT JOIN Project p ON p.id = ra.projectId AND p.workspaceId = 3
+            WHERE ra.workspaceId = 3 AND ra.allocatedUserId = :user_id AND ra.date >= :day
+            ORDER BY ra.date, ra.id
+        """)
+        return [dict(r._mapping) for r in self.session.execute(query, {"user_id": user_id, "day": day}).fetchall()]
+
     def get_user_day_plan(self, user_id: int, day: date) -> List[dict]:
         """One person's allocations on one day with project / task names and whether the project needs a ticket
         (the lines of their timesheet in the Agent chat)."""

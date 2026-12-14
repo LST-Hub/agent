@@ -143,6 +143,38 @@ class TaskSprintClient:
         self._write("PATCH", "/approvals/timesheet", f"{len(ids)} timesheet entr{'y' if len(ids) == 1 else 'ies'}",
                     body, "approve timesheets" if approve else "reject timesheets")
 
+    def get_user(self, user_id: int) -> Dict:
+        return self._first(self._call("GET", f"/users/{int(user_id)}"))
+
+    USER_KEYS = ("firstName", "lastName", "designation", "phoneNumber", "hiringDate", "zipCode", "country", "address",
+                 "notes", "active", "canBePM", "canBeSupervisor", "billable", "billableCost", "billableRate",
+                 "supervisorId", "departmentId", "workCalendarId", "timeZone", "roleId", "type", "gender")
+
+    @classmethod
+    def user_body(cls, u: Dict) -> Dict:
+        """TaskSprint's PUT /users/<id> body with everything the user has now (the PUT sets every field; the email
+        never changes there). Its checks need billableCost / billableRate numbers and a string image or none."""
+        body = {k: u.get(k) for k in cls.USER_KEYS}
+        body["billableCost"] = body.get("billableCost") or 0
+        body["billableRate"] = body.get("billableRate") or 0
+        body["name"] = u.get("name")
+        if isinstance(u.get("image"), str) and u.get("image"):
+            body["image"] = u["image"]
+        return body
+
+    def update_user(self, user_id: int, changes: Dict) -> Dict:
+        """Change some of a user's fields (PUT body keys, e.g. supervisorId, departmentId, roleId, designation,
+        active); the rest stays. Returns the old values of those keys."""
+        u = self.get_user(user_id)
+        body = self.user_body(u)
+        old = {k: body.get(k) for k in changes}
+        body.update(changes)
+        if "firstName" in changes or "lastName" in changes:
+            body["name"] = f"{body.get('firstName') or ''} {body.get('lastName') or ''}".strip()
+        self._write("PUT", f"/users/{int(user_id)}", f"user {user_id}", body,
+                    "edit user: " + ", ".join(sorted(changes)))
+        return old
+
     # ------------------------------------------------------------ project / task changes (PM approved)
     #
     # TaskSprint's PUT for a task or project replaces the whole record, so the current values are read first

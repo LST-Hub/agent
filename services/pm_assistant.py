@@ -971,6 +971,33 @@ ACTION_TOOLS = [
             "reason": {"type": "string", "description": "for reject: what the person reads"}},
             "required": ["decision"]}}},
     {"type": "function", "function": {
+        "name": "edit_user",
+        "description": "Change an existing person's TaskSprint account (management): supervisor, department, role, "
+                       "designation, first / last name, type (Employee / Contractor), hiring date, billable, can be "
+                       "PM, can be supervisor, active again ('Rohan's supervisor is now Varad', 'move Sakshi to the "
+                       "Salesforce department', 'Prakash is a Project Manager now', 'make Sonali active again'). Not "
+                       "the email. Someone leaving the company is offboard_user.",
+        "parameters": {"type": "object", "properties": {
+            "person": {"type": "string", "description": "the person as written"},
+            "changes": {"type": "object", "properties": {
+                "first_name": {"type": "string"}, "last_name": {"type": "string"},
+                "designation": {"type": "string"}, "supervisor": {"type": "string", "description": "name or 'none'"},
+                "department": {"type": "string"}, "role": {"type": "string"}, "type": {"type": "string"},
+                "hiring_date": {"type": "string", "description": "YYYY-MM-DD"}, "billable": {"type": "boolean"},
+                "can_be_pm": {"type": "boolean"}, "can_be_supervisor": {"type": "boolean"},
+                "active": {"type": "boolean"}}}},
+            "required": ["person", "changes"]}}},
+    {"type": "function", "function": {
+        "name": "offboard_user",
+        "description": "Someone has LEFT the company (management): make their TaskSprint account inactive, take them "
+                       "off every project and task and delete their allocations from the day after their last day "
+                       "('Sonali has left', 'Omkar's last day was Friday, offboard him', 'deactivate Umesh, he "
+                       "resigned').",
+        "parameters": {"type": "object", "properties": {
+            "person": {"type": "string"},
+            "last_day": {"type": "string", "description": "YYYY-MM-DD if written; empty = today"}},
+            "required": ["person"]}}},
+    {"type": "function", "function": {
         "name": "new_project",
         "description": "Create a new project in TaskSprint (opens a form).",
         "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "if given"}}}}},
@@ -1043,17 +1070,21 @@ ACTIONS_PROMPT = """
 
 ACTIONS
 Besides questions, the asker may want the agent to DO something. Then call exactly one action tool (add_people,
-remove_people, change_projects, edit_project, edit_tasks, allocate_team, review_timesheets, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
+remove_people, change_projects, edit_project, edit_tasks, allocate_team, review_timesheets, edit_user, offboard_user, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
 my_tasks_list, add_me, fill_my_timesheet, management_report, undo_last_change) and nothing else: no lookup first, no
 text. The agent then checks the request, shows what will change and asks for a yes, so never say a change is done.
 Read the meaning, not the exact words: greetings, "please", typos, Hinglish / Marathi, "in TaskSprint" do not matter.
-Several lines with the same action are one call with several items. A question about data (hours, people, who is on
+Several lines with the same action are one call with several items.
+Do exactly what the asker says: "remove her from all my projects" is remove_people, even when the person has left
+(offboard_user is for management making the whole account inactive). A statement of how things should be is an
+action too: "Mayur should also be on Apollo" = add_people, "Rohan reports to Varad now" = edit_user. When the agent
+earlier asked the asker to make a change, "I have assigned him", "added", "already did it" = pm_done. A question about data (hours, people, who is on
 which project, inactive users or projects, plans, timesheets) is never an action: use the lookups. An action needs an
 action word (add, remove, take off, assign, put, deactivate, close, create, remind, undo ...); a list or a phrase
 without one ("all the inactive users from all the projects", "inactive members on X", "full list") is a question. When a message
 could be an action or a question, or the action is missing who / which project, ask ONE short question in plain text
 instead of guessing (e.g. "Do you want me to add Sakshi and Shubham to NetSuite - Plaid Integration?"). Greetings,
-thanks and "what can you do" get a short plain answer that names what you can do. Dates in edit_project / edit_tasks / allocate_team are
+thanks and "what can you do" get a short plain answer that names what you can do. Dates in edit_project / edit_tasks / allocate_team / edit_user / offboard_user are
 YYYY-MM-DD from TODAY ("31 Jan" = the next 31 January, "end of next month" = its last day)."""
 
 

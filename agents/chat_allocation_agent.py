@@ -456,6 +456,9 @@ class ChatAllocationAgent:
                     parts.append(self._pm_allocate(store, user, m, ctx, value))
                 elif what == "review":
                     parts.append(self._pm_review(store, user, m, ctx, value))
+                elif what in ("edit_user", "offboard"):
+                    handler = self._pm_edit_user if what == "edit_user" else self._pm_offboard
+                    parts.append(handler(store, user, m, ctx, value))
                 elif what == "undo":
                     if user.id in set(settings.get_chat_change_pm_ids()):
                         parts.append(self._pm_undo(store, user, m))
@@ -951,6 +954,10 @@ class ChatAllocationAgent:
             return "allocate", a
         if name == "review_timesheets":
             return "review", a
+        if name == "edit_user":
+            return "edit_user", a
+        if name == "offboard_user":
+            return "offboard", a
         if name == "management_report":
             msg = copy.copy(m)
             msg.text = " ".join(x for x in ("management report", str(a.get("week") or ""),
@@ -1477,6 +1484,191 @@ class ChatAllocationAgent:
             part += "<p>TaskSprint did not take these: " + pmc._esc("; ".join(failed)) + "</p>"
         if not part:
             part = "<p>Nothing was waiting any more.</p>"
+        self._mark(store, [message], user.id, "change_yes", part)
+        return part
+
+    def _account_of(self, user, ctx, name: str, include_inactive: bool):
+        """(person, None) for a person management may change, or (None, reply)."""
+        from mcp_server import tools
+        if not ctx.get("manager"):
+            return None, ("<p>Changing people's TaskSprint accounts from the chat is for management only; please "
+                          "ask them or do it in TaskSprint.</p>")
+        session = next(get_db_session())
+        try:
+            repo = UserRepository(session)
+            people = repo.get_active_users()
+            if include_inactive:
+                known = {u.id for u in people}
+                people += [u for u in repo.get_inactive_users() if u.id not in known]
+        finally:
+            session.close()
+        try:
+            person = tools.resolve_person(str(name or ""), [u for u in people if u.id != AGENT_ACCOUNT_ID])
+        except ValueError as exc:
+            return None, f"<p>{pmc._esc(exc)}</p>"
+        return person, None
+
+    def _pm_edit_user(self, store, user, m, ctx, args: Dict) -> str:
+        part = self._edit_user_part(store, user, ctx, args)
+        self._mark(store, [m], user.id, "edit_user", part)
+        return part
+
+    def _edit_user_part(self, store, user, ctx, args: Dict) -> str:
+        from database.agent_store import ChatPendingChange
+        from mcp_server import tools
+        from services import user_edits as ue
+        changes = args.get("changes") if isinstance(args.get("changes"), dict) else {}
+        person, refused = self._account_of(user, ctx, args.get("person"), include_inactive=True)
+        if refused:
+            return refused
+        if not changes:
+            return ("<p>Tell me what to change, like <b>Rohan's supervisor is now Varad</b> or <b>move Sakshi to "
+                    "the Salesforce department</b>.</p>")
+        if person.id == user.id and ({"role", "active"} & set(changes)):
+            return "<p>You cannot change your own role or switch off your own account from the chat.</p>"
+        client = self._client or self._get_client()
+        body = client.user_body(client.get_user(person.id))
+        roles, departments, _, supervisors, _ = self._new_user_lookups()
+        new, lines, notes = ue.resolve(changes, body, roles, departments, supervisors, tools.resolve_person,
+                                       person.id)
+        note_html = "".join(f"<p>{pmc._esc(n)}</p>" for n in notes)
+        if not new:
+            return note_html or "<p>Nothing to change.</p>"
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="edit_user", status="pending", data=json.dumps(
+                {"user_id": person.id, "name": person.name, "new": new, "old": {k: body.get(k) for k in new},
+                 "lines": lines}, default=str)))
+            store.commit()
+        e = pmc._esc
+        rows = "".join(f"<li>{e(label)}: {e(a)} \u2192 <b>{e(b)}</b></li>" for label, a, b in lines)
+        return (f"<p>Change <b>{e(person.name)}</b> in TaskSprint?</p><ul>{rows}</ul>" + note_html +
+                "<p>Reply <b>yes</b> to do it, or <b>no</b>. (<b>undo</b> puts the old values back.)</p>")
+
+    def _pm_offboard(self, store, user, m, ctx, args: Dict) -> str:
+        part = self._offboard_part(store, user, ctx, args)
+        self._mark(store, [m], user.id, "offboard_user", part)
+        return part
+
+    def _offboard_part(self, store, user, ctx, args: Dict) -> str:
+        from database.agent_store import ChatPendingChange
+        from database.repositories.lookup_repo import LookupRepository
+        from database.repositories.timesheet_repo import TimesheetRepository
+        person, refused = self._account_of(user, ctx, args.get("person"), include_inactive=False)
+        if refused:
+            return refused
+        if person.id == user.id:
+            return "<p>You cannot offboard yourself from the chat.</p>"
+        try:
+            last = date.fromisoformat(str(args.get("last_day"))[:10]) if args.get("last_day") else self.today
+        except ValueError:
+            last = self.today
+        e = pmc._esc
+        leads = sorted(p["name"] for p in ctx["all_projects"].values() if p.get("pmId") == person.id and p.get("active")
+                       and (p.get("statusName") or "").strip().lower() not in CLOSED_STATUSES)
+        if leads:
+            return (f"<p>{e(person.name)} is still the PM of {e(', '.join(leads))}. Give those projects a new PM "
+                    f"first (e.g. <b>make Varad the PM of {e(leads[0])}</b>), then ask again.</p>")
+        session = next(get_db_session())
+        try:
+            look = LookupRepository(session)
+            pids = look.user_project_ids(person.id)
+            reports = [r["name"] for r in look.supervised_by(person.id)]
+            allocations = ResourceAllocationRepository(session).get_user_allocations_from(
+                person.id, last + timedelta(days=1))
+            waiting = [x for x in TimesheetRepository(session).get_pending_entries(
+                self.today - timedelta(days=120), self.today) if x["userId"] == person.id]
+        finally:
+            session.close()
+        changes = []
+        for pid in pids:
+            project = ctx["all_projects"].get(pid)
+            if project is None or project.get("pmId") == person.id:
+                continue                     # their own (closed) projects stay as they are
+            members, tasks = self._project_people(pid)
+            on = [[t["id"], t["name"], [person.id]] for t in tasks if person.id in t["user_ids"]]
+            if person.id in members or on:
+                changes.append({"project_id": pid, "project": project["name"], "people": [[person.id, person.name]],
+                                "whole_project": person.id in members, "tasks": on})
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="offboard", status="pending", data=json.dumps(
+                {"user_id": person.id, "name": person.name, "changes": changes,
+                 "allocations": [a["id"] for a in allocations]})))
+            store.commit()
+        names = ", ".join(c["project"] for c in changes[:15]) + (f" and {len(changes) - 15} more"
+                                                                 if len(changes) > 15 else "")
+        steps = ["Make the TaskSprint account inactive (they can no longer sign in)"]
+        if changes:
+            steps.append(f"Take them off {len(changes)} project{'s' if len(changes) != 1 else ''} and their tasks: "
+                         f"{names}")
+        if allocations:
+            steps.append(f"Delete {len(allocations)} allocation{'s' if len(allocations) != 1 else ''} from "
+                         f"{last + timedelta(days=1):%a %d %b} on")
+        notes = []
+        if reports:
+            notes.append(f"They supervise {', '.join(reports)}: give them a new supervisor (e.g. '{reports[0]}'s "
+                         "supervisor is now ...').")
+        if waiting:
+            notes.append(f"{len(waiting)} of their timesheet entr{'y is' if len(waiting) == 1 else 'ies are'} still "
+                         "waiting for approval.")
+        return (f"<p>Offboard <b>{e(person.name)}</b> (last day {last:%a %d %b})?</p><ul>" +
+                "".join(f"<li>{e(x)}</li>" for x in steps) + "</ul>" + "".join(f"<p>{e(n)}</p>" for n in notes) +
+                "<p>Their logged hours stay. Reply <b>yes</b> to do it, or <b>no</b>. (<b>undo</b> makes the account "
+                "active and puts them back on the projects and tasks; deleted allocations do not come back.)</p>")
+
+    def _confirm_user_change(self, store, user, message, change, data) -> str:
+        """yes to edit_user / offboard."""
+        from database.agent_store import _utcnow
+        client = self._client or self._get_client()
+        e = pmc._esc
+        ok, failed = [], []
+        if change.kind == "edit_user":
+            try:
+                client.update_user(data["user_id"], data.get("new") or {})
+                ok.append(f"{data['name']}: " + "; ".join(f"{l} {b}" for l, a, b in data.get("lines") or []))
+            except TaskSprintError as exc:
+                failed.append(f"{data['name']}: {exc}{pc_access_note(str(exc))}")
+        else:
+            for c in data.get("changes") or []:
+                try:
+                    for task_id, task_name, ids in c.get("tasks", []):
+                        client.remove_task_users(task_id, ids)
+                    if c.get("whole_project"):
+                        client.remove_project_users(c["project_id"], [data["user_id"]])
+                    c["ok"] = True
+                except TaskSprintError as exc:
+                    failed.append(f"{c.get('project')}: {exc}{pc_access_note(str(exc))}")
+            gone = 0
+            for aid in data.get("allocations") or []:
+                try:
+                    client.delete_allocation(aid)
+                    gone += 1
+                except TaskSprintError as exc:
+                    failed.append(f"allocation {aid}: {exc}")
+            try:
+                client.update_user(data["user_id"], {"active": False})
+                data["deactivated"] = True
+                done_projects = sum(1 for c in data.get("changes") or [] if c.get("ok"))
+                ok.append(f"{data['name']}: account inactive, off {done_projects} project(s)"
+                          + (f", {gone} allocation(s) deleted" if gone else ""))
+            except TaskSprintError as exc:
+                failed.append(f"making the account inactive: {exc}{pc_access_note(str(exc))}")
+        change.status = "failed" if failed and not ok else "partly" if failed else "done"
+        change.decided_at = _utcnow()
+        change.data = json.dumps(data, default=str)
+        store.commit()
+        part = ""
+        if ok:
+            part += "<p>\u2705 Done in TaskSprint:</p><ul>" + "".join(f"<li>{e(x)}</li>" for x in ok) + "</ul>"
+            part += UNDO_HINT
+            logger.info(f"{user.name}: {change.kind} {data.get('name')} in TaskSprint.")
+        if failed:
+            part += "<p>TaskSprint did not make these:</p><ul>" + "".join(f"<li>{e(x)}</li>" for x in failed) + "</ul>"
         self._mark(store, [message], user.id, "change_yes", part)
         return part
 
@@ -2526,6 +2718,28 @@ class ChatAllocationAgent:
                     back.append(f"{x['name']} is {'active' if x['action'] == 'deactivate' else 'inactive'} again")
                 except TaskSprintError as exc:
                     failed.append(f"{x['name']}: {exc}{pc_access_note(str(exc))}")
+        elif change.kind == "edit_user":
+            try:
+                client.update_user(data["user_id"], data.get("old") or {})
+                back.append(f"{data.get('name')}: " + "; ".join(f"{l} {a}" for l, a, b in data.get("lines") or [])
+                            + " again")
+            except TaskSprintError as exc:
+                failed.append(f"{data.get('name')}: {exc}{pc_access_note(str(exc))}")
+        elif change.kind == "offboard":
+            try:
+                if data.get("deactivated"):
+                    client.update_user(data["user_id"], {"active": True})
+                    back.append(f"{data.get('name')}'s account is active again")
+                for c in data.get("changes") or []:
+                    if not c.get("ok"):
+                        continue
+                    if c.get("whole_project"):
+                        client.add_project_users(c["project_id"], [data["user_id"]])
+                    for task_id, task_name, ids in c.get("tasks", []):
+                        client.add_task_users(task_id, ids)
+                    back.append(f"{data.get('name')} back on {c.get('project')}")
+            except TaskSprintError as exc:
+                failed.append(f"{data.get('name')}: {exc}{pc_access_note(str(exc))}")
         elif change.kind == "allocate":
             gone = 0
             for aid in data.get("created") or []:
@@ -2610,6 +2824,10 @@ class ChatAllocationAgent:
         data = json.loads(change.data or "{}")
         if kind == "yes" and change.kind == "projects":
             return self._confirm_projects(store, user, message, change, data)
+        if kind == "yes" and change.kind in ("edit_user", "offboard"):
+            if self.dry_run:
+                return "<p>(dry run) yes would make the change in TaskSprint.</p>"
+            return self._confirm_user_change(store, user, message, change, data)
         if kind == "yes" and change.kind == "review":
             if self.dry_run:
                 return "<p>(dry run) yes would make the change in TaskSprint.</p>"

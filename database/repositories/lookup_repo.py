@@ -42,6 +42,21 @@ class LookupRepository:
         return self._rows("SELECT id, name FROM User WHERE workspaceId = 3 AND active = 1 AND canBeSupervisor = 1 "
                           "AND deleted = 0 ORDER BY name")
 
+    def supervised_by(self, user_id: int) -> List[Dict]:
+        """Active people whose supervisor is this person."""
+        return [dict(r._mapping) for r in self.session.execute(text(
+            "SELECT id, name FROM User WHERE workspaceId = 3 AND active = 1 AND supervisorId = :u ORDER BY name"),
+            {"u": int(user_id)}).fetchall()]
+
+    def user_project_ids(self, user_id: int) -> List[int]:
+        """Projects a person is a member of, or on one of whose tasks they are (any project state)."""
+        return [r[0] for r in self.session.execute(text("""
+            SELECT pu.projectId FROM ProjectUser pu WHERE pu.workspaceId = 3 AND pu.userId = :u
+            UNION
+            SELECT k.projectId FROM TaskUser tu INNER JOIN Task k ON k.id = tu.taskId AND k.workspaceId = 3
+            WHERE tu.workspaceId = 3 AND tu.userId = :u
+        """), {"u": int(user_id)}).fetchall()]
+
     def user_by_email(self, email: str) -> List[Dict]:
         """Any TaskSprint account with this email, in any workspace (emails are unique across TaskSprint)."""
         rows = self.session.execute(text(
