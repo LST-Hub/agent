@@ -244,8 +244,18 @@ class TeamsDeliveryTests(AgentTests):
         with mock.patch.object(ma, "get_current_date", lambda: date(2026, 12, 7)), \
                 mock.patch.object(ma.settings, "ignore_ids", "64"), \
                 mock.patch.object(ma.settings, "management_report_to", to), \
-                mock.patch.object(ma.settings, "management_report_via", via):
+                mock.patch.object(ma.settings, "management_report_via", via), \
+                mock.patch.object(ma.settings, "teams_dm_test_recipient", self.test_to):
             return agent.run()
+
+    test_to = ""
+
+    def test_teams_test_mode_sends_only_to_the_test_recipient(self):
+        self.test_to = "me@x.com"
+        app = FakeApp(["boss@x.com", "ceo@x.com", "me@x.com"])
+        result = self.run_via(self.agent(app), "teams")
+        self.assertEqual(result, {"teams": ["me@x.com"], "email": []})
+        self.assertEqual(set(app.cards), {"me@x.com"})
 
     def agent(self, app=None, **kw):
         agent = super().agent(teams=app or FakeApp([]), **kw)

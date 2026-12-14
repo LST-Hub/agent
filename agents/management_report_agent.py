@@ -202,10 +202,15 @@ class ManagementReportAgent:
         via = "email" if self.email_to else settings.management_report_via
         email_to, in_teams = list(to), []
         if via in ("teams", "both"):
-            missed = self.send_teams(to, cards)
-            in_teams = [e for e in to if e not in missed]
+            teams_to = to
+            test_to = (settings.teams_dm_test_recipient or "").strip()
+            if test_to:                           # Teams test mode, like every other Teams message
+                logger.info(f"Test mode (TEAMS_DM_TEST_RECIPIENT): the cards go to {test_to}, not {', '.join(to)}")
+                teams_to = [test_to]
+            missed = self.send_teams(teams_to, cards)
+            in_teams = [e for e in teams_to if e not in missed]
             if via == "teams":
-                email_to = missed
+                email_to = missed if test_to else [e for e in to if e in missed]
                 if missed:
                     logger.info(f"Not in the LST Ops app, so by email: {', '.join(missed)}")
         if email_to:
