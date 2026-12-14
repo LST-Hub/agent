@@ -298,49 +298,171 @@ from tests import test_pm_changes as tpc            # noqa: E402
 
 
 class ChatCommandTests(unittest.TestCase):
-    """'management report' in the Agent chat: management gets the latest saved cards."""
+    """'management report' in the Agent chat. The chat tests' today is Fri 27 Nov 2026, so the usual week is the
+    running 23-27 Nov (built, never kept); last week is 16-20 Nov."""
     c = tpc.ChatFlowTests
     test_to, ignore_ids, pm_ids, pm_of, change_ids = c.test_to, c.ignore_ids, c.pm_ids, c.pm_of, ""
-    run_agent, msg, setUp = c.run_agent, c.msg, c.setUp
+    run_agent, msg = c.run_agent, c.msg
 
-    def ask(self, managers="60", app=True):
+    def setUp(self):
+        tpc.ChatFlowTests.setUp(self)
+        self.started = []
+        from agents import chat_allocation_agent as ca
+        patcher = mock.patch.object(ca.ChatAllocationAgent, "_start_report",
+                                    lambda agent, monday, email, keep: self.started.append((monday, email, keep))
+                                    or self.free)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.free = True
+
+    def ask(self, text="management report", managers="60", app=True):
         from agents import chat_allocation_agent as ca
         from tests.test_teams_cards import CardTeams
         with mock.patch.object(ca.settings, "chat_manager_ids", managers), \
                 mock.patch.object(ca.settings, "management_report_to", ""):
             if app:
                 with mock.patch.object(tca, "FakeTeams", CardTeams):
-                    return tpc.ChatFlowTests.say(self, "management report", None)
-            return tpc.ChatFlowTests.say(self, "management report", None)
+                    return tpc.ChatFlowTests.say(self, text, None)
+            return tpc.ChatFlowTests.say(self, text, None)
 
-    def save(self):
+    def save(self, monday=date(2026, 11, 16)):
         import json
         from database.agent_store import ManagementReportCards
         r = build()
         r.narrative = mr.fallback_narrative(r)
         cards = mr.teams_cards(r)
-        self.store.add(ManagementReportCards(week_start=MON, data=json.dumps(
+        self.store.add(ManagementReportCards(week_start=monday, data=json.dumps(
             {"cards": [[c, f] for c, f in cards], "text": mr.text_summary_html(r)})))
 
-    def test_management_gets_the_cards(self):
+    def test_saved_report_comes_at_once_as_cards(self):
         self.save()
-        teams = self.ask()
+        teams = self.ask("management report last week")
         self.assertEqual(len(teams.cards), 4)
         self.assertIn("Weekly Management Intelligence Report", card_text(teams.cards[0][1]))
+        self.assertEqual(self.started, [])
 
     def test_text_chat_gets_the_summary(self):
         self.save()
-        teams = self.ask(app=False)
+        teams = self.ask("management report last week", app=False)
         self.assertIn("Portfolio health", teams.sent[0][1])
         self.assertIn("LST Ops app", teams.sent[0][1])
 
-    def test_none_yet(self):
-        self.assertIn("No management report has been sent yet", self.ask(app=False).sent[0][1])
+    def test_not_saved_is_prepared_in_the_background(self):
+        reply = self.ask("management report last week", app=False).sent[0][1]
+        self.assertIn("Preparing the Weekly Management Intelligence Report for <b>16 Nov", reply)
+        self.assertEqual(self.started, [(date(2026, 11, 16), "sachin@x.com", True)])
+
+    def test_a_named_week(self):
+        self.ask("management report for the week of 9 Nov", app=False)
+        self.ask("management report 2026-10-14", app=False)
+        self.assertEqual([s[0] for s in self.started], [date(2026, 11, 9), date(2026, 10, 12)])
+
+    def test_this_week_is_built_but_not_kept(self):
+        self.save(date(2026, 11, 23))
+        self.ask("management report", app=False)                     # the running week: built again, not kept
+        self.assertEqual(self.started, [(date(2026, 11, 23), "sachin@x.com", False)])
+
+    def test_refresh_builds_again(self):
+        self.save()
+        self.ask("management report last week refresh", app=False)
+        self.assertEqual(len(self.started), 1)
+
+    def test_already_preparing(self):
+        self.free = False
+        self.assertIn("already being prepared", self.ask(app=False).sent[0][1])
+
+    def test_future_week(self):
+        self.assertIn("has not started yet", self.ask("management report for 7 Dec 2026", app=False).sent[0][1])
+        self.assertEqual(self.started, [])
 
     def test_not_management(self):
         self.save()
-        teams = self.ask(managers="", app=False)
+        teams = self.ask("management report last week", managers="", app=False)
         self.assertNotIn("Portfolio health", " ".join(t for _, t in teams.sent))
+        self.assertEqual(self.started, [])
+
+
+class RequestedWeekTests(unittest.TestCase):
+    TODAY = date(2026, 12, 14)
+
+    def week(self, text):
+        return mr.requested_week(text, self.TODAY)
+
+    def test_wordings(self):
+        for text, monday in (("management report", None), ("management report last week", date(2026, 12, 7)),
+                             ("management report this week", date(2026, 12, 14)),
+                             ("management report for the week of 30 Nov", date(2026, 11, 30)),
+                             ("management report nov 18", date(2026, 11, 16)),
+                             ("management report 1st December", date(2026, 11, 30)),
+                             ("management report 30/11/2026", date(2026, 11, 30)),
+                             ("management report 2026-10-14", date(2026, 10, 12)),
+                             ("management report 20 Dec", date(2025, 12, 15))):     # not yet this year: last year
+            self.assertEqual(self.week(text), (monday, ""), text)
+
+    def test_out_of_range(self):
+        self.assertIn("not started", self.week("management report 2026-12-21")[1])
+        self.assertIn("no timesheets", self.week("management report 2022-05-02")[1])
+
+    def test_refresh_words(self):
+        self.assertTrue(mr.wants_refresh("management report again"))
+        self.assertFalse(mr.wants_refresh("management report for last week"))
+
+
+class OnRequestBuildTests(unittest.TestCase):
+    class App:
+        def __init__(self, installed):
+            self.installed, self.cards, self.texts = installed, [], []
+
+        def has(self, email):
+            return self.installed
+
+        def send_card(self, email, card, fallback):
+            self.cards.append(email)
+            return SimpleNamespace(ok=True, error="")
+
+        def send(self, email, text):
+            self.texts.append(text)
+            return SimpleNamespace(ok=True, error="")
+
+    def run_build(self, installed, keep=True, fail=False):
+        from agents import management_report_agent as ma
+        app = self.App(installed)
+        saved = []
+        agent = SimpleNamespace(build=lambda today: (_ for _ in ()).throw(ValueError("db down")) if fail else
+                                self.report(), save_cards=lambda r, cards: saved.append(len(cards)))
+        with mock.patch("services.audit.record"):
+            ma._building.add(MON)
+            ma._build_and_send(MON, "boss@x.com", date(2026, 12, 7), keep, agent=agent,
+                               sender_factory=lambda: (app, app))
+        self.assertNotIn(MON, ma._building)                     # free for the next request
+        return app, saved
+
+    def report(self):
+        r = build()
+        r.narrative = mr.fallback_narrative(r)
+        return r
+
+    def test_cards_in_the_app_and_kept(self):
+        app, saved = self.run_build(True)
+        self.assertEqual((app.cards, app.texts, saved), (["boss@x.com"] * 4, [], [4]))
+
+    def test_text_without_the_app(self):
+        app, saved = self.run_build(False, keep=False)
+        self.assertEqual((app.cards, saved), ([], []))
+        self.assertIn("Portfolio health", app.texts[0])
+
+    def test_failure_is_told(self):
+        app, saved = self.run_build(True, fail=True)
+        self.assertIn("could not be prepared", app.texts[0])
+
+    def test_only_one_build_per_week(self):
+        from agents import management_report_agent as ma
+        runs = []
+        ma._building.discard(MON)
+        self.assertTrue(ma.start_on_request(MON, "a@x.com", MON, True, starter=lambda fn: runs.append(fn)))
+        self.assertFalse(ma.start_on_request(MON, "b@x.com", MON, True, starter=lambda fn: runs.append(fn)))
+        self.assertEqual(len(runs), 1)
+        ma._building.discard(MON)
 
 if __name__ == "__main__":
     unittest.main()

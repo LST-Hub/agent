@@ -853,3 +853,66 @@ def text_summary_html(r: Report) -> str:
     if summary:
         lines.append(_e(summary))
     return "<p>" + "<br>".join(lines) + "</p>"
+
+
+# ------------------------------------------------------------------ "management report for the week of 30 Nov"
+
+MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                          "dec"))}
+_ISO = re.compile(r"\b(20\d\d)-(\d{1,2})-(\d{1,2})\b")
+_DMY = re.compile(r"\b(\d{1,2})[/.-](\d{1,2})(?:[/.-](20\d\d|\d\d))?\b")
+_D_MON = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]{3})[a-z]*\.?(?:,?\s+(20\d\d))?\b")
+_MON_D = re.compile(r"\b([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d\d))?\b")
+EARLIEST_WEEK = date(2023, 4, 10)
+REFRESH_WORDS = ("refresh", "again", "new", "latest", "rebuild", "regenerate", "fresh")
+
+
+def _year(day: int, month: int, year, today: date) -> Optional[date]:
+    try:
+        if year:
+            y = int(year)
+            return date(y + 2000 if y < 100 else y, month, day)
+        d = date(today.year, month, day)
+        return d if d <= today else date(today.year - 1, month, day)     # "30 Nov" in January = last year
+    except ValueError:
+        return None
+
+
+def requested_week(text: str, today: date) -> tuple:
+    """(monday, why_not): the week a 'management report ...' message asks for; monday None and why_not "" when it
+    names none (the usual reporting week then). A week that has not started or is too old gives why_not."""
+    key = " ".join((text or "").lower().split())
+    day = None
+    if "last week" in key or "previous week" in key:
+        day = today - timedelta(days=today.weekday() + 7)
+    elif "this week" in key or "current week" in key:
+        day = today
+    else:
+        m = _ISO.search(key)
+        if m:
+            day = _year(int(m.group(3)), int(m.group(2)), m.group(1), today)
+        if day is None:
+            for rx, order in ((_D_MON, "dm"), (_MON_D, "md")):
+                m = rx.search(key)
+                if m:
+                    d, mon = (m.group(1), m.group(2)) if order == "dm" else (m.group(2), m.group(1))
+                    if mon[:3] in MONTHS:
+                        day = _year(int(d), MONTHS[mon[:3]], m.group(3), today)
+                        break
+        if day is None:
+            m = _DMY.search(key)
+            if m and int(m.group(2)) <= 12:
+                day = _year(int(m.group(1)), int(m.group(2)), m.group(3), today)
+    if day is None:
+        return None, ""
+    monday = day - timedelta(days=day.weekday())
+    if monday > today:
+        return None, f"The week of {monday:%d %b %Y} has not started yet."
+    if monday < EARLIEST_WEEK:
+        return None, f"TaskSprint has no timesheets before {EARLIEST_WEEK:%b %Y}."
+    return monday, ""
+
+
+def wants_refresh(text: str) -> bool:
+    key = " ".join((text or "").lower().split())
+    return any(re.search(rf"\b{w}\b", key) for w in REFRESH_WORDS)

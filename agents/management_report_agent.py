@@ -223,3 +223,77 @@ class ManagementReportAgent:
         logger.info(f"Management report for {span} sent: Teams {', '.join(in_teams) or '-'}; "
                     f"email {', '.join(email_to) or '-'}.")
         return email_to if via == "email" else {"teams": in_teams, "email": email_to}
+
+
+# ------------------------------------------------------------------ on request from the Agent chat
+
+_building: set = set()
+_building_lock = __import__("threading").Lock()
+
+
+def start_on_request(monday: date, requester: str, today: date, keep: bool, starter=None) -> bool:
+    """Build the report for the week starting `monday` in the background and send it to the requester (cards in the
+    LST Ops app, else a short text). keep: save the cards for the next request (complete past weeks only). False
+    when this week's report is already being prepared."""
+    with _building_lock:
+        if monday in _building:
+            return False
+        _building.add(monday)
+    import threading
+    (starter or (lambda fn: threading.Thread(target=fn, name=f"management-report-{monday}", daemon=True).start()))(
+        lambda: _build_and_send(monday, requester, today, keep))
+    return True
+
+
+def _build_and_send(monday: date, requester: str, today: date, keep: bool, agent=None, sender_factory=None) -> None:
+    from services import audit
+    try:
+        with audit.acting_as(requester, "chat"):
+            try:
+                agent = agent or ManagementReportAgent(week_start=monday)
+                report = agent.build(today)
+                cards = mr.teams_cards(report)
+                if keep:
+                    agent.save_cards(report, cards)
+                _deliver(requester, cards, mr.text_summary_html(report), sender_factory)
+                audit.record("management_report", target=requester,
+                             params={"week": str(monday), "on_request": True}, result="sent")
+                logger.info(f"Management report for the week of {monday} sent to {requester} on request.")
+            except Exception as exc:
+                logger.exception(f"Management report for {requester} (week of {monday}) failed")
+                try:
+                    _deliver(requester, [], f"<p>Sorry, the management report for the week of {monday:%d %b %Y} "
+                                            f"could not be prepared ({type(exc).__name__}). Please try again "
+                                            "later.</p>", sender_factory)
+                except Exception:
+                    pass
+    finally:
+        with _building_lock:
+            _building.discard(monday)
+
+
+def _deliver(email: str, cards, text_html: str, sender_factory=None) -> None:
+    """The cards when the person has the LST Ops app, else one text message (the signed-in account's chat)."""
+    from database.agent_store import get_agent_session
+    session = None
+    try:
+        if sender_factory is not None:
+            app, other = sender_factory()
+        else:
+            from services.teams_bot import BotSender, bot_configured, make_sender
+            session = get_agent_session()
+            app = BotSender(session) if bot_configured() else None
+            other = None if app is not None and app.has(email) else make_sender(session, "auto")
+        if cards and app is not None and app.has(email):
+            for card, fallback in cards:
+                result = app.send_card(email, card, fallback)
+                if not result.ok:
+                    raise RuntimeError(result.error)
+            return
+        text = text_html + ("<p><i>Open the LST Ops app in Teams for the full report.</i></p>" if cards else "")
+        result = (other or app).send(email, text)
+        if not result.ok:
+            raise RuntimeError(result.error)
+    finally:
+        if session is not None:
+            session.close()

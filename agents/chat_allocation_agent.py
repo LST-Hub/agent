@@ -414,6 +414,7 @@ class ChatAllocationAgent:
                 continue
             if mr_is_report_request(m.text) and self._may_see_report(user, email):
                 flush()
+                self._report_email = email
                 parts.append(self._management_report(store, user, m))
                 continue
             self._text, self._earlier, self._person_name = m.text, before(m), m.sender
@@ -2327,25 +2328,52 @@ class ChatAllocationAgent:
         return user.id in set(settings.get_chat_manager_ids()) or (email or "").lower() in to
 
     def _management_report(self, store, user, message) -> str:
-        """'management report': the latest sent report; in the app as its cards, else a short text."""
+        """'management report [for the week of 30 Nov | last week] [refresh]': a saved report at once (cards in the
+        app, else a short text); otherwise it is prepared in the background (about a minute) and sent when ready."""
         from database.agent_store import ManagementReportCards
-        row = store.query(ManagementReportCards).order_by(ManagementReportCards.week_start.desc()).first()
-        if row is None:
-            part = ("<p>No management report has been sent yet. It is made on Mondays at 09:30 IST for the "
-                    "previous week.</p>")
-        else:
+        from agents import management_report_agent as mra
+        from services import management_report as mr
+        from services import weekly_status as ws
+        asked, why_not = mr.requested_week(message.text, self.today)
+        if why_not:
+            part = f"<p>{pmc._esc(why_not)}</p>"
+            self._mark(store, [message], user.id, "mgmt_report", part)
+            return part
+        monday, friday = ws.report_week(self.today, asked)
+        span = f"{monday:%d %b} – {friday:%d %b %Y}"
+        complete = friday < self.today                    # a week still running is never kept
+        row = store.query(ManagementReportCards).filter_by(week_start=monday).first() if complete else None
+        if row is not None and not mr.wants_refresh(message.text):
             data = json.loads(row.data or "{}")
             part = data.get("text") or "<p>Weekly Management Intelligence Report.</p>"
             if getattr(self, "_cards_ok", False) and data.get("cards"):
                 for card, _fallback in data["cards"]:
                     self._card(part, card)
             else:
-                part += "<p><i>Open the LST Ops app in Teams for the full report, or see the Monday email.</i></p>"
+                part += "<p><i>Open the LST Ops app in Teams for the full report.</i></p>"
+            result = "shown"
+        elif self.dry_run:
+            part = f"<p>(dry run) I would prepare the management report for {span}.</p>"
+            result = "dry run"
+        elif self._start_report(monday, self._email_of(user, message), complete):
+            part = (f"<p>Preparing the Weekly Management Intelligence Report for <b>{span}</b>. It takes about a "
+                    "minute; I will send it here when it is ready.</p>")
+            result = "preparing"
+        else:
+            part = f"<p>The report for {span} is already being prepared; it will arrive here shortly.</p>"
+            result = "already preparing"
         self._mark(store, [message], user.id, "mgmt_report", part)
         from services import audit
-        audit.record("management_report", target=user.name, params={"week": str(row.week_start) if row else None},
-                     result="shown" if row else "none yet")
+        audit.record("management_report", target=user.name, params={"week": monday.isoformat()}, result=result)
         return part
+
+    def _email_of(self, user, message) -> str:
+        return getattr(self, "_report_email", None) or getattr(user, "email", "") or ""
+
+    def _start_report(self, monday, email: str, keep: bool) -> bool:
+        """Start the background build (tests replace this)."""
+        from agents import management_report_agent as mra
+        return mra.start_on_request(monday, email, self.today, keep)
 
     def _mark(self, store, messages, user_id: int, status: str, reply: str):
         """Remember that these messages are handled (never in a dry run)."""
