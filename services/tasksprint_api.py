@@ -199,18 +199,38 @@ class TaskSprintClient:
         if not new and not gone:
             return False
         keep = sorted(have - gone)
-        ref = lambda key: (p.get(key) or {}).get("id")
-        body = {"projectName": p.get("name"), "assignUsers": [{"id": u} for u in keep] + [{"id": u} for u in new],
+        body = self.project_body(p)
+        body["assignUsers"] = [{"id": u} for u in keep] + [{"id": u} for u in new]
+        what = (f"add user(s) {new} to project" if new else "") + (" and " if new and gone else "") + \
+            (f"remove user(s) {sorted(gone)} from project" if gone else "")
+        self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body, what)
+        return True
+
+    @staticmethod
+    def project_body(p: Dict) -> Dict:
+        """TaskSprint's PUT /project/<id> body with everything the project has now (the PUT replaces all fields;
+        the client cannot be changed there)."""
+        ref = lambda key: (p.get(key) or {}).get("id") if isinstance(p.get(key), dict) else p.get(key + "Id")
+        members = [(pu.get("user") or {}).get("id") for pu in p.get("projectUsers") or []]
+        return {"projectName": p.get("name"), "assignUsers": [{"id": int(u)} for u in members if u is not None],
                 "estimatedTime": p.get("estimatedTime") or 0, "description": p.get("description"),
                 "statusId": ref("status"), "priorityId": ref("priority"), "pmId": ref("pm"),
                 "startDate": p.get("startDate"), "estimatedEndDate": p.get("estimatedEndDate"),
                 "actualEndDate": p.get("actualEndDate"), "active": p.get("active"),
                 "canSupervisorApproveTime": p.get("canSupervisorApproveTime"), "ticket": p.get("ticket"),
                 "billable": p.get("billable"), "projectTypeId": ref("projectType")}
-        what = (f"add user(s) {new} to project" if new else "") + (" and " if new and gone else "") + \
-            (f"remove user(s) {sorted(gone)} from project" if gone else "")
-        self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body, what)
-        return True
+
+    def update_project(self, project_id: int, changes: Dict) -> Dict:
+        """Change some of a project's fields (PUT body keys: projectName, statusId, priorityId, pmId, projectTypeId,
+        startDate, estimatedEndDate, actualEndDate, estimatedTime, billable, ticket, description,
+        canSupervisorApproveTime); everything else stays as it is now. Returns the old values of those keys."""
+        p = self.get_project(project_id)
+        body = self.project_body(p)
+        old = {k: body.get(k) for k in changes}
+        body.update(changes)
+        self._write("PUT", f"/project/{int(project_id)}", f"project {project_id}", body,
+                    "edit project: " + ", ".join(sorted(changes)))
+        return old
 
     def set_project_active(self, project_id: int, active: bool) -> None:
         """Make a project inactive (or active again): TaskSprint's PATCH /project/<id>, the list's on/off switch.

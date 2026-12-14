@@ -191,6 +191,21 @@ class FakeChangeClient:
     def set_project_active(self, project_id, active):
         return self._do("activate" if active else "deactivate", project_id)
 
+    project = {"name": "Protecta", "statusId": 4, "pmId": 60, "projectTypeId": 1, "estimatedTime": 0,
+               "billable": False, "projectUsers": [{"user": {"id": 61}}]}
+
+    def get_project(self, project_id):
+        return dict(self.project)
+
+    @staticmethod
+    def project_body(p):
+        from services.tasksprint_api import TaskSprintClient
+        return TaskSprintClient.project_body(p)
+
+    def update_project(self, project_id, changes):
+        self._do("update_project", project_id, dict(changes))
+        return {}
+
     def create_task(self, project_id, name, status_id, user_ids, billable=None):
         self._do("create_task", project_id, name, status_id, tuple(user_ids))
         return {"id": 99}
@@ -609,6 +624,50 @@ class ChatFlowTests(unittest.TestCase):
         client = FakeChangeClient()
         ask = self.brain("remove Poonam from Protecta", client, RuntimeError("OpenAI down"))[0].sent[0][1]
         self.assertIn("Remove <b>Poonam Shah</b> from project <b>Protecta</b>", ask)
+
+    def edit_lookups(self):
+        from agents import chat_allocation_agent as ca
+        from database.repositories.lookup_repo import LookupRepository
+        from tests.test_project_edits import PRIORITIES, STATUSES, TYPES
+        for p in (mock.patch.object(LookupRepository, "statuses", lambda s: STATUSES),
+                  mock.patch.object(LookupRepository, "priorities", lambda s: PRIORITIES),
+                  mock.patch.object(LookupRepository, "project_types", lambda s: TYPES),
+                  mock.patch.object(ca.settings, "chat_manager_ids", "")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_ai_edit_project_yes_and_undo(self):
+        from services.pm_assistant import Action
+        self.edit_lookups()
+        client = FakeChangeClient()
+        action = Action("edit_project", {"project": "Protecta project", "changes": {
+            "status": "in progress", "project_type": "T&M", "estimated_end_date": "2027-01-31"}})
+        ask = self.brain("set protecta to in progress, it is T&M now, end date 31 Jan", client, action)[0].sent[0][1]
+        self.assertIn("Change <b>Protecta</b> in TaskSprint?", ask)
+        self.assertIn("Status: Completed \u2192 <b>Inprogress</b>", ask)
+        self.assertIn("Project type: Fixed billing \u2192 <b>Time and Material</b>", ask)
+        self.assertEqual(client.calls, [])
+        self.assertIn("need a clear", self.say("ok", client).sent[0][1])
+        done = self.say("yes", client).sent[0][1]
+        self.assertEqual(client.calls, [("update_project", 1, {"statusId": 3, "projectTypeId": 2,
+                                                                "estimatedEndDate": "2027-01-31"})])
+        self.assertIn("Done in TaskSprint", done)
+        client.calls.clear()
+        back = self.say("undo", client).sent[0][1]
+        self.assertEqual(client.calls, [("update_project", 1, {"statusId": 4, "projectTypeId": 1,
+                                                                "estimatedEndDate": None})])
+        self.assertIn("Status Completed", back)
+
+    def test_ai_edit_project_limits(self):
+        from services.pm_assistant import Action
+        self.edit_lookups()
+        client = FakeChangeClient()
+        edit = lambda project: Action("edit_project", {"project": project, "changes": {"status": "on hold"}})
+        self.assertIn("not one of your projects", self.brain("put apollo on hold", client, edit("Apollo"))[0].sent[0][1])
+        self.assertIn("could not find a project", self.brain("put plaid on hold", client, edit("Plaid"))[0].sent[0][1])
+        self.change_ids = "4"                                   # Sachin not switched on and not management
+        self.assertIn("not switched on", self.brain("put protecta on hold", client, edit("Protecta"))[0].sent[0][1])
+        self.assertEqual(client.calls, [])
 
     def test_command_lines(self):
         self.assertEqual(pc.command_lines("add", [{"people": ["Sakshi", "Shubham"], "project": "Plaid", "task": ""},

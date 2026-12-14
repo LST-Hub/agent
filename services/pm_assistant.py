@@ -890,11 +890,35 @@ ACTION_TOOLS = [
         "parameters": {"type": "object", "properties": {"items": _ITEMS}, "required": ["items"]}}},
     {"type": "function", "function": {
         "name": "change_projects",
-        "description": "Make whole projects inactive (deactivate, archive, close, delete) or active again.",
+        "description": "Switch whole projects inactive (deactivate, archive, delete, hide) or active again: the "
+                       "Inactive tick. A project's STATUS (In progress, Completed, On hold ...) is edit_project.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["deactivate", "activate", "delete"]},
             "projects": {**_NAMES, "description": "names as written, or ['the above listed projects']"}},
             "required": ["action", "projects"]}}},
+    {"type": "function", "function": {
+        "name": "edit_project",
+        "description": "Change fields of ONE existing project: its status (Open, Not Started, In progress, "
+                       "Completed, On hold = Halted, Closed, Cancelled), priority, project manager, project type "
+                       "(Fixed billing, Time and Material, Retainer, Internal NS / SF Product, AI ML), name, dates, "
+                       "estimated hours, billable, ticket, description ('set Plaid to In Progress', 'make Varad the "
+                       "PM of Lead Forge', 'Protecta is T&M now', 'push Plaid's end date to 31 Jan'). Only the fields "
+                       "asked for. The client cannot be changed.",
+        "parameters": {"type": "object", "properties": {
+            "project": {"type": "string", "description": "the project as written"},
+            "changes": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "the new name"},
+                "status": {"type": "string"}, "priority": {"type": "string"},
+                "pm": {"type": "string", "description": "the new project manager's name"},
+                "project_type": {"type": "string"},
+                "start_date": {"type": "string", "description": "YYYY-MM-DD, or 'none' to clear"},
+                "estimated_end_date": {"type": "string", "description": "YYYY-MM-DD, or 'none' to clear"},
+                "actual_end_date": {"type": "string", "description": "YYYY-MM-DD, or 'none' to clear"},
+                "estimate_hours": {"type": "number"},
+                "billable": {"type": "boolean"}, "ticket": {"type": "boolean"},
+                "description": {"type": "string"},
+                "supervisor_can_approve": {"type": "boolean"}}}},
+            "required": ["project", "changes"]}}},
     {"type": "function", "function": {
         "name": "new_project",
         "description": "Create a new project in TaskSprint (opens a form).",
@@ -968,7 +992,7 @@ ACTIONS_PROMPT = """
 
 ACTIONS
 Besides questions, the asker may want the agent to DO something. Then call exactly one action tool (add_people,
-remove_people, change_projects, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
+remove_people, change_projects, edit_project, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
 my_tasks_list, add_me, fill_my_timesheet, management_report, undo_last_change) and nothing else: no lookup first, no
 text. The agent then checks the request, shows what will change and asks for a yes, so never say a change is done.
 Read the meaning, not the exact words: greetings, "please", typos, Hinglish / Marathi, "in TaskSprint" do not matter.
@@ -978,7 +1002,8 @@ action word (add, remove, take off, assign, put, deactivate, close, create, remi
 without one ("all the inactive users from all the projects", "inactive members on X", "full list") is a question. When a message
 could be an action or a question, or the action is missing who / which project, ask ONE short question in plain text
 instead of guessing (e.g. "Do you want me to add Sakshi and Shubham to NetSuite - Plaid Integration?"). Greetings,
-thanks and "what can you do" get a short plain answer that names what you can do."""
+thanks and "what can you do" get a short plain answer that names what you can do. Dates in edit_project are
+YYYY-MM-DD from TODAY ("31 Jan" = the next 31 January, "end of next month" = its last day)."""
 
 
 def system_prompt(user, ctx: Dict, today: date, actions: bool = False) -> str:

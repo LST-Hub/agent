@@ -22,6 +22,9 @@ class LookupRepository:
     def statuses(self) -> List[Dict]:
         return self._rows("SELECT id, name FROM Status WHERE workspaceId = 3 AND active = 1 ORDER BY id")
 
+    def priorities(self) -> List[Dict]:
+        return self._rows("SELECT id, name FROM Priority WHERE workspaceId = 3 AND active = 1 ORDER BY id")
+
     def roles(self) -> List[Dict]:
         return self._rows("SELECT id, name, isAdmin FROM Role WHERE workspaceId = 3 AND active = 1 ORDER BY id")
 
