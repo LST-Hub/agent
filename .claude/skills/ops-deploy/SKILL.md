@@ -87,6 +87,8 @@ Check it with `docker logs --tail 50 <name>`, then remove it with `docker rm -f 
 # Observability: hourly (weekdays, 04-15 UTC) missed-job check; Mon 09:45 IST weekly ops summary (to OPS_ALERT_TO)
 10 4-15 * * 1-5 cd /opt/agent && /usr/bin/docker compose run --rm agent ops-status --check >> /var/log/agent.log 2>&1
 15 4 * * 1     cd /opt/agent && /usr/bin/docker compose run --rm agent ops-status --send  >> /var/log/agent.log 2>&1
+# IST 02:30 RAG: index new / changed timesheet descriptions (search_work in the Agent chat)
+0 21 * * *     cd /opt/agent && /usr/bin/docker compose run --rm agent rag-index >> /var/log/agent.log 2>&1
 # IST 02:00 agent-db backup
 30 20 * * *    cd /opt/agent && /usr/bin/docker compose exec -T agent-db pg_dump -U ops_agent ops_agent | gzip > /opt/agent/backups/agent-db-$(date +\%F).sql.gz
 ```

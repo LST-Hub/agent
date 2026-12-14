@@ -37,6 +37,8 @@ PRICES = {
     "gpt-4.1-nano": (0.10, 0.025, 0.40),
     "gpt-4o": (2.50, 1.25, 10.00),
     "gpt-4o-mini": (0.15, 0.075, 0.60),
+    "text-embedding-3-small": (0.02, 0.02, 0.0),
+    "text-embedding-3-large": (0.13, 0.13, 0.0),
 }
 ALERT_EVERY_HOURS = 6
 GRACE_MINUTES = 60                     # a scheduled job counts as missed this long after its time
@@ -55,6 +57,7 @@ SCHEDULE = {
     "approval-reminders": ((0,), "05:15"),
     "management-report": ((0,), "04:00"),
     "weekly-status": ((4,), "13:00"),
+    "rag-index": ((0, 1, 2, 3, 4, 5, 6), "21:00"),
 }
 _warned = False
 

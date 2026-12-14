@@ -43,6 +43,7 @@ OTHER = "Other projects"
 OTHER_NOTE = ("hours on projects the asker is not the PM of; which projects and the details are only visible to "
               "those projects' PMs")
 GROUPS = ("person", "project", "task", "day", "week", "status", "pm", "billable")
+SEARCH_RESULTS = 25           # search_work matches given to the AI
 MAX_ENTRIES = 150
 MAX_PROJECTS = 80
 TASKS_FOR_PROJECTS = 5
@@ -85,6 +86,19 @@ TOOLS = [
             "projects": {**_NAMES, "description": "project names"},
             "tasks": {**_NAMES, "description": "task names"},
         }, "required": ["start_date", "end_date"]}}},
+    {"type": "function", "function": {
+        "name": "search_work",
+        "description": "Search timesheet descriptions by meaning, over all history: which work was done on a topic, "
+                       "feature, ticket, module or client request, who worked on it and when (e.g. 'SSO login', "
+                       "'NetSuite upgrade', 'NSPHASEII-239'). Returns the most similar entries first. Dates, people "
+                       "and projects are optional filters.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "what to look for, in the asker's words (not names/dates)"},
+            "start_date": {"type": "string", "description": "YYYY-MM-DD, optional"},
+            "end_date": {"type": "string", "description": "YYYY-MM-DD, optional"},
+            "people": {**_NAMES, "description": "person names, optional"},
+            "projects": {**_NAMES, "description": "project names, optional"},
+        }, "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "timesheet_gaps",
         "description": "Who has not completed their timesheet: per working day (weekends, holidays, floaters and "
@@ -656,6 +670,50 @@ class PmData:
         return {"day": d.isoformat(), "working_day": not (is_weekend(d) or is_holiday(d)),
                 "planned": planned, "not_posted": sorted(n for uid, n in expected.items() if not lines.get(uid))}
 
+    def search_work(self, query=None, start_date=None, end_date=None, people=None, projects=None) -> Dict:
+        """Entries whose description matches the query by meaning (services/rag.py), within what the asker may
+        see: management everything, a PM their own projects (Completed / inactive too)."""
+        from services import rag
+        if not (query or "").strip():
+            raise ValueError("Say what work to look for.")
+        try:
+            first = date.fromisoformat(str(start_date)[:10]) if start_date else None
+            last = date.fromisoformat(str(end_date)[:10]) if end_date else None
+        except ValueError:
+            raise ValueError("Dates must be YYYY-MM-DD.")
+        who, which = self._people(people), self._projects(projects)
+        scope = rag.Scope(project_ids=None if self.manager else sorted(self.readable),
+                          hidden_user_ids=settings.get_ignore_id_list())
+        try:
+            rows = rag.search(query, scope, projects=sorted(which) if which else None,
+                              people=sorted(who) if who else None,
+                              start=first, end=last, limit=SEARCH_RESULTS)
+        except rag.RagUnavailable as exc:
+            return {"error": f"{exc}. Use timesheet_entries with a person or project instead."}
+        matches, by_project, by_person = [], defaultdict(float), defaultdict(float)
+        for r in rows:
+            h = round(int(r.get("seconds") or 0) / 3600, 2)
+            day = r["day"].isoformat() if hasattr(r["day"], "isoformat") else str(r["day"])
+            matches.append({"date": day, "person": r.get("user_name"), "project": r.get("project_name"),
+                            "task": r.get("task_name") or "(no task)", "hours": h, "status": r.get("status"),
+                            "description": (r.get("content") or "")[:DESCRIPTION_CHARS],
+                            "relevance": round(float(r.get("score") or 0), 2)})
+            by_project[r.get("project_name")] += h
+            by_person[r.get("user_name")] += h
+        return {"query": query, "filters": {"from": first.isoformat() if first else "all history",
+                                            "to": last.isoformat() if last else "today",
+                                            "people": list(who.values()) if who else "all visible",
+                                            "projects": list(which.values()) if which else "all visible"},
+                "matches": matches,
+                "matched_hours_by_project": {k: round(v, 2) for k, v in sorted(by_project.items(),
+                                                                                key=lambda x: -x[1])},
+                "matched_hours_by_person": {k: round(v, 2) for k, v in sorted(by_person.items(),
+                                                                               key=lambda x: -x[1])},
+                "note": "The most similar entries first (relevance 0-1; 1.0 = the ticket id or code appears exactly; "
+                        "below about 0.3 is a weak match). Only "
+                        "these matches are counted, not all hours on the topic; entries without a real "
+                        "description cannot be found."}
+
     def project_health(self, project=None) -> Dict:
         from mcp_server import tools
         which = self._projects([project] if project else None)
@@ -669,7 +727,7 @@ class PmData:
         """Run one lookup; a problem the asker can fix (unknown name, bad dates) comes back as {"error": ...}."""
         fn = {"hours": self.hours, "timesheet_entries": self.timesheet_entries, "allocations": self.allocations,
               "projects": self.projects, "people": self.people, "inactive_people": self.inactive_people, "forecast": self.forecast,
-              "timesheet_gaps": self.timesheet_gaps, "plans": self.plans,
+              "timesheet_gaps": self.timesheet_gaps, "plans": self.plans, "search_work": self.search_work,
               "project_health": self.project_health}.get(name)
         if fn is None:
             return {"error": f"unknown lookup {name}"}
@@ -698,6 +756,11 @@ Which lookup:
 - idle / idle hours / idle time = hours logged on the project "Idle": hours with projects=["Idle"] (group_by
   ["person"] for "who was idle"). Never timesheet_gaps for idle.
 - not filled / missing / incomplete / pending timesheets: timesheet_gaps.
+- which work was done on a topic, feature, module, ticket or client request, who worked on it, when it was done
+  ("who worked on SSO", "when did we upgrade NetSuite for Protecta", "anything about invoices in October"):
+  search_work with the topic as query (and dates / people / projects only if the question names them). Use only
+  matches that are really about the topic (relevance); say they are the matching entries, not every hour spent. For
+  everything one person did in a period, timesheet_entries is better.
 - who has posted / not posted today's plan, team plans: plans.
 - risks, status, health of projects: project_health.
 - what someone did / worked on / learned, timesheet descriptions, "summarise their work": timesheet_entries; then

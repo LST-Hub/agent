@@ -42,7 +42,9 @@ services:
     restart: "no"
 
   agent-db:
-    image: postgres:16-alpine
+    # postgres:16-alpine + pgvector (services/rag.py); same data folder as the plain image
+    build: ./docker/agent-db
+    image: agent-db:pg16-pgvector
     environment:
       POSTGRES_DB: ops_agent
       POSTGRES_USER: ops_agent

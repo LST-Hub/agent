@@ -293,6 +293,9 @@ def main():
             tasksprint_check(int(sys.argv[sys.argv.index("--user") + 1]) if "--user" in sys.argv else None)
         elif command == "audit":
             print_audit(days=int(arg_value("--days") or 7), who=arg_value("--who"), action=arg_value("--action"))
+        elif command == "rag-index":
+            from services import rag
+            print(rag.index(full="--full" in sys.argv, days=int(arg_value("--days")) if arg_value("--days") else None))
         elif command == "ops-status":
             days = int(arg_value("--days") or 7)
             if "--check" in sys.argv:
@@ -311,7 +314,7 @@ def main():
             print_tree(".")
         else:
             print(f"Unknown command: {command}")
-            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, chat-timesheets, tasksprint-check, audit, weekly-status, management-report, ops-status, monday-summary, tree")
+            print("Available commands: daily, weekly, weekly-report, weekly-billable-report, project-health, daily-ops, followups, followups-list, followups-close, forecast, forecast-skills-template, teams-allocations, teams-plan-check, approval-reminders, description-reminders, teams-signin, teams-signout, teams-bot, teams-app-package, chat-allocations, chat-timesheets, tasksprint-check, audit, weekly-status, management-report, ops-status, rag-index, monday-summary, tree")
             sys.exit(1)
     except Exception as e:
         logger.error(f"Error executing {command} agent: {e}", exc_info=True)
