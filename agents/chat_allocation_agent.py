@@ -450,6 +450,12 @@ class ChatAllocationAgent:
                         parts.append(part)
                 elif what == "edit":
                     parts.append(self._pm_edit_project(store, user, m, ctx, value))
+                elif what == "edit_tasks":
+                    parts.append(self._pm_edit_tasks(store, user, m, ctx, value))
+                elif what == "allocate":
+                    parts.append(self._pm_allocate(store, user, m, ctx, value))
+                elif what == "review":
+                    parts.append(self._pm_review(store, user, m, ctx, value))
                 elif what == "undo":
                     if user.id in set(settings.get_chat_change_pm_ids()):
                         parts.append(self._pm_undo(store, user, m))
@@ -939,6 +945,12 @@ class ChatAllocationAgent:
             return "undo", None
         if name == "edit_project":
             return "edit", a
+        if name == "edit_tasks":
+            return "edit_tasks", a
+        if name == "allocate_team":
+            return "allocate", a
+        if name == "review_timesheets":
+            return "review", a
         if name == "management_report":
             msg = copy.copy(m)
             msg.text = " ".join(x for x in ("management report", str(a.get("week") or ""),
@@ -979,23 +991,18 @@ class ChatAllocationAgent:
 
     def _edit_project_part(self, store, user, ctx, args, ChatPendingChange, LookupRepository, tools, pc, pe) -> str:
         manager = bool(ctx.get("manager"))
-        if not manager and user.id not in set(settings.get_chat_change_pm_ids()):
-            return "<p>Changing projects from the chat is not switched on for you yet; please do it in TaskSprint.</p>"
         target = str(args.get("project") or "").strip()
         changes = args.get("changes") if isinstance(args.get("changes"), dict) else {}
         if not target or not changes:
+            if not manager and user.id not in set(settings.get_chat_change_pm_ids()):
+                return ("<p>Changing projects from the chat is not switched on for you yet; please do it in "
+                        "TaskSprint.</p>")
             return ("<p>Tell me the project and what to change, like <b>set Plaid to In Progress</b> or "
                     "<b>make Varad the PM of Lead Forge AI</b>.</p>")
-        m = ctx["all_matcher"].match(target)
-        if m.id is None:
-            m = ctx["all_matcher"].match(pc._drop_project_word(target))
-        if m.id is None:
-            found = suggest(target, ctx["all_names"], ctx["all_names"].keys(), ctx["member_ids"], {})
-            did = f" Did you mean: {', '.join(found)}?" if found else ""
-            return f"<p>I could not find a project '{pmc._esc(target)}' in TaskSprint.{did}</p>"
-        project = ctx["all_projects"][m.id]
-        if not manager and project.get("pmId") != user.id:
-            return f"<p>{pmc._esc(m.name)} is not one of your projects, so I cannot change it.</p>"
+        pid, pname, refused = self._change_target(user, ctx, target)
+        if refused:
+            return refused
+        m = SimpleMatch(pid, pname)
         client = self._client or self._get_client()
         body = client.project_body(client.get_project(m.id))
         session = next(get_db_session())
@@ -1025,6 +1032,453 @@ class ChatAllocationAgent:
                        for label, a, b in lines)
         return (f"<p>Change <b>{pmc._esc(m.name)}</b> in TaskSprint?</p><ul>{rows}</ul>" + note_html + notes_after +
                 "<p>Reply <b>yes</b> to do it, or <b>no</b>. (<b>undo</b> puts the old values back.)</p>")
+
+    def _change_target(self, user, ctx, target: str):
+        """(project id, name, None) for a project the asker may change, or (None, None, reply)."""
+        from services import pm_changes as pc
+        manager = bool(ctx.get("manager"))
+        if not manager and user.id not in set(settings.get_chat_change_pm_ids()):
+            return None, None, ("<p>Changing projects from the chat is not switched on for you yet; please do it in "
+                                "TaskSprint.</p>")
+        m = ctx["all_matcher"].match(target)
+        if m.id is None:
+            m = ctx["all_matcher"].match(pc._drop_project_word(target))
+        if m.id is None:
+            found = suggest(target, ctx["all_names"], ctx["all_names"].keys(), ctx["member_ids"], {})
+            did = f" Did you mean: {', '.join(found)}?" if found else ""
+            return None, None, f"<p>I could not find a project '{pmc._esc(target)}' in TaskSprint.{did}</p>"
+        if not manager and ctx["all_projects"][m.id].get("pmId") != user.id:
+            return None, None, f"<p>{pmc._esc(m.name)} is not one of your projects, so I cannot change it.</p>"
+        return m.id, m.name, None
+
+    def _pm_edit_tasks(self, store, user, m, ctx, args: Dict) -> str:
+        """edit_tasks: change fields of tasks in one project after a clear yes; undo puts the old values back."""
+        part = self._edit_tasks_part(store, user, ctx, args)
+        self._mark(store, [m], user.id, "edit_tasks", part)
+        return part
+
+    def _edit_tasks_part(self, store, user, ctx, args: Dict) -> str:
+        from database.agent_store import ChatPendingChange
+        from database.repositories.lookup_repo import LookupRepository
+        from mcp_server import tools
+        from services import project_edits as pe
+        target = str(args.get("project") or "").strip()
+        wanted = [str(t).strip() for t in args.get("tasks") or [] if str(t).strip()]
+        changes = args.get("changes") if isinstance(args.get("changes"), dict) else {}
+        if not target or not wanted or not changes:
+            return ("<p>Tell me the project, the task and what to change, like <b>mark Testing in Protecta as "
+                    "completed</b> or <b>Development in Plaid: estimate 40h</b>.</p>")
+        pid, pname, refused = self._change_target(user, ctx, target)
+        if refused:
+            return refused
+        _, tasks = self._project_people(pid)
+        notes, chosen = [], []
+        if any(normalize(w) in ("all", "all tasks", "every task", "everything") for w in wanted):
+            chosen = [t for t in tasks if t.get("active")]
+        else:
+            matcher = NameMatcher({t["id"]: t["name"] for t in tasks})
+            for w in wanted:
+                hit = matcher.match(w)
+                task = next((t for t in tasks if t["id"] == hit.id), None)
+                if task is None:
+                    notes.append(f"{pname} has no task '{w}'. Its tasks: "
+                                 f"{', '.join(t['name'] for t in tasks if t.get('active')) or 'none'}.")
+                elif task not in chosen:
+                    chosen.append(task)
+        if "name" in changes and len(chosen) > 1:
+            changes = {k: v for k, v in changes.items() if k != "name"}
+            notes.append("A new name is for one task at a time; the name was left out.")
+        if len(chosen) > MAX_REMOVE_PROJECTS:
+            return f"<p>That is {len(chosen)} tasks; I can change at most {MAX_REMOVE_PROJECTS} at a time.</p>"
+        if not chosen:
+            return "".join(f"<p>{pmc._esc(n)}</p>" for n in notes) or "<p>Nothing to change.</p>"
+        client = self._client or self._get_client()
+        session = next(get_db_session())
+        try:
+            repo = LookupRepository(session)
+            statuses, priorities, types = repo.statuses(), repo.priorities(), repo.task_types()
+            users = UserRepository(session).get_active_users()
+        finally:
+            session.close()
+        plan, said = [], set()
+        for task in chosen:
+            body = client.task_body(client.get_task(task["id"]))
+            new, lines, more = pe.resolve(changes, body, statuses, priorities, types, users, tools.resolve_person,
+                                          fields=pe.TASK_FIELDS)
+            for n in more:
+                if n.startswith(("Status is already", "Priority is already", "Billable is already", "Active is",
+                                 "Task type is already", "Estimated time is already")) and len(chosen) > 1:
+                    n = f"{task['name']}: {n}"
+                if n not in said:
+                    said.add(n)
+                    notes.append(n)
+            if new:
+                plan.append({"id": task["id"], "name": task["name"], "new": new,
+                             "old": {k: body.get(k) for k in new}, "lines": lines})
+        note_html = "".join(f"<p>{pmc._esc(n)}</p>" for n in notes)
+        if not plan:
+            return note_html or "<p>Nothing to change.</p>"
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="edit_tasks", status="pending", data=json.dumps(
+                {"project_id": pid, "project": pname, "tasks": plan})))
+            store.commit()
+        e = pmc._esc
+        items = "".join(f"<li><b>{e(t['name'])}</b>: " + "; ".join(f"{e(l)} {e(a)} \u2192 <b>{e(b)}</b>"
+                                                                  for l, a, b in t["lines"]) + "</li>" for t in plan)
+        completed = any(l == "Status" and b.lower() == "completed" for t in plan for l, a, b in t["lines"])
+        mail = ("<p>TaskSprint emails the people on a task (and the PM) when it is set to Completed.</p>"
+                if completed else "")
+        count = f"{len(plan)} task{'s' if len(plan) != 1 else ''}"
+        return (f"<p>Change {count} in <b>{e(pname)}</b> in TaskSprint?</p><ul>{items}</ul>" + note_html + mail +
+                "<p>Reply <b>yes</b> to do it, or <b>no</b>. (<b>undo</b> puts the old values back.)</p>")
+
+    def _confirm_edit_tasks(self, store, user, message, change, data) -> str:
+        from database.agent_store import _utcnow
+        client = self._client or self._get_client()
+        ok, failed = [], []
+        for t in data.get("tasks") or []:
+            try:
+                client.update_task(t["id"], t.get("new") or {})
+            except TaskSprintError as exc:
+                logger.error(f"Editing task {t.get('name')} for {user.name} failed: {exc}")
+                failed.append(f"{t.get('name')}: {exc}{pc_access_note(str(exc))}")
+                continue
+            t["ok"] = True
+            ok.append(f"{t['name']}: " + "; ".join(f"{l} {b}" for l, a, b in t.get("lines") or []))
+        change.status = "failed" if failed and not ok else "partly" if failed else "done"
+        change.decided_at = _utcnow()
+        change.data = json.dumps(data)
+        store.commit()
+        e = pmc._esc
+        part = ""
+        if ok:
+            part += (f"<p>\u2705 Done in TaskSprint ({e(data.get('project'))}):</p><ul>"
+                     + "".join(f"<li>{e(x)}</li>" for x in ok) + "</ul>" + UNDO_HINT)
+            logger.info(f"{user.name}: edited {len(ok)} task(s) in {data.get('project')} in TaskSprint.")
+        if failed:
+            part += ("<p>TaskSprint did not change these:</p><ul>" + "".join(f"<li>{e(x)}</li>" for x in failed)
+                     + "</ul>")
+        self._mark(store, [message], user.id, "change_yes", part)
+        return part
+
+    def _pm_allocate(self, store, user, m, ctx, args: Dict) -> str:
+        """allocate_team: allocations in TaskSprint for members of the asker's projects (management: any), shown
+        first, saved after a clear yes (TaskSprint emails each person); undo deletes exactly those rows."""
+        part = self._allocate_part(store, user, ctx, args)
+        self._mark(store, [m], user.id, "allocate_team", part)
+        return part
+
+    def _allocate_part(self, store, user, ctx, args: Dict) -> str:
+        from database.agent_store import ChatPendingChange
+        from mcp_server import tools
+        items = [it for it in args.get("items") or [] if isinstance(it, dict)]
+        if not items:
+            return ("<p>Tell me who, which project and task, how many hours and when, like <b>allocate Mayur 4h on "
+                    "Protecta - Testing tomorrow</b>.</p>")
+        session = next(get_db_session())
+        try:
+            active_users = UserRepository(session).get_active_users()
+        finally:
+            session.close()
+        rows, notes, checked = [], [], {}
+        for it in items:
+            target = str(it.get("project") or "").strip()
+            pid, pname, refused = self._change_target(user, ctx, target)
+            if refused:
+                notes.append(re.sub(r"<[^>]+>", "", refused))
+                continue
+            project = ctx["all_projects"][pid]
+            if not project.get("active") or (project.get("statusName") or "").strip().lower() in CLOSED_STATUSES:
+                notes.append(f"{pname} is not open (inactive or {project.get('statusName') or 'closed'}); "
+                             "make it active / In Progress first.")
+                continue
+            if pid not in checked:
+                checked[pid] = self._project_people(pid)
+            members, tasks = checked[pid]
+            hit = NameMatcher({t["id"]: t["name"] for t in tasks if t.get("active")}).match(str(it.get("task") or ""))
+            task = next((t for t in tasks if t["id"] == hit.id), None)
+            if task is None:
+                notes.append(f"{pname} has no active task '{it.get('task')}'. Its tasks: "
+                             f"{', '.join(t['name'] for t in tasks if t.get('active')) or 'none'}.")
+                continue
+            try:
+                hours = float(it.get("hours") or 0)
+            except (TypeError, ValueError):
+                hours = 0
+            if not 0 < hours <= 12:
+                notes.append(f"{it.get('hours')} hours a day is not possible (more than 0, at most 12).")
+                continue
+            try:
+                start = date.fromisoformat(str(it.get("start_date"))[:10])
+                end = date.fromisoformat(str(it.get("end_date") or it.get("start_date"))[:10])
+            except ValueError:
+                notes.append(f"I could not read the dates for {pname} - {task['name']}.")
+                continue
+            if end < start or (end - start).days > 31 or start < self.today - timedelta(days=7) or \
+                    end > self.today + timedelta(days=90):
+                notes.append(f"{start:%d %b} to {end:%d %b} is not a range I can plan (up to 31 days, from a week "
+                             "ago to three months ahead).")
+                continue
+            days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+            days = [d for d in days if not is_weekend(d) and not is_holiday(d)]
+            if not days:
+                notes.append(f"{start:%a %d %b}" + (f" to {end:%a %d %b}" if end != start else "") +
+                             " has no working day.")
+                continue
+            for name in it.get("people") or []:
+                try:
+                    person = tools.resolve_person(str(name), active_users)
+                except ValueError as exc:
+                    notes.append(str(exc))
+                    continue
+                if person.id not in members or person.id not in task["user_ids"]:
+                    notes.append(f"{person.name} is not on {pname} - {task['name']}; send 'add {person.name} to "
+                                 f"{pname} - {task['name']}' first.")
+                    continue
+                for d in days:
+                    rows.append({"user_id": person.id, "name": person.name, "project_id": pid, "project": pname,
+                                 "task_id": task["id"], "task": task["name"], "day": d.isoformat(),
+                                 "seconds": int(round(hours * 3600))})
+        note_html = "".join(f"<p>{pmc._esc(n)}</p>" for n in dict.fromkeys(notes))
+        if not rows:
+            return note_html or "<p>Nothing to plan.</p>"
+        if len(rows) > 120:
+            return note_html + f"<p>That is {len(rows)} allocation rows; I can save at most 120 at a time.</p>"
+        # what each person already has on those days
+        session = next(get_db_session())
+        try:
+            repo = ResourceAllocationRepository(session)
+            have = {}
+            for r in rows:
+                key = (r["user_id"], r["day"])
+                if key not in have:
+                    have[key] = sum(x.get("seconds") or 0 for x in repo.get_user_day_allocations(
+                        r["user_id"], date.fromisoformat(r["day"])))
+        finally:
+            session.close()
+        total = defaultdict(int)
+        for r in rows:
+            total[(r["user_id"], r["day"])] += r["seconds"]
+        heavy = sorted({f"{r['name']} would have {(have[(r['user_id'], r['day'])] + total[(r['user_id'], r['day'])]) / 3600:g} h "
+                        f"on {date.fromisoformat(r['day']):%a %d %b}" for r in rows
+                        if have[(r["user_id"], r["day"])] + total[(r["user_id"], r["day"])] > 9 * 3600})
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="allocate", status="pending",
+                                        data=json.dumps({"rows": rows})))
+            store.commit()
+        e = pmc._esc
+        lines = defaultdict(list)
+        for r in rows:
+            lines[(r["name"], r["project"], r["task"], r["seconds"])].append(date.fromisoformat(r["day"]))
+        items_html = "".join(
+            f"<li><b>{e(n)}</b>: {e(p)} - {e(t)}, {s / 3600:g} h on " + e(", ".join(f"{d:%a %d %b}" for d in ds))
+            + "</li>" for (n, p, t, s), ds in lines.items())
+        warn = ("<p>\u26a0\ufe0f " + e("; ".join(heavy)) + " (with what is already planned).</p>") if heavy else ""
+        return (f"<p>Allocate in TaskSprint ({len(rows)} row{'s' if len(rows) != 1 else ''})?</p><ul>{items_html}</ul>"
+                + note_html + warn + "<p>TaskSprint emails each person about their allocation. Reply <b>yes</b> to "
+                "save it, or <b>no</b>. (<b>undo</b> deletes these allocations again.)</p>")
+
+    def _confirm_allocate(self, store, user, message, change, data) -> str:
+        from database.agent_store import _utcnow
+        client = self._client or self._get_client()
+        groups = defaultdict(list)
+        for r in data.get("rows") or []:
+            groups[(r["project_id"], r["day"])].append(r)
+        ok, failed, created = 0, [], []
+        for (pid, day), group in groups.items():
+            d = date.fromisoformat(day)
+            before = self._allocation_ids(group, d)
+            try:
+                client.create_allocation(pid, d, [{"employeeId": r["user_id"], "taskId": r["task_id"],
+                                                   "seconds": r["seconds"]} for r in group])
+            except TaskSprintError as exc:
+                logger.error(f"Allocating on {group[0]['project']} {day} for {user.name} failed: {exc}")
+                failed.append(f"{group[0]['project']} on {d:%a %d %b}: {exc}{pc_access_note(str(exc))}")
+                continue
+            ok += len(group)
+            created += sorted(self._allocation_ids(group, d) - before)
+        data["created"] = created              # what undo deletes
+        change.status = "failed" if failed and not ok else "partly" if failed else "done"
+        change.decided_at = _utcnow()
+        change.data = json.dumps(data)
+        store.commit()
+        e = pmc._esc
+        part = ""
+        if ok:
+            people = sorted({r["name"] for r in data.get("rows") or []})
+            part += (f"<p>\u2705 Allocated in TaskSprint: {ok} row{'s' if ok != 1 else ''} for "
+                     f"{e(', '.join(people))}. TaskSprint emails them.</p>" + UNDO_HINT)
+            logger.info(f"{user.name}: allocated {ok} row(s) for {', '.join(people)} in TaskSprint.")
+        if failed:
+            part += ("<p>TaskSprint did not save these:</p><ul>" + "".join(f"<li>{e(x)}</li>" for x in failed)
+                     + "</ul>")
+        self._mark(store, [message], user.id, "change_yes", part)
+        return part
+
+    def _allocation_ids(self, group, day: date) -> set:
+        """Ids of the allocation rows matching these rows (person, task, hours) on that day."""
+        session = next(get_db_session())
+        try:
+            repo = ResourceAllocationRepository(session)
+            ids = set()
+            for uid in {r["user_id"] for r in group}:
+                want = {(r["task_id"], r["seconds"]) for r in group if r["user_id"] == uid}
+                ids |= {x["id"] for x in repo.get_user_day_allocations(uid, day)
+                        if (x.get("taskId"), x.get("seconds")) in want}
+            return ids
+        finally:
+            session.close()
+
+    def _pm_review(self, store, user, m, ctx, args: Dict) -> str:
+        """review_timesheets: approve / reject Pending entries on the asker's projects (management: all) after a
+        clear yes. Not undoable (only the person can retract an entry)."""
+        part = self._review_part(store, user, ctx, args)
+        self._mark(store, [m], user.id, "review_timesheets", part)
+        return part
+
+    def _pending_for(self, user, ctx, args: Dict):
+        """(entries, notes): the Pending entries the asker may approve, filtered as asked."""
+        from database.repositories.timesheet_repo import TimesheetRepository
+        from mcp_server import tools
+        from services import pm_changes as pc
+        notes = []
+        try:
+            start = date.fromisoformat(str(args.get("start_date"))[:10]) if args.get("start_date") \
+                else self.today - timedelta(days=90)
+            end = date.fromisoformat(str(args.get("end_date"))[:10]) if args.get("end_date") else self.today
+        except ValueError:
+            return [], ["I could not read those dates."]
+        session = next(get_db_session())
+        try:
+            entries = TimesheetRepository(session).get_pending_entries(start, end)
+            active_users = UserRepository(session).get_active_users()
+        finally:
+            session.close()
+        manager = bool(ctx.get("manager"))
+        entries = [x for x in entries if manager or x.get("pmId") == user.id]
+        own = [x for x in entries if x["userId"] == user.id]
+        if own:
+            entries = [x for x in entries if x["userId"] != user.id]
+            notes.append(f"Your own {len(own)} entr{'y' if len(own) == 1 else 'ies'} are left out: another "
+                         "approver should approve them.")
+        wanted_people = set()
+        for n in args.get("people") or []:
+            try:
+                wanted_people.add(tools.resolve_person(str(n), active_users).id)
+            except ValueError as exc:
+                notes.append(str(exc))
+        if args.get("people"):
+            entries = [x for x in entries if x["userId"] in wanted_people]
+        if args.get("projects"):
+            ids = set()
+            for t in args.get("projects") or []:
+                hit = ctx["all_matcher"].match(str(t))
+                if hit.id is None:
+                    hit = ctx["all_matcher"].match(pc._drop_project_word(str(t)))
+                if hit.id is None:
+                    notes.append(f"I could not find a project '{t}' in TaskSprint.")
+                else:
+                    ids.add(hit.id)
+            entries = [x for x in entries if x["projectId"] in ids]
+        try:
+            older = int(args.get("older_than_days") or 0)
+        except (TypeError, ValueError):
+            older = 0
+        if older > 0:
+            entries = [x for x in entries if _as_date(x["date"]) <= self.today - timedelta(days=older)]
+        return entries, notes
+
+    def _review_part(self, store, user, ctx, args: Dict) -> str:
+        from database.agent_store import ChatPendingChange
+        if not ctx.get("manager") and user.id not in set(settings.get_chat_change_pm_ids()):
+            return ("<p>Approving timesheets from the chat is not switched on for you yet; please use TaskSprint's "
+                    "Approvals page.</p>")
+        approve = (args.get("decision") or "approve") != "reject"
+        reason = str(args.get("reason") or "").strip()
+        if not approve and not reason:
+            return "<p>What reason should the people see for the rejection?</p>"
+        entries, notes = self._pending_for(user, ctx, args)
+        note_html = "".join(f"<p>{pmc._esc(n)}</p>" for n in notes)
+        if not entries:
+            return note_html + "<p>Nothing is waiting for your approval with that.</p>"
+        if len(entries) > 300:
+            return note_html + f"<p>That is {len(entries)} entries; I can do at most 300 at a time. Narrow it down.</p>"
+        groups = defaultdict(lambda: [0, 0, None])
+        for x in entries:
+            g = groups[(x["userName"], x["projectName"])]
+            g[0] += 1
+            g[1] += x["seconds"] or 0
+            d = _as_date(x["date"])
+            g[2] = d if g[2] is None or d < g[2] else g[2]
+        e = pmc._esc
+        rows = "".join(f"<li><b>{e(p)}</b> on {e(pr)}: {s / 3600:g} h in {n} entr{'y' if n == 1 else 'ies'}, "
+                       f"from {d:%d %b}</li>" for (p, pr), (n, s, d) in sorted(groups.items()))
+        total = sum(x["seconds"] or 0 for x in entries) / 3600
+        email_rows = [] if approve else [
+            {"submitedById": x["userId"], "projectName": x["projectName"], "taskName": x["taskName"],
+             "duration": x["seconds"], "date": f"{_as_date(x['date']):%d-%m-%Y}", "ticket": x["ticket"] or "",
+             "description": x["description"] or ""} for x in entries]
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="review", status="pending", data=json.dumps(
+                {"approve": approve, "ids": [x["id"] for x in entries], "reason": reason,
+                 "email_rows": email_rows, "hours": total})))
+            store.commit()
+        verb = "Approve" if approve else "Reject"
+        after = ("TaskSprint shows the agent account as the approver (the audit log keeps that it was you). "
+                 if approve else f"Reason they will see: \u201c{e(reason)}\u201d. TaskSprint emails each person. ")
+        return (note_html + f"<p>{verb} {len(entries)} timesheet entr{'y' if len(entries) == 1 else 'ies'} "
+                f"({total:g} h)?</p><ul>{rows}</ul><p>{after}This cannot be undone from the chat"
+                f"{'' if approve else ' (the person corrects and submits again)'}. Reply <b>yes</b> to "
+                f"{verb.lower()}, or <b>no</b>.</p>")
+
+    def _confirm_review(self, store, user, message, change, data) -> str:
+        from database.agent_store import _utcnow
+        from database.repositories.timesheet_repo import TimesheetRepository
+        client = self._client or self._get_client()
+        session = next(get_db_session())
+        try:                               # only what is still waiting (someone may have acted meanwhile)
+            still = {x["id"] for x in TimesheetRepository(session).get_pending_entries(
+                self.today - timedelta(days=400), self.today + timedelta(days=60))}
+        finally:
+            session.close()
+        ids = [i for i in data.get("ids") or [] if i in still]
+        rows = [r for r, i in zip(data.get("email_rows") or [], data.get("ids") or []) if i in still]
+        approve, done, failed = bool(data.get("approve")), 0, []
+        for n in range(0, len(ids), 100):
+            batch = ids[n:n + 100]
+            try:
+                client.review_timesheets(batch, approve, data.get("reason") or "",
+                                         [] if approve else rows[n:n + 100])
+                done += len(batch)
+            except TaskSprintError as exc:
+                logger.error(f"Timesheet review for {user.name} failed: {exc}")
+                failed.append(f"{exc}{pc_access_note(str(exc))}")
+        change.status = "failed" if failed and not done else "partly" if failed else "final"
+        change.decided_at = _utcnow()
+        store.commit()
+        gone = len(data.get("ids") or []) - len(ids)
+        part = ""
+        if done:
+            part += (f"<p>\u2705 {'Approved' if approve else 'Rejected'} {done} timesheet "
+                     f"entr{'y' if done == 1 else 'ies'} in TaskSprint.</p>")
+            logger.info(f"{user.name}: {'approved' if approve else 'rejected'} {done} timesheet entries.")
+        if gone:
+            part += f"<p>{gone} were no longer waiting (already approved, rejected or retracted).</p>"
+        if failed:
+            part += "<p>TaskSprint did not take these: " + pmc._esc("; ".join(failed)) + "</p>"
+        if not part:
+            part = "<p>Nothing was waiting any more.</p>"
+        self._mark(store, [message], user.id, "change_yes", part)
+        return part
 
     def _confirm_edit(self, store, user, message, change, data) -> str:
         from database.agent_store import _utcnow
@@ -2043,8 +2497,17 @@ class ChatAllocationAgent:
         from database.agent_store import ChatPendingChange, _utcnow
         since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=UNDO_DAYS)
         rows = (store.query(ChatPendingChange).filter_by(user_id=user.id).order_by(ChatPendingChange.id.desc()).all())
-        change = next((r for r in rows if r.status in ("done", "partly") and r.decided_at is not None
+        change = next((r for r in rows if r.status in ("done", "partly", "final") and r.decided_at is not None
                        and r.decided_at.replace(tzinfo=None) >= since), None)
+        if change is not None and change.status == "final":       # approvals / rejections: never undone here
+            part = ("<p>Your last change was approving / rejecting timesheets, which cannot be undone from the "
+                    "chat: the person can retract an approved entry in TaskSprint, a rejected one they correct "
+                    "and submit again. Send <b>undo</b> again for the change before it.</p>")
+            if not self.dry_run:
+                change.status = "final_seen"
+                store.commit()
+            self._mark(store, [message], user.id, "undo", part)
+            return part
         if change is None:
             part = f"<p>There is no change of yours from the last {UNDO_DAYS} days to undo.</p>"
             self._mark(store, [message], user.id, "undo", part)
@@ -2063,6 +2526,26 @@ class ChatAllocationAgent:
                     back.append(f"{x['name']} is {'active' if x['action'] == 'deactivate' else 'inactive'} again")
                 except TaskSprintError as exc:
                     failed.append(f"{x['name']}: {exc}{pc_access_note(str(exc))}")
+        elif change.kind == "allocate":
+            gone = 0
+            for aid in data.get("created") or []:
+                try:
+                    client.delete_allocation(aid)
+                    gone += 1
+                except TaskSprintError as exc:
+                    failed.append(f"allocation {aid}: {exc}{pc_access_note(str(exc))}")
+            if gone:
+                back.append(f"{gone} allocation row{'s' if gone != 1 else ''} deleted")
+        elif change.kind == "edit_tasks":
+            for t in data.get("tasks") or []:
+                if not t.get("ok", change.status == "done"):
+                    continue
+                try:
+                    client.update_task(t["id"], t.get("old") or {})
+                    back.append(f"{t['name']} in {data.get('project')}: " +
+                                "; ".join(f"{l} {a}" for l, a, b in t.get("lines") or []) + " again")
+                except TaskSprintError as exc:
+                    failed.append(f"{t.get('name')}: {exc}{pc_access_note(str(exc))}")
         elif change.kind == "edit":
             try:
                 client.update_project(data["project_id"], data.get("old") or {})
@@ -2127,6 +2610,18 @@ class ChatAllocationAgent:
         data = json.loads(change.data or "{}")
         if kind == "yes" and change.kind == "projects":
             return self._confirm_projects(store, user, message, change, data)
+        if kind == "yes" and change.kind == "review":
+            if self.dry_run:
+                return "<p>(dry run) yes would make the change in TaskSprint.</p>"
+            return self._confirm_review(store, user, message, change, data)
+        if kind == "yes" and change.kind == "allocate":
+            if self.dry_run:
+                return "<p>(dry run) yes would save the allocations in TaskSprint.</p>"
+            return self._confirm_allocate(store, user, message, change, data)
+        if kind == "yes" and change.kind == "edit_tasks":
+            if self.dry_run:
+                return "<p>(dry run) yes would make the change in TaskSprint.</p>"
+            return self._confirm_edit_tasks(store, user, message, change, data)
         if kind == "yes" and change.kind == "edit":
             if self.dry_run:
                 return "<p>(dry run) yes would make the change in TaskSprint.</p>"
@@ -2765,6 +3260,16 @@ class ChatAllocationAgent:
                                             status=status[:STATUS_LEN], reply=reply, text=text,
                                             sent_at=getattr(m, "sent_at", None)))
         store.commit()
+
+
+def _as_date(value) -> date:
+    return value.date() if isinstance(value, datetime) else value if isinstance(value, date) \
+        else date.fromisoformat(str(value)[:10])
+
+
+class SimpleMatch:
+    def __init__(self, id, name):
+        self.id, self.name = id, name
 
 
 def in_office_hours(now: datetime) -> bool:

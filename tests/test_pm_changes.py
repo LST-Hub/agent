@@ -206,6 +206,29 @@ class FakeChangeClient:
         self._do("update_project", project_id, dict(changes))
         return {}
 
+    def create_allocation(self, project_id, day, tasks):
+        self._do("allocate", project_id, day.isoformat(), [(t["employeeId"], t["taskId"], t["seconds"]) for t in tasks])
+
+    def delete_allocation(self, allocation_id):
+        return self._do("delete_allocation", allocation_id)
+
+    def review_timesheets(self, ids, approve, note="", email_rows=()):
+        return self._do("review", list(ids), approve, note, len(list(email_rows)))
+
+    def get_task(self, task_id):
+        return {"name": {11: "Development", 13: "Testing"}[task_id], "statusId": 3, "priorityId": None,
+                "taskTypeId": None, "estimatedTime": 0, "billable": False, "active": True,
+                "taskUsers": [{"user": {"id": 62}}]}
+
+    @staticmethod
+    def task_body(t):
+        from services.tasksprint_api import TaskSprintClient
+        return TaskSprintClient.task_body(t)
+
+    def update_task(self, task_id, changes):
+        self._do("update_task", task_id, dict(changes))
+        return {}
+
     def create_task(self, project_id, name, status_id, user_ids, billable=None):
         self._do("create_task", project_id, name, status_id, tuple(user_ids))
         return {"id": 99}
@@ -632,6 +655,7 @@ class ChatFlowTests(unittest.TestCase):
         for p in (mock.patch.object(LookupRepository, "statuses", lambda s: STATUSES),
                   mock.patch.object(LookupRepository, "priorities", lambda s: PRIORITIES),
                   mock.patch.object(LookupRepository, "project_types", lambda s: TYPES),
+                  mock.patch.object(LookupRepository, "task_types", lambda s: [{"id": 1, "name": "Bug"}]),
                   mock.patch.object(ca.settings, "chat_manager_ids", "")):
             p.start()
             self.addCleanup(p.stop)
@@ -669,6 +693,131 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("not switched on", self.brain("put protecta on hold", client, edit("Protecta"))[0].sent[0][1])
         self.assertEqual(client.calls, [])
 
+    def test_ai_edit_tasks_yes_and_undo(self):
+        from services.pm_assistant import Action
+        self.edit_lookups()
+        self.remove_setup()                                  # Protecta tasks: Development (11), Testing (13)
+        client = FakeChangeClient()
+        action = Action("edit_tasks", {"project": "Protecta", "tasks": ["testing", "Development"],
+                                       "changes": {"status": "completed", "estimate_hours": 40}})
+        ask = self.brain("close testing and development in protecta, 40h each", client, action)[0].sent[0][1]
+        self.assertIn("Change 2 tasks in <b>Protecta</b> in TaskSprint?", ask)
+        self.assertIn("<b>Testing</b>: Status Inprogress \u2192 <b>Completed</b>; Estimated time 0 h \u2192 <b>40 h</b>",
+                      ask)
+        self.assertIn("TaskSprint emails the people on a task", ask)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("update_task", 13, {"statusId": 4, "estimatedTime": 144000}),
+                                        ("update_task", 11, {"statusId": 4, "estimatedTime": 144000})])
+        client.calls.clear()
+        self.assertIn("Testing in Protecta: Status Inprogress", self.say("undo", client).sent[0][1])
+        self.assertEqual(client.calls, [("update_task", 13, {"statusId": 3, "estimatedTime": 0}),
+                                        ("update_task", 11, {"statusId": 3, "estimatedTime": 0})])
+
+    def test_ai_edit_tasks_unknown_task_and_rename(self):
+        from services.pm_assistant import Action
+        self.edit_lookups()
+        self.remove_setup()
+        client = FakeChangeClient()
+        ask = self.brain("x", client, Action("edit_tasks", {"project": "Protecta", "tasks": ["Deploy"],
+                                                            "changes": {"status": "done"}}))[0].sent[0][1]
+        self.assertIn("Protecta has no task 'Deploy'. Its tasks: Development, Testing.", ask)
+        ask = self.brain("x", client, Action("edit_tasks", {"project": "Protecta", "tasks": ["all"],
+                                                            "changes": {"name": "QA", "active": False}}))[0].sent[0][1]
+        self.assertIn("A new name is for one task at a time", ask)
+        self.assertIn("Active yes \u2192 <b>no</b>", ask)
+        self.assertEqual(client.calls, [])
+
+    def test_ai_allocate_team_yes_and_undo(self):
+        from agents import chat_allocation_agent as ca
+        from services.pm_assistant import Action
+        self.remove_setup()                     # Protecta: Development (Mayur 61, Poonam 62), Testing (Poonam)
+        made = iter([set(), {501, 502}, set(), {503}])          # rows before / after each save
+        stack = mock.patch.object(ca.ChatAllocationAgent, "_allocation_ids", lambda s, g, d: next(made))
+        stack.start()
+        self.addCleanup(stack.stop)
+        client = FakeChangeClient()
+        action = Action("allocate_team", {"items": [
+            {"people": ["Mayur", "Poonam"], "project": "Protecta", "task": "Development", "hours": 4,
+             "start_date": "2026-11-27", "end_date": "2026-11-30"},
+            {"people": ["Mayur"], "project": "Protecta", "task": "Testing", "hours": 2, "start_date": "2026-11-27"}]})
+        ask = self.brain("plan mayur and poonam 4h dev fri and mon, mayur 2h testing", client, action)[0].sent[0][1]
+        self.assertIn("Allocate in TaskSprint (4 rows)?", ask)
+        self.assertIn("<b>Mayur Malode</b>: Protecta - Development, 4 h on Fri 27 Nov, Mon 30 Nov", ask)
+        self.assertIn("Mayur Malode is not on Protecta - Testing", ask)
+        self.assertIn("TaskSprint emails each person", ask)
+        self.assertEqual(client.calls, [])
+        done = self.say("yes", client).sent[0][1]
+        self.assertEqual(client.calls, [("allocate", 1, "2026-11-27", [(61, 11, 14400), (62, 11, 14400)]),
+                                        ("allocate", 1, "2026-11-30", [(61, 11, 14400), (62, 11, 14400)])])
+        self.assertIn("Allocated in TaskSprint: 4 rows", done)
+        client.calls.clear()
+        self.assertIn("3 allocation rows deleted", self.say("undo", client).sent[0][1])
+        self.assertEqual(client.calls, [("delete_allocation", 501), ("delete_allocation", 502),
+                                        ("delete_allocation", 503)])
+
+    def test_ai_allocate_team_limits(self):
+        from services.pm_assistant import Action
+        self.remove_setup()
+        client = FakeChangeClient()
+        plan = lambda **kw: Action("allocate_team", {"items": [{"people": ["Poonam"], "project": "Protecta",
+                                                                "task": "Testing", "hours": 4,
+                                                                "start_date": "2026-11-27", **kw}]})
+        self.assertIn("not possible", self.brain("x", client, plan(hours=14))[0].sent[0][1])
+        self.assertIn("has no working day", self.brain("x", client, plan(start_date="2026-11-28",
+                                                                         end_date="2026-11-29"))[0].sent[0][1])
+        self.assertIn("not one of your projects", self.brain("x", client, Action("allocate_team", {"items": [
+            {"people": ["Poonam"], "project": "Apollo", "task": "Dev", "hours": 2,
+             "start_date": "2026-11-27"}]}))[0].sent[0][1])
+        self.assertEqual(client.calls, [])
+
+    def pending_setup(self):
+        from datetime import date
+        from agents import chat_allocation_agent as ca
+        from database.repositories.timesheet_repo import TimesheetRepository
+        e = lambda i, uid, name, pid, pname, pm, day, h: {
+            "id": i, "date": date(2026, 11, day), "projectId": pid, "projectName": pname, "pmId": pm,
+            "taskName": "Testing", "userId": uid, "userName": name, "seconds": h * 3600, "description": "work",
+            "ticket": ""}
+        self.pending = [e(1, 62, "Poonam Shah", 1, "Protecta", 60, 20, 4), e(2, 62, "Poonam Shah", 1, "Protecta", 60, 26, 3),
+                        e(3, 60, "Sachin Ubale", 1, "Protecta", 60, 26, 8), e(4, 61, "Mayur Malode", 4, "Apollo", 74, 26, 8)]
+        for p in (mock.patch.object(TimesheetRepository, "get_pending_entries", lambda s, a, b: list(self.pending)),
+                  mock.patch.object(ca.settings, "chat_manager_ids", "")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_ai_approve_pending_then_undo_says_no(self):
+        from services.pm_assistant import Action
+        self.pending_setup()
+        client = FakeChangeClient()
+        ask = self.brain("approve all pending", client, Action("review_timesheets", {"decision": "approve"}))[0].sent[0][1]
+        self.assertIn("Approve 2 timesheet entries (7 h)?", ask)
+        self.assertIn("<b>Poonam Shah</b> on Protecta: 7 h in 2 entries, from 20 Nov", ask)
+        self.assertIn("Your own 1 entry are left out", ask)          # and Apollo (not his project) is not there
+        self.assertIn("cannot be undone", ask)
+        self.pending = self.pending[1:]                              # entry 1 approved in TaskSprint meanwhile
+        done = self.say("yes", client).sent[0][1]
+        self.assertEqual(client.calls, [("review", [2], True, "", 0)])
+        self.assertIn("Approved 1 timesheet entry", done)
+        self.assertIn("1 were no longer waiting", done)
+        client.calls.clear()
+        self.assertIn("cannot be undone from the chat", self.say("undo", client).sent[0][1])
+        self.assertIn("no change of yours", self.say("undo", client).sent[0][1])
+        self.assertEqual(client.calls, [])
+
+    def test_ai_reject_needs_a_reason_and_filters(self):
+        from services.pm_assistant import Action
+        self.pending_setup()
+        client = FakeChangeClient()
+        ask = self.brain("reject poonam", client, Action("review_timesheets", {"decision": "reject",
+                                                                             "people": ["Poonam"]}))[0].sent[0][1]
+        self.assertIn("What reason should the people see", ask)
+        ask = self.brain("x", client, Action("review_timesheets", {
+            "decision": "reject", "people": ["Poonam"], "older_than_days": 3, "reason": "wrong task"}))[0].sent[0][1]
+        self.assertIn("Reject 1 timesheet entry (4 h)?", ask)
+        self.assertIn("wrong task", ask)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("review", [1], False, "wrong task", 1)])
+
     def test_command_lines(self):
         self.assertEqual(pc.command_lines("add", [{"people": ["Sakshi", "Shubham"], "project": "Plaid", "task": ""},
                                                   {"people": ["Ravi"], "project": "Protecta", "task": "Testing"}]),
@@ -682,6 +831,9 @@ class ChatFlowTests(unittest.TestCase):
         self.assertEqual(pc.fixed_reply_intent("done").intent, "done")
         self.assertIsNone(pc.fixed_reply_intent("please add Sakshi to Plaid"))
         self.assertIsNone(pc.fixed_reply_intent("who is on Plaid"))
+        self.assertIsNone(pc.fixed_reply_intent("approve all pending"))
+        self.assertIsNone(pc.fixed_reply_intent("approve Mayur's hours"))
+        self.assertEqual(pc.fixed_reply_intent("approve").intent, "approve")
 
     def test_remove_everyone_from_several_projects_in_one_line(self):
         from agents import chat_allocation_agent as ca

@@ -25,6 +25,9 @@ class LookupRepository:
     def priorities(self) -> List[Dict]:
         return self._rows("SELECT id, name FROM Priority WHERE workspaceId = 3 AND active = 1 ORDER BY id")
 
+    def task_types(self) -> List[Dict]:
+        return self._rows("SELECT id, name FROM TaskType WHERE workspaceId = 3 AND active = 1 ORDER BY id")
+
     def roles(self) -> List[Dict]:
         return self._rows("SELECT id, name, isAdmin FROM Role WHERE workspaceId = 3 AND active = 1 ORDER BY id")
 

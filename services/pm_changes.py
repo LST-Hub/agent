@@ -385,6 +385,11 @@ def fixed_reply_intent(text: str):
     key = normalize(text)
     if key in pmc.DONE_WORDS:
         return Intent("done")
+    words = set(key.split())
+    if key.startswith("approve") and key not in APPROVE_KEYS:
+        return None                      # "approve all pending", "approve Mayur's hours": timesheets, for the AI
+    if words & {"timesheet", "timesheets", "hours", "pending", "entries", "entry", "week", "today", "yesterday"}:
+        return None
     if add_intent(text) is None:
         names = approve_intent(text)
         if names is not None:

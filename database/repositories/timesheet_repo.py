@@ -185,6 +185,23 @@ class TimesheetRepository(BaseRepository[Timesheet]):
         result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
         return [dict(row._mapping) for row in result]
 
+    def get_pending_entries(self, start_date: date, end_date: date) -> List[dict]:
+        """Single entries waiting for approval (status Pending, not rejected) with project, PM, task and owner."""
+        query = text("""
+            SELECT t.id, t.date, t.projectId, COALESCE(p.name, 'Idle') AS projectName, p.pmId,
+                   COALESCE(k.name, '') AS taskName, t.createdById AS userId, u.name AS userName,
+                   t.duration AS seconds, COALESCE(t.description, '') AS description, COALESCE(t.ticket, '') AS ticket
+            FROM Timesheet t
+            INNER JOIN User u ON u.id = t.createdById AND u.workspaceId = 3
+            LEFT JOIN Project p ON p.id = t.projectId AND p.workspaceId = 3
+            LEFT JOIN Task k ON k.id = t.taskId AND k.workspaceId = 3
+            WHERE t.workspaceId = 3 AND t.rejected = 0 AND t.status = 'Pending'
+            AND t.date >= :start_date AND t.date <= :end_date
+            ORDER BY t.date, t.id
+        """)
+        result = self.session.execute(query, {"start_date": start_date, "end_date": end_date}).fetchall()
+        return [dict(row._mapping) for row in result]
+
     def get_user_day_task_ids(self, user_id: int, day: date) -> List[int]:
         """Tasks one person already has in their timesheet on a day (rejected entries left out)."""
         query = text("""

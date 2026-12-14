@@ -44,6 +44,20 @@ SYNONYMS = {
     "internalsalesforce": "Internal SF Product", "internalsf": "Internal SF Product",
     "critical": "Urgent", "asap": "Urgent",
 }
+# a task's fields (edit_tasks); the people on a task are add_people / remove_people
+TASK_FIELDS = {
+    "name": ("taskName", "Name"),
+    "status": ("statusId", "Status"),
+    "priority": ("priorityId", "Priority"),
+    "task_type": ("taskTypeId", "Task type"),
+    "start_date": ("startDate", "Start date"),
+    "estimated_end_date": ("estimatedEndDate", "Estimated end date"),
+    "actual_end_date": ("actualEndDate", "Actual end date"),
+    "estimate_hours": ("estimatedTime", "Estimated time"),
+    "billable": ("billable", "Billable"),
+    "active": ("active", "Active"),
+    "description": ("description", "Description"),
+}
 CLEAR = {"", "none", "null", "clear", "remove", "no date", "empty", "-"}
 HIDDEN_STATUSES = {"completed"}           # TaskSprint's timesheet form leaves these projects out
 
@@ -97,15 +111,17 @@ def _bool(value) -> Optional[bool]:
 
 
 def resolve(changes: Dict, body: Dict, statuses: List[Dict], priorities: List[Dict], types: List[Dict],
-            users: List, resolve_person) -> Tuple[Dict, List[Tuple[str, str, str]], List[str]]:
-    """(new values by body key, [(label, old, new)], notes). body: the project's current PUT body."""
+            users: List, resolve_person, fields: Dict = None) -> Tuple[Dict, List[Tuple[str, str, str]], List[str]]:
+    """(new values by body key, [(label, old, new)], notes). body: the project's (or, with fields=TASK_FIELDS,
+    the task's) current PUT body; types: project types (task types for a task)."""
+    fields = fields or FIELDS
     name_of = lambda options, i: next((o["name"] for o in options if o["id"] == i), "none" if i is None else str(i))
     user_name = lambda i: next((u.name for u in users if u.id == i), "none" if i is None else f"user {i}")
     new, lines, notes = {}, [], []
     for field, raw in (changes or {}).items():
-        if field not in FIELDS or raw is None:
+        if field not in fields or raw is None:
             continue
-        key, label = FIELDS[field]
+        key, label = fields[field]
         old = body.get(key)
         value, old_text, new_text = None, "", ""
         if field == "name":
@@ -113,14 +129,14 @@ def resolve(changes: Dict, body: Dict, statuses: List[Dict], priorities: List[Di
             if not value:
                 continue
             old_text, new_text = old or "none", value
-        elif field in ("status", "priority", "project_type"):
-            options = {"status": statuses, "priority": priorities, "project_type": types}[field]
+        elif field in ("status", "priority", "project_type", "task_type"):
+            options = {"status": statuses, "priority": priorities, "project_type": types, "task_type": types}[field]
             hit = match_name(raw, options)
             if hit is None:
                 notes.append(f"{label} '{raw}' is not one of: {', '.join(o['name'] for o in options)}.")
                 continue
             value, old_text, new_text = hit["id"], name_of(options, old), hit["name"]
-            if field == "status" and hit["name"].lower() in HIDDEN_STATUSES:
+            if field == "status" and hit["name"].lower() in HIDDEN_STATUSES and fields is FIELDS:
                 notes.append(f"A {hit['name']} project is not shown in the TaskSprint timesheet, so nobody can "
                              "log time on it.")
         elif field == "pm":
@@ -151,7 +167,7 @@ def resolve(changes: Dict, body: Dict, statuses: List[Dict], priorities: List[Di
                 notes.append(f"{label}: {hours:g} h is not possible.")
                 continue
             value, old_text, new_text = int(round(hours * 3600)), _hours(old), f"{hours:g} h"
-        elif field in ("billable", "ticket", "supervisor_can_approve"):
+        elif field in ("billable", "ticket", "supervisor_can_approve", "active"):
             value = _bool(raw)
             if value is None:
                 notes.append(f"{label}: say yes or no.")

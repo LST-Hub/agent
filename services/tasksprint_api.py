@@ -126,6 +126,23 @@ class TaskSprintClient:
         audit.record("tasksprint_allocation", target=f"project {project_id}, employee(s) {employees}",
                      params=body, result="saved")
 
+    def delete_allocation(self, allocation_id: int) -> None:
+        """Delete one allocation row (TaskSprint's DELETE /resource-allocation/<id>; undo of the agent's own rows).
+        Timesheets / today's tasks linked to it stay, unlinked."""
+        self._write("DELETE", f"/resource-allocation/{int(allocation_id)}", f"allocation {allocation_id}", {},
+                    "delete allocation")
+
+    def review_timesheets(self, ids: List[int], approve: bool, note: str = "", email_rows: List[Dict] = ()) -> None:
+        """Approve or reject Pending timesheet entries (TaskSprint's PATCH /approvals/timesheet, the Approvals page).
+        TaskSprint records the agent account as approver. Its reject email goes to the owners of email_rows
+        ({submitedById, projectName, taskName, duration, date, ticket, description}); on approve none is sent
+        (that call mails whatever rows it is given, so none are given)."""
+        body = {"id": [int(i) for i in ids], "approved": bool(approve), "rejected": not approve,
+                "rejectionNote": None if approve else (note or ""),
+                "multipleTimesheetsData": [] if approve else list(email_rows)}
+        self._write("PATCH", "/approvals/timesheet", f"{len(ids)} timesheet entr{'y' if len(ids) == 1 else 'ies'}",
+                    body, "approve timesheets" if approve else "reject timesheets")
+
     # ------------------------------------------------------------ project / task changes (PM approved)
     #
     # TaskSprint's PUT for a task or project replaces the whole record, so the current values are read first
@@ -172,15 +189,37 @@ class TaskSprintClient:
         users = [{"id": int(u["id"]), "value": int(u["id"]), "label": u.get("name") or ""} for u in current
                  if u.get("id") is not None and int(u["id"]) not in gone] + [{"id": u, "value": u, "label": ""}
                                                                             for u in new]
-        body = {"taskName": t.get("name"), "description": t.get("description"),
-                "priorityId": t.get("priorityId"), "taskTypeId": t.get("taskTypeId"), "statusId": t.get("statusId"),
-                "startDate": t.get("startDate"), "estimatedEndDate": t.get("estimatedEndDate"),
-                "actualEndDate": t.get("actualEndDate"), "estimatedTime": t.get("estimatedTime") or 0,
-                "assignedUsers": users, "billable": t.get("billable"), "active": t.get("active")}
+        body = self.task_body(t)
+        body["assignedUsers"] = users
         what = (f"add user(s) {new} to task" if new else "") + (" and " if new and gone else "") + \
             (f"remove user(s) {sorted(gone)} from task" if gone else "")
         self._write("PUT", f"/task/{int(task_id)}", f"task {task_id}", body, what)
         return True
+
+    @staticmethod
+    def task_body(t: Dict) -> Dict:
+        """TaskSprint's PUT /task/<id> body with everything the task has now (the PUT replaces all fields)."""
+        ref = lambda key: t.get(key + "Id") if t.get(key + "Id") is not None else (t.get(key) or {}).get("id") \
+            if isinstance(t.get(key), dict) else None
+        users = [(tu.get("user") or {}) for tu in t.get("taskUsers") or []]
+        return {"taskName": t.get("name"), "description": t.get("description"),
+                "priorityId": ref("priority"), "taskTypeId": ref("taskType"), "statusId": ref("status"),
+                "startDate": t.get("startDate"), "estimatedEndDate": t.get("estimatedEndDate"),
+                "actualEndDate": t.get("actualEndDate"), "estimatedTime": t.get("estimatedTime") or 0,
+                "assignedUsers": [{"id": int(u["id"]), "value": int(u["id"]), "label": u.get("name") or ""}
+                                  for u in users if u.get("id") is not None],
+                "billable": t.get("billable"), "active": t.get("active")}
+
+    def update_task(self, task_id: int, changes: Dict) -> Dict:
+        """Change some of a task's fields (PUT body keys: taskName, statusId, priorityId, taskTypeId, startDate,
+        estimatedEndDate, actualEndDate, estimatedTime, billable, active, description); the rest and its people
+        stay. Returns the old values of those keys."""
+        t = self.get_task(task_id)
+        body = self.task_body(t)
+        old = {k: body.get(k) for k in changes}
+        body.update(changes)
+        self._write("PUT", f"/task/{int(task_id)}", f"task {task_id}", body, "edit task: " + ", ".join(sorted(changes)))
+        return old
 
     def add_project_users(self, project_id: int, user_ids: List[int]) -> bool:
         """Make people members of an existing project. False when they are all members already."""

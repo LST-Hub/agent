@@ -920,6 +920,57 @@ ACTION_TOOLS = [
                 "supervisor_can_approve": {"type": "boolean"}}}},
             "required": ["project", "changes"]}}},
     {"type": "function", "function": {
+        "name": "edit_tasks",
+        "description": "Change fields of tasks in ONE project: status (Open, Not Started, In progress, Completed, "
+                       "On hold = Halted, Closed, Cancelled), priority, task type, name, dates, estimated hours, "
+                       "billable, active (false = make the task inactive), description ('mark Testing in Protecta as "
+                       "completed', 'Development estimate 40h', 'close all tasks in Plaid', 'rename Testings to "
+                       "Testing'). The same changes for every task named. People on a task are add_people / "
+                       "remove_people.",
+        "parameters": {"type": "object", "properties": {
+            "project": {"type": "string", "description": "the project as written"},
+            "tasks": {**_NAMES, "description": "task names as written, or ['all'] for every active task"},
+            "changes": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "the new name (one task only)"},
+                "status": {"type": "string"}, "priority": {"type": "string"}, "task_type": {"type": "string"},
+                "start_date": {"type": "string", "description": "YYYY-MM-DD, or 'none' to clear"},
+                "estimated_end_date": {"type": "string", "description": "YYYY-MM-DD, or 'none' to clear"},
+                "actual_end_date": {"type": "string", "description": "YYYY-MM-DD, or 'none' to clear"},
+                "estimate_hours": {"type": "number"}, "billable": {"type": "boolean"},
+                "active": {"type": "boolean"}, "description": {"type": "string"}}}},
+            "required": ["project", "tasks", "changes"]}}},
+    {"type": "function", "function": {
+        "name": "allocate_team",
+        "description": "Plan (allocate) work in TaskSprint for OTHER people: hours per day on a project's task for "
+                       "a day or a range of days ('allocate Mayur 4h on Protecta - Testing tomorrow', 'plan Sakshi "
+                       "8h a day on Plaid Development next week', 'Poonam 2h testing and 6h development on "
+                       "Protecta today'). One item per person + task. The asker's OWN plan is my_plan.",
+        "parameters": {"type": "object", "properties": {"items": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "people": {**_NAMES, "description": "names as written"},
+                "project": {"type": "string"}, "task": {"type": "string"},
+                "hours": {"type": "number", "description": "hours per day"},
+                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "end_date": {"type": "string", "description": "YYYY-MM-DD; the same as start_date for one day"}},
+            "required": ["people", "project", "task", "hours", "start_date"]}}},
+            "required": ["items"]}}},
+    {"type": "function", "function": {
+        "name": "review_timesheets",
+        "description": "Approve or reject timesheet entries waiting for approval (Pending) on the asker's projects "
+                       "('approve Mayur's hours on Protecta last week', 'approve everything pending older than 3 "
+                       "days', 'approve all', 'reject Poonam's entries on Monday: wrong task'). A rejection needs "
+                       "the reason the person will see: without one, ask for it in plain text instead. Filters are "
+                       "optional (empty = all pending in the last 90 days).",
+        "parameters": {"type": "object", "properties": {
+            "decision": {"type": "string", "enum": ["approve", "reject"]},
+            "people": {**_NAMES, "description": "names as written; empty = everyone"},
+            "projects": {**_NAMES, "description": "project names as written; empty = all of the asker's"},
+            "start_date": {"type": "string", "description": "YYYY-MM-DD of the entries; empty = 90 days ago"},
+            "end_date": {"type": "string", "description": "YYYY-MM-DD; empty = today"},
+            "older_than_days": {"type": "integer", "description": "only entries waiting longer than this"},
+            "reason": {"type": "string", "description": "for reject: what the person reads"}},
+            "required": ["decision"]}}},
+    {"type": "function", "function": {
         "name": "new_project",
         "description": "Create a new project in TaskSprint (opens a form).",
         "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "if given"}}}}},
@@ -992,7 +1043,7 @@ ACTIONS_PROMPT = """
 
 ACTIONS
 Besides questions, the asker may want the agent to DO something. Then call exactly one action tool (add_people,
-remove_people, change_projects, edit_project, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
+remove_people, change_projects, edit_project, edit_tasks, allocate_team, review_timesheets, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
 my_tasks_list, add_me, fill_my_timesheet, management_report, undo_last_change) and nothing else: no lookup first, no
 text. The agent then checks the request, shows what will change and asks for a yes, so never say a change is done.
 Read the meaning, not the exact words: greetings, "please", typos, Hinglish / Marathi, "in TaskSprint" do not matter.
@@ -1002,7 +1053,7 @@ action word (add, remove, take off, assign, put, deactivate, close, create, remi
 without one ("all the inactive users from all the projects", "inactive members on X", "full list") is a question. When a message
 could be an action or a question, or the action is missing who / which project, ask ONE short question in plain text
 instead of guessing (e.g. "Do you want me to add Sakshi and Shubham to NetSuite - Plaid Integration?"). Greetings,
-thanks and "what can you do" get a short plain answer that names what you can do. Dates in edit_project are
+thanks and "what can you do" get a short plain answer that names what you can do. Dates in edit_project / edit_tasks / allocate_team are
 YYYY-MM-DD from TODAY ("31 Jan" = the next 31 January, "end of next month" = its last day)."""
 
 
