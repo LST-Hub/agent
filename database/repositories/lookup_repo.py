@@ -16,6 +16,9 @@ class LookupRepository:
     def active_clients(self) -> List[Dict]:
         return self._rows("SELECT id, name FROM Client WHERE workspaceId = 3 AND active = 1 ORDER BY name")
 
+    def all_clients(self) -> List[Dict]:
+        return self._rows("SELECT id, name, active FROM Client WHERE workspaceId = 3 ORDER BY name")
+
     def project_types(self) -> List[Dict]:
         return self._rows("SELECT id, name FROM ProjectType WHERE workspaceId = 3 AND active = 1 ORDER BY id")
 

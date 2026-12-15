@@ -998,6 +998,25 @@ ACTION_TOOLS = [
             "last_day": {"type": "string", "description": "YYYY-MM-DD if written; empty = today"}},
             "required": ["person"]}}},
     {"type": "function", "function": {
+        "name": "new_client",
+        "description": "Create a new CLIENT in TaskSprint (management): 'add client Acme Corp', 'new client Bray & "
+                       "Scraff, based in the US'. Not a project (new_project) or a person (new_user).",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"}, "country": {"type": "string"}, "address": {"type": "string"},
+            "notes": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "team_move",
+        "description": "Copy or move a whole team (or named people) from one project to another: 'copy Protecta's "
+                       "team to Protecta Phase 2' (copy: they stay on the first), 'move everyone from Plaid to "
+                       "Flatirons' (move: added to the second, taken off the first and its tasks), 'move Mayur and "
+                       "Poonam from Apollo to Protecta - Testing'. people empty = everyone but the PM.",
+        "parameters": {"type": "object", "properties": {
+            "mode": {"type": "string", "enum": ["copy", "move"]},
+            "from_project": {"type": "string"}, "to_project": {"type": "string"},
+            "to_task": {"type": "string", "description": "a task of the second project to put them on, if named"},
+            "people": {**_NAMES, "description": "names as written; empty = everyone"}},
+            "required": ["mode", "from_project", "to_project"]}}},
+    {"type": "function", "function": {
         "name": "new_project",
         "description": "Create a new project in TaskSprint (opens a form).",
         "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "if given"}}}}},
@@ -1070,14 +1089,15 @@ ACTIONS_PROMPT = """
 
 ACTIONS
 Besides questions, the asker may want the agent to DO something. Then call exactly one action tool (add_people,
-remove_people, change_projects, edit_project, edit_tasks, allocate_team, review_timesheets, edit_user, offboard_user, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
+remove_people, change_projects, edit_project, edit_tasks, allocate_team, review_timesheets, edit_user, offboard_user, new_client, team_move, new_project, new_user, remind_people, approve_request, pm_done, my_plan,
 my_tasks_list, add_me, fill_my_timesheet, management_report, undo_last_change) and nothing else: no lookup first, no
 text. The agent then checks the request, shows what will change and asks for a yes, so never say a change is done.
 Read the meaning, not the exact words: greetings, "please", typos, Hinglish / Marathi, "in TaskSprint" do not matter.
 Several lines with the same action are one call with several items.
 Do exactly what the asker says: "remove her from all my projects" is remove_people, even when the person has left
 (offboard_user is for management making the whole account inactive). A statement of how things should be is an
-action too: "Mayur should also be on Apollo" = add_people, "Rohan reports to Varad now" = edit_user. When the agent
+action too: "Mayur should also be on Apollo" = add_people, "Rohan reports to Varad now" = edit_user, "the whole X team should
+also work on Y" = team_move (copy; a project's team is never a person's name). When the agent
 earlier asked the asker to make a change, "I have assigned him", "added", "already did it" = pm_done. A question about data (hours, people, who is on
 which project, inactive users or projects, plans, timesheets) is never an action: use the lookups. An action needs an
 action word (add, remove, take off, assign, put, deactivate, close, create, remind, undo ...); a list or a phrase

@@ -388,7 +388,9 @@ def fixed_reply_intent(text: str):
     words = set(key.split())
     if key.startswith("approve") and key not in APPROVE_KEYS:
         return None                      # "approve all pending", "approve Mayur's hours": timesheets, for the AI
-    if words & {"timesheet", "timesheets", "hours", "pending", "entries", "entry", "week", "today", "yesterday"}:
+    if words & {"timesheet", "timesheets", "hours", "pending", "entries", "entry", "week", "today", "yesterday",
+                "client", "clients", "project", "projects", "task", "tasks", "user", "users", "employee", "account",
+                "new", "team", "everyone", "from"} or "@" in (text or ""):
         return None
     if add_intent(text) is None:
         names = approve_intent(text)

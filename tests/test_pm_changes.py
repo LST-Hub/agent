@@ -229,6 +229,13 @@ class FakeChangeClient:
         self._do("update_user", user_id, dict(changes))
         return {}
 
+    def create_client(self, name, email="", phone="", country="", address="", notes=""):
+        self._do("create_client", name, email, phone, country)
+        return {"id": 77}
+
+    def set_client_active(self, client_id, active):
+        return self._do("client_active", client_id, active)
+
     def get_task(self, task_id):
         return {"name": {11: "Development", 13: "Testing"}[task_id], "statusId": 3, "priorityId": None,
                 "taskTypeId": None, "estimatedTime": 0, "billable": False, "active": True,
@@ -599,7 +606,7 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("not switched on", self.say("add Ravi to Protecta", client).sent[0][1])
         self.assertEqual(client.calls, [])
 
-    def brain(self, text, client, answer):
+    def brain(self, text, client, answer, cards=False):
         """One message on the PM_AGENT=tools path; answer: what the AI returns (an Action, text, or an exception)."""
         from agents import chat_allocation_agent as ca
 
@@ -613,7 +620,19 @@ class ChatFlowTests(unittest.TestCase):
                 return answer
         self.count = getattr(self, "count", 0) + 1
         lookups = (CLIENTS, TYPES, STATUSES, PROJECTS, self.people)
+        class CardTeams(tca.FakeTeams):
+            supports_cards = True
+
+            def __init__(self, messages):
+                super().__init__(messages)
+                self.cards = []
+
+            def send_card(self, to, card, fallback):
+                from services.teams_sender import SendResult
+                self.cards.append((to, card, fallback))
+                return SendResult(True)
         with mock.patch.dict("os.environ", {"PM_AGENT": "tools"}), \
+                mock.patch.object(tca, "FakeTeams", CardTeams if cards else tca.FakeTeams), \
                 mock.patch.object(ca.ChatAllocationAgent, "_project_lookups", lambda s: lookups), \
                 mock.patch.object(ca.settings, "chat_change_pm_ids", self.change_ids), \
                 mock.patch("services.lookup_cache.caching", lambda s: s):
@@ -923,6 +942,69 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIn("Mayur Malode is still the PM of Protecta", ask)
         self.assertEqual(client.calls, [])
 
+    def test_ai_new_client_yes_and_undo(self):
+        from database.repositories.lookup_repo import LookupRepository
+        from services.pm_assistant import Action
+        self.user_setup()                                       # Sachin is management
+        stack = mock.patch.object(LookupRepository, "all_clients", lambda s: [
+            {"id": 1, "name": "Acme Labs", "active": 1}, {"id": 3, "name": "Protecta Inc", "active": 1}])
+        stack.start()
+        self.addCleanup(stack.stop)
+        client = FakeChangeClient()
+        ask = self.brain("add client Acme Corp, contact ceo@acme.com, India", client,
+                         Action("new_client", {"name": "Acme Corp", "country": "India"}))[0].sent[0][1]
+        self.assertIn("Create the client <b>Acme Corp</b> in TaskSprint?", ask)
+        self.assertIn("Email: ceo@acme.com", ask)                # taken from the message, not from the AI
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("create_client", "Acme Corp", "ceo@acme.com", "", "India")])
+        client.calls.clear()
+        self.say("undo", client)
+        self.assertEqual(client.calls, [("client_active", 77, False)])
+        same = self.brain("x", client, Action("new_client", {"name": "protecta inc"}))[0].sent[0][1]
+        self.assertIn("is already in TaskSprint", same)
+
+    def test_ai_team_move_then_undo(self):
+        from agents import chat_allocation_agent as ca
+        from services.pm_assistant import Action
+        self.user_setup()
+        people = {1: ({60, 61, 62}, [{"id": 11, "name": "Development", "active": True, "user_ids": [61, 62]}]),
+                  2: ({72, 62}, [{"id": 21, "name": "Support", "active": True, "user_ids": [72]}])}
+        stack = mock.patch.object(ca.ChatAllocationAgent, "_project_people", lambda s, pid: people[pid])
+        stack.start()
+        self.addCleanup(stack.stop)
+        client = FakeChangeClient()
+        ask = self.brain("move everyone from protecta to minimalist support", client,
+                         Action("team_move", {"mode": "move", "from_project": "Protecta",
+                                              "to_project": "Minimalist", "to_task": "support"}))[0].sent[0][1]
+        self.assertIn("Move the team from <b>Protecta</b> to <b>Minimalist</b>", ask)
+        self.assertIn("Put 2 people on <b>Minimalist</b> - <b>Support</b>: Mayur Malode, Poonam Shah", ask)
+        self.assertIn("Take them off <b>Protecta</b> and its tasks", ask)
+        self.say("yes", client)
+        self.assertEqual(client.calls, [("project", 2, [61]), ("task", 21, [61, 62]),
+                                        ("remove_task", 11, [61, 62]), ("remove_project", 1, [61, 62])])
+        client.calls.clear()
+        self.say("undo", client)
+        self.assertEqual(client.calls, [("project", 1, [61, 62]), ("task", 11, [61, 62]),
+                                        ("remove_task", 21, [61, 62]), ("remove_project", 2, [61])])
+
+    def test_change_card_yes_button(self):
+        from services import teams_cards as tc
+        from services.pm_assistant import Action
+        self.remove_setup()
+        client = FakeChangeClient()
+        action = Action("add_people", {"items": [{"people": ["Ravi Patil"], "project": "Protecta", "task": ""}]})
+        teams = self.brain("ravi should be on protecta", client, action, cards=True)[0]
+        to, card, fallback = teams.cards[0]
+        self.assertEqual(teams.sent, [])                                     # the card takes the place of the text
+        self.assertIn("Add **Ravi Patil** to project **Protecta** in TaskSprint?", card["body"][0]["text"])
+        yes = card["actions"][0]["data"]
+        self.assertEqual(yes["action"], "change_yes")
+        self.brain(tc.value_text(yes), client, RuntimeError("buttons need no AI"), cards=True)
+        self.assertEqual(client.calls, [("project", 1, [63])])
+        again = self.brain(tc.value_text(yes), client, RuntimeError("no AI"), cards=True)[0]
+        self.assertIn("no longer waiting", again.sent[0][1])                # pressed twice: nothing more
+        self.assertEqual(client.calls, [("project", 1, [63])])
+
     def test_command_lines(self):
         self.assertEqual(pc.command_lines("add", [{"people": ["Sakshi", "Shubham"], "project": "Plaid", "task": ""},
                                                   {"people": ["Ravi"], "project": "Protecta", "task": "Testing"}]),
@@ -937,6 +1019,8 @@ class ChatFlowTests(unittest.TestCase):
         self.assertIsNone(pc.fixed_reply_intent("please add Sakshi to Plaid"))
         self.assertIsNone(pc.fixed_reply_intent("who is on Plaid"))
         self.assertIsNone(pc.fixed_reply_intent("approve all pending"))
+        self.assertIsNone(pc.fixed_reply_intent("add client Acme Corp"))
+        self.assertIsNone(pc.fixed_reply_intent("add new user Rohan"))
         self.assertIsNone(pc.fixed_reply_intent("approve Mayur's hours"))
         self.assertEqual(pc.fixed_reply_intent("approve").intent, "approve")
 

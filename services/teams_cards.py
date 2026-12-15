@@ -81,7 +81,8 @@ def describe(value: Dict) -> str:
             "project_submit": "(sent the new project form)", "project_create": "(pressed Create project)", "project_edit": "(pressed Change on the new project)",
             "project_cancel": "(cancelled the new project)",
             "user_submit": "(sent the new user form)", "user_create": "(pressed Create user)",
-            "user_edit": "(pressed Change on the new user)", "user_cancel": "(cancelled the new user)"}.get((value or {}).get("action"), "(pressed a card button)")
+            "user_edit": "(pressed Change on the new user)", "user_cancel": "(cancelled the new user)",
+            "change_yes": "(pressed Yes, do it on a change)", "change_no": "(pressed No on a change)"}.get((value or {}).get("action"), "(pressed a card button)")
 
 
 # ------------------------------------------------------------------ the day plan waiting for yes
@@ -95,6 +96,37 @@ def plan_card(day: date, rows: Sequence) -> Dict:
             text(f"Total {total / 3600:g} h. Save it in TaskSprint?", isSubtle=True)]
     return card(body, [submit("Save", {"action": "plan_yes"}, "positive", inputs=False),
                        submit("Cancel", {"action": "plan_no"}, "destructive", inputs=False)])
+
+
+# ------------------------------------------------------------------ any TaskSprint change waiting for yes
+
+def _card_markup(fragment: str) -> str:
+    """An HTML fragment as card text: <b> -> **bold**, tags gone, entities read."""
+    import html as _html
+    import re as _re
+    t = _re.sub(r"</?b>|</?strong>", "**", fragment or "", flags=_re.I)
+    t = _re.sub(r"<br\s*/?>", "\n", t, flags=_re.I)
+    t = _re.sub(r"<[^>]+>", "", t)
+    return _html.unescape(t).replace("****", "").strip()
+
+
+def change_card(summary_html: str, change_id: int) -> Dict:
+    """The agent's summary of a change (add / remove / edit / allocate / approve / offboard ...) with Yes / No:
+    the same as replying yes or no."""
+    import re as _re
+    body = []
+    for kind, inner in _re.findall(r"<(p|li)>(.*?)</\1>", summary_html or "", flags=_re.S | _re.I):
+        line = _card_markup(inner)
+        line = _re.sub(r"Reply \*\*yes\*\*[^.]*\.\s*", "", line).strip()   # the buttons say it
+        if not line:
+            continue
+        body.append(text(("\u2022 " if kind.lower() == "li" else "") + line,
+                         **({"spacing": "None"} if kind.lower() == "li" else {})))
+    if body:
+        body[0]["weight"] = "Bolder"
+    return card(body or [text("Make this change in TaskSprint?")],
+                [submit("Yes, do it", {"action": "change_yes", "change": change_id}, "positive", inputs=False),
+                 submit("No", {"action": "change_no", "change": change_id}, "destructive", inputs=False)])
 
 
 # ------------------------------------------------------------------ the day's timesheet form

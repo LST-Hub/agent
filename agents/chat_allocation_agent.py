@@ -429,6 +429,8 @@ class ChatAllocationAgent:
                     buffer.append(m)
                     continue
                 flush()
+                waiting = self._pending_change(store, user.id) if self._cards_ok else None
+                waiting_id = waiting.id if waiting is not None else None
                 if what == "html":
                     parts.append(value)
                 elif what == "timesheet":
@@ -456,8 +458,9 @@ class ChatAllocationAgent:
                     parts.append(self._pm_allocate(store, user, m, ctx, value))
                 elif what == "review":
                     parts.append(self._pm_review(store, user, m, ctx, value))
-                elif what in ("edit_user", "offboard"):
-                    handler = self._pm_edit_user if what == "edit_user" else self._pm_offboard
+                elif what in ("edit_user", "offboard", "new_client", "team_move"):
+                    handler = {"edit_user": self._pm_edit_user, "offboard": self._pm_offboard,
+                               "new_client": self._pm_new_client, "team_move": self._pm_team_move}[what]
                     parts.append(handler(store, user, m, ctx, value))
                 elif what == "undo":
                     if user.id in set(settings.get_chat_change_pm_ids()):
@@ -470,6 +473,10 @@ class ChatAllocationAgent:
                     parts.append(self._pm_command(store, teams, email, user, m, value, ctx))
                 else:
                     parts.append(self._other_message(store, teams, user, m, ctx, value, before(m)))
+                if self._cards_ok and parts and what != "html":
+                    fresh = self._pending_change(store, user.id)    # a change this message asked for: Yes / No card
+                    if fresh is not None and fresh.id != waiting_id:
+                        self._card(parts[-1], teams_cards.change_card(parts[-1], fresh.id))
                 continue
             intent = (Intent("my_tasks") if kind == "my_tasks"
                       else self._intent(m, before(m), ctx))
@@ -554,6 +561,17 @@ class ChatAllocationAgent:
         """A pressed card button or submitted card form."""
         from database.agent_store import _utcnow
         action = value.get("action")
+        if action in ("change_yes", "change_no"):      # Yes / No on a change summary
+            change = self._pending_change(store, user.id)
+            try:
+                wanted = int(value.get("change"))
+            except (TypeError, ValueError):
+                wanted = None
+            if change is None or change.id != wanted:
+                part = "<p>That change is no longer waiting (already done, cancelled or replaced by a newer one).</p>"
+                self._mark(store, [message], user.id, "change_card_old", part)
+                return part
+            return self._confirm_change(store, user, message, change, "yes" if action == "change_yes" else "no")
         if action in ("pm_add", "pm_done"):            # a PM request card
             try:
                 rid = int(value.get("request"))
@@ -958,6 +976,15 @@ class ChatAllocationAgent:
             return "edit_user", a
         if name == "offboard_user":
             return "offboard", a
+        if name == "new_client":
+            a = dict(a)
+            found = re.search(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", m.text or "")
+            phone = re.search(r"\+?\d[\d\s()-]{7,}\d", m.text or "")
+            a["email"] = found.group(0) if found else ""   # from the message itself: the AI never sees them
+            a["phone"] = phone.group(0).strip() if phone else ""
+            return "new_client", a
+        if name == "team_move":
+            return "team_move", a
         if name == "management_report":
             msg = copy.copy(m)
             msg.text = " ".join(x for x in ("management report", str(a.get("week") or ""),
@@ -1667,6 +1694,179 @@ class ChatAllocationAgent:
             part += "<p>\u2705 Done in TaskSprint:</p><ul>" + "".join(f"<li>{e(x)}</li>" for x in ok) + "</ul>"
             part += UNDO_HINT
             logger.info(f"{user.name}: {change.kind} {data.get('name')} in TaskSprint.")
+        if failed:
+            part += "<p>TaskSprint did not make these:</p><ul>" + "".join(f"<li>{e(x)}</li>" for x in failed) + "</ul>"
+        self._mark(store, [message], user.id, "change_yes", part)
+        return part
+
+    def _pm_new_client(self, store, user, m, ctx, args: Dict) -> str:
+        part = self._new_client_part(store, user, ctx, args)
+        self._mark(store, [m], user.id, "new_client", part)
+        return part
+
+    def _new_client_part(self, store, user, ctx, args: Dict) -> str:
+        from database.agent_store import ChatPendingChange
+        from database.repositories.lookup_repo import LookupRepository
+        if not ctx.get("manager"):
+            return "<p>Adding clients from the chat is for management only; please ask them or add it in TaskSprint.</p>"
+        name = re.sub(r"\s+", " ", str(args.get("name") or "")).strip(" \"'.")
+        if not name:
+            return "<p>What is the client's name?</p>"
+        if len(name) > 100:
+            return "<p>That name is too long for TaskSprint (at most 100 characters).</p>"
+        session = next(get_db_session())
+        try:
+            clients = LookupRepository(session).all_clients()
+        finally:
+            session.close()
+        same = next((c for c in clients if normalize(c["name"]) == normalize(name)), None)
+        if same is not None:
+            state = "" if same.get("active") else " (inactive)"
+            return f"<p>The client <b>{pmc._esc(same['name'])}</b>{state} is already in TaskSprint.</p>"
+        close = [c["name"] for c in clients if normalize(name) in normalize(c["name"])
+                 or normalize(c["name"]) in normalize(name)][:3]
+        details = {k: str(args.get(k) or "").strip()[:500] for k in ("email", "phone", "country", "address", "notes")}
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="new_client", status="pending",
+                                        data=json.dumps({"name": name, **details})))
+            store.commit()
+        e = pmc._esc
+        facts = "".join(f"<li>{e(k.capitalize())}: {e(v)}</li>" for k, v in details.items() if v)
+        similar = (f"<p>Similar clients already there: {e(', '.join(close))}.</p>" if close else "")
+        return (f"<p>Create the client <b>{e(name)}</b> in TaskSprint?</p>" + (f"<ul>{facts}</ul>" if facts else "")
+                + similar + "<p>Reply <b>yes</b> to create it, or <b>no</b>. (<b>undo</b> makes it inactive "
+                "again.)</p>")
+
+    def _pm_team_move(self, store, user, m, ctx, args: Dict) -> str:
+        part = self._team_move_part(store, user, ctx, args)
+        self._mark(store, [m], user.id, "team_move", part)
+        return part
+
+    def _team_move_part(self, store, user, ctx, args: Dict) -> str:
+        from database.agent_store import ChatPendingChange
+        from mcp_server import tools
+        move = (args.get("mode") or "copy") == "move"
+        src, sname, refused = self._change_target(user, ctx, str(args.get("from_project") or ""))
+        if refused:
+            return refused
+        dst, dname, refused = self._change_target(user, ctx, str(args.get("to_project") or ""))
+        if refused:
+            return refused
+        if src == dst:
+            return "<p>That is the same project twice.</p>"
+        target = ctx["all_projects"][dst]
+        if not target.get("active") or (target.get("statusName") or "").strip().lower() in CLOSED_STATUSES:
+            return (f"<p>{pmc._esc(dname)} is not open (inactive or {pmc._esc(target.get('statusName') or 'closed')}); "
+                    "make it active / In Progress first.</p>")
+        src_members, src_tasks = self._project_people(src)
+        dst_members, dst_tasks = self._project_people(dst)
+        session = next(get_db_session())
+        try:
+            active = UserRepository(session).get_active_users()
+        finally:
+            session.close()
+        source_pm = ctx["all_projects"][src].get("pmId")
+        pool = [u for u in active if u.id in src_members and u.id not in (source_pm, AGENT_ACCOUNT_ID)]
+        notes = []
+        if args.get("people"):
+            chosen = []
+            for n in args.get("people") or []:
+                try:
+                    p = tools.resolve_person(str(n), pool)
+                except ValueError:
+                    notes.append(f"{n} is not a member of {sname} (or is its PM).")
+                    continue
+                if p not in chosen:
+                    chosen.append(p)
+        else:
+            chosen = pool
+        if not chosen:
+            return "".join(f"<p>{pmc._esc(n)}</p>" for n in notes) or f"<p>Nobody but the PM is on {pmc._esc(sname)}.</p>"
+        task = None
+        if args.get("to_task"):
+            hit = NameMatcher({t["id"]: t["name"] for t in dst_tasks if t.get("active")}).match(str(args["to_task"]))
+            task = next((t for t in dst_tasks if t["id"] == hit.id), None)
+            if task is None:
+                return (f"<p>{pmc._esc(dname)} has no active task '{pmc._esc(args['to_task'])}'. Its tasks: "
+                        f"{pmc._esc(', '.join(t['name'] for t in dst_tasks if t.get('active')) or 'none')}.</p>")
+        already = [p.name for p in chosen if p.id in dst_members and (task is None or p.id in task["user_ids"])]
+        add = {"project_id": dst, "project": dname, "people": [[p.id, p.name] for p in chosen],
+               "add_project": [p.id for p in chosen if p.id not in dst_members],
+               "tasks": ([[task["id"], task["name"], [p.id for p in chosen if p.id not in task["user_ids"]]]]
+                         if task else [])}
+        remove = None
+        if move:
+            ids = [p.id for p in chosen]
+            remove = {"project_id": src, "project": sname, "people": [[p.id, p.name] for p in chosen],
+                      "whole_project": True,
+                      "tasks": [[t["id"], t["name"], [i for i in ids if i in t["user_ids"]]] for t in src_tasks
+                                if any(i in t["user_ids"] for i in ids)]}
+        if not self.dry_run:
+            old = self._pending_change(store, user.id)
+            if old is not None:
+                old.status = "replaced"
+            store.add(ChatPendingChange(user_id=user.id, kind="team_move", status="pending",
+                                        data=json.dumps({"move": move, "add": add, "remove": remove})))
+            store.commit()
+        e = pmc._esc
+        names = ", ".join(p.name for p in chosen)
+        where = f"<b>{e(dname)}</b>" + (f" - <b>{e(task['name'])}</b>" if task else "")
+        steps = [f"Put {len(chosen)} {'person' if len(chosen) == 1 else 'people'} on {where}: {e(names)}"]
+        if already:
+            steps.append(f"Already there (no change): {e(', '.join(already))}")
+        if move:
+            steps.append(f"Take them off <b>{e(sname)}</b> and its tasks")
+        return (f"<p>{'Move' if move else 'Copy'} the team from <b>{e(sname)}</b> to <b>{e(dname)}</b> in "
+                "TaskSprint?</p><ul>" + "".join(f"<li>{x}</li>" for x in steps) + "</ul>" +
+                "".join(f"<p>{e(n)}</p>" for n in notes) +
+                "<p>Reply <b>yes</b> to do it, or <b>no</b>. (<b>undo</b> puts everything back.)</p>")
+
+    def _confirm_more(self, store, user, message, change, data) -> str:
+        """yes to new_client / team_move."""
+        from database.agent_store import _utcnow
+        client = self._client or self._get_client()
+        e = pmc._esc
+        ok, failed = [], []
+        if change.kind == "new_client":
+            try:
+                made = client.create_client(data["name"], data.get("email"), data.get("phone"), data.get("country"),
+                                            data.get("address"), data.get("notes"))
+                data["client_id"] = (made or {}).get("id")
+                ok.append(f"Client {data['name']} created")
+            except TaskSprintError as exc:
+                failed.append(f"{data['name']}: {exc}{pc_access_note(str(exc))}")
+        else:
+            add, remove = data.get("add") or {}, data.get("remove")
+            try:
+                if add.get("add_project"):
+                    client.add_project_users(add["project_id"], add["add_project"])
+                for task_id, task_name, ids in add.get("tasks", []):
+                    if ids:
+                        client.add_task_users(task_id, ids)
+                add["ok"] = True
+                ok.append(f"{len(add.get('people') or [])} people on {add['project']}")
+            except TaskSprintError as exc:
+                failed.append(f"{add.get('project')}: {exc}{pc_access_note(str(exc))}")
+            if remove and add.get("ok"):              # never take them off before they are on the new project
+                try:
+                    for task_id, task_name, ids in remove.get("tasks", []):
+                        client.remove_task_users(task_id, ids)
+                    client.remove_project_users(remove["project_id"], [p[0] for p in remove.get("people") or []])
+                    remove["ok"] = True
+                    ok.append(f"taken off {remove['project']}")
+                except TaskSprintError as exc:
+                    failed.append(f"{remove.get('project')}: {exc}{pc_access_note(str(exc))}")
+        change.status = "failed" if failed and not ok else "partly" if failed else "done"
+        change.decided_at = _utcnow()
+        change.data = json.dumps(data)
+        store.commit()
+        part = ""
+        if ok:
+            part += f"<p>\u2705 Done in TaskSprint: {e('; '.join(ok))}.</p>" + UNDO_HINT
+            logger.info(f"{user.name}: {change.kind} done in TaskSprint ({'; '.join(ok)}).")
         if failed:
             part += "<p>TaskSprint did not make these:</p><ul>" + "".join(f"<li>{e(x)}</li>" for x in failed) + "</ul>"
         self._mark(store, [message], user.id, "change_yes", part)
@@ -2718,6 +2918,30 @@ class ChatAllocationAgent:
                     back.append(f"{x['name']} is {'active' if x['action'] == 'deactivate' else 'inactive'} again")
                 except TaskSprintError as exc:
                     failed.append(f"{x['name']}: {exc}{pc_access_note(str(exc))}")
+        elif change.kind == "new_client":
+            try:
+                if data.get("client_id"):
+                    client.set_client_active(data["client_id"], False)
+                    back.append(f"Client {data.get('name')} is inactive again")
+            except TaskSprintError as exc:
+                failed.append(f"{data.get('name')}: {exc}{pc_access_note(str(exc))}")
+        elif change.kind == "team_move":
+            add, remove = data.get("add") or {}, data.get("remove") or {}
+            try:
+                if remove.get("ok"):
+                    client.add_project_users(remove["project_id"], [p[0] for p in remove.get("people") or []])
+                    for task_id, task_name, ids in remove.get("tasks", []):
+                        client.add_task_users(task_id, ids)
+                    back.append(f"back on {remove['project']}")
+                if add.get("ok"):
+                    for task_id, task_name, ids in add.get("tasks", []):
+                        if ids:
+                            client.remove_task_users(task_id, ids)
+                    if add.get("add_project"):
+                        client.remove_project_users(add["project_id"], add["add_project"])
+                    back.append(f"off {add['project']} again")
+            except TaskSprintError as exc:
+                failed.append(f"{exc}{pc_access_note(str(exc))}")
         elif change.kind == "edit_user":
             try:
                 client.update_user(data["user_id"], data.get("old") or {})
@@ -2824,6 +3048,10 @@ class ChatAllocationAgent:
         data = json.loads(change.data or "{}")
         if kind == "yes" and change.kind == "projects":
             return self._confirm_projects(store, user, message, change, data)
+        if kind == "yes" and change.kind in ("new_client", "team_move"):
+            if self.dry_run:
+                return "<p>(dry run) yes would make the change in TaskSprint.</p>"
+            return self._confirm_more(store, user, message, change, data)
         if kind == "yes" and change.kind in ("edit_user", "offboard"):
             if self.dry_run:
                 return "<p>(dry run) yes would make the change in TaskSprint.</p>"

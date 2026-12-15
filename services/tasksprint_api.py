@@ -175,6 +175,18 @@ class TaskSprintClient:
                     "edit user: " + ", ".join(sorted(changes)))
         return old
 
+    def create_client(self, name: str, email: str = "", phone: str = "", country: str = "", address: str = "",
+                      notes: str = "") -> Dict:
+        """A new client (TaskSprint's POST /client; the name must be free)."""
+        body = {"clientName": name, "clientEmail": email or None, "phoneNumber": phone or None,
+                "country": country or None, "address": address or None, "notes": notes or None}
+        return self._first(self._write("POST", "/client", f"client '{name}'", body, "create client"))
+
+    def set_client_active(self, client_id: int, active: bool) -> None:
+        """TaskSprint's PATCH /client/<id>: the client list's on/off switch (undo of a new client)."""
+        self._write("PATCH", f"/client/{int(client_id)}", f"client {client_id}", {"active": bool(active)},
+                    "make client active" if active else "make client inactive")
+
     # ------------------------------------------------------------ project / task changes (PM approved)
     #
     # TaskSprint's PUT for a task or project replaces the whole record, so the current values are read first
