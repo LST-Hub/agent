@@ -69,8 +69,26 @@ def over_planned(rows: Iterable[Dict], day: date, capacity: int = STANDARD_DAY_S
     return sorted((u for u in by_user.values() if u["seconds"] > capacity), key=lambda u: -u["seconds"])
 
 
-def reminder_html(first_name: str, day: date, intended_for: str = "") -> str:
+# The 1:1 chat statuses that mean the person posted a plan for the day (cancelled = they dropped it).
+POSTED_STATUSES = ("pending", "needs_fix", "confirmed", "partly", "failed")
+
+
+def group_plans_on() -> bool:
+    """TEAMS_GROUP_PLANS=on: the 11:00 check also reads the Teams allocation group. Default off: plans come
+    from the 1:1 chat with the agent (and TaskSprint allocations)."""
+    import os
+    return os.getenv("TEAMS_GROUP_PLANS", "off").strip().lower() in ("on", "1", "true", "yes")
+
+
+def reminder_html(first_name: str, day: date, intended_for: str = "", group: bool = None) -> str:
     test = f"<b>[TEST, meant for {html.escape(intended_for)}]</b><br>" if intended_for else ""
-    return (f"{test}<i>Automated reminder:</i> Hi {html.escape(first_name)}, your work plan for today "
-            f"({day:%a %d-%m-%Y}) is not posted in the allocation group yet. "
-            "Please post your projects and hours there. If you are on leave today, please post that too. Thanks!")
+    if group is None:
+        group = group_plans_on()
+    if group:
+        ask = (f"({day:%a %d-%m-%Y}) is not posted in the allocation group yet. "
+               "Please post your projects and hours there.")
+    else:
+        ask = (f"({day:%a %d-%m-%Y}) is not posted yet. Please send it to me here in the LST Ops chat, "
+               "one line per task, like <b>Protecta - Testing - 4h</b>.")
+    return (f"{test}<i>Automated reminder:</i> Hi {html.escape(first_name)}, your work plan for today {ask} "
+            "If you are on leave today, please post that too. Thanks!")

@@ -53,6 +53,23 @@ class ReminderTextTests(unittest.TestCase):
         self.assertIn("Automated reminder", text)
         self.assertNotIn("TEST", reminder_html("Prakash", TUE))
 
+    def test_text_points_to_the_agent_chat_or_the_group(self):
+        self.assertIn("LST Ops chat", reminder_html("Prakash", TUE, group=False))
+        self.assertNotIn("allocation group", reminder_html("Prakash", TUE, group=False))
+        self.assertIn("allocation group", reminder_html("Prakash", TUE, group=True))
+
+
+class ChatPostedTests(unittest.TestCase):
+    def test_plans_in_the_agent_chat_count_before_the_yes(self):
+        from agents.teams_plan_check_agent import chat_posted
+        from database.agent_store import ChatAllocationMessage
+        s = get_agent_session("sqlite://")
+        for i, (uid, day, status) in enumerate([(1, TUE, "pending"), (2, TUE, "confirmed"), (3, TUE, "needs_fix"),
+                                                (4, TUE, "cancelled"), (5, TUE, "no_plan"), (6, date(2026, 11, 16), "pending")]):
+            s.add(ChatAllocationMessage(message_id=f"m{i}", user_id=uid, work_date=day, status=status))
+        s.commit()
+        self.assertEqual(chat_posted(TUE, session=s), {1, 2, 3})
+
 
 class LoginStoreTests(unittest.TestCase):
     def setUp(self):

@@ -1,7 +1,7 @@
 """
-Teams Plan Check Agent (11:00 on working days): reads the allocation chat (the same
-run as teams-allocations, so plans are saved too), finds who has not posted today's
-plan, sends each of them a Teams 1:1 reminder from the signed-in account
+Teams Plan Check Agent (11:00 on working days): finds who has not posted today's plan
+(in their 1:1 chat with the agent, even before they reply yes, or as TaskSprint allocations;
+with TEAMS_GROUP_PLANS=on also the Teams allocation group, the same run as teams-allocations), sends each of them a Teams 1:1 reminder from the signed-in account
 (teams-signin), and emails a summary to PM_EMAIL.
 
 Test mode: with TEAMS_DM_TEST_RECIPIENT set (or --dm-to), reminders go only to that
@@ -19,11 +19,11 @@ from agents.teams_allocation_agent import TeamsAllocationAgent
 from database.connection import get_db_session
 from database.repositories.allocation_repo import ResourceAllocationRepository
 from database.repositories.user_repo import UserRepository
-from services.allocation_matching import NameMatcher, load_aliases
+from services.allocation_matching import NameMatcher, Resolution, load_aliases
 from services.email_service import EmailService
 from services.forecast_service import ForecastService, exclude_users
 from services.teams_plan_check import (
-    PlanCheckResult, find_missing, over_planned, reminder_html, sender_ids,
+    POSTED_STATUSES, PlanCheckResult, find_missing, group_plans_on, over_planned, reminder_html, sender_ids,
 )
 from services.teams_plans import merge_with_pm
 from utils.date_utils import get_current_date, is_floater_holiday, is_holiday, is_weekend
@@ -48,6 +48,25 @@ def _office_emails() -> Dict[int, str]:
         return {}
 
 
+def chat_posted(day, session=None) -> set:
+    """People who posted a plan for the day in their 1:1 chat with the agent (LST Ops app or the signed-in
+    account), confirmed or still waiting for their yes. agent-db down = empty (the check still runs)."""
+    from database.agent_store import ChatAllocationMessage, get_agent_session
+    try:
+        store = session or get_agent_session()
+        try:
+            rows = (store.query(ChatAllocationMessage.user_id)
+                    .filter(ChatAllocationMessage.work_date == day,
+                            ChatAllocationMessage.status.in_(POSTED_STATUSES)).distinct().all())
+            return {r[0] for r in rows}
+        finally:
+            if session is None:
+                store.close()
+    except Exception as exc:
+        logger.warning(f"Plan check: could not read 1:1 chat plans from agent-db: {exc}")
+        return set()
+
+
 class TeamsPlanCheckAgent:
     def __init__(self, dry_run: bool = False, dm_to: str = None):
         self.dry_run = dry_run
@@ -60,8 +79,12 @@ class TeamsPlanCheckAgent:
             logger.info(f"{today}: weekend or company holiday, no plan check.")
             return None
 
-        teams = TeamsAllocationAgent(save=not self.dry_run)
-        resolution = teams.run()
+        group = group_plans_on()
+        if group:
+            teams = TeamsAllocationAgent(save=not self.dry_run)
+            resolution = teams.run()
+        else:
+            teams, resolution = None, Resolution(planned=[], review=[])
         ignored = set(settings.get_ignore_id_list())
 
         session = next(get_db_session())
@@ -74,9 +97,11 @@ class TeamsPlanCheckAgent:
 
         teams_today = [{"userId": p.user_id, "userName": p.user_name, "projectName": p.project_name,
                         "date": p.date, "seconds": p.seconds} for p in resolution.planned if p.date == today]
-        person_aliases, _ = load_aliases()
-        posted = sender_ids(teams.messages, today, NameMatcher(teams.people, person_aliases).match)
-        planned = {r["userId"] for r in teams_today} | {r["userId"] for r in pm_today} | posted
+        posted = set()
+        if teams is not None:
+            person_aliases, _ = load_aliases()
+            posted = sender_ids(teams.messages, today, NameMatcher(teams.people, person_aliases).match)
+        planned = {r["userId"] for r in teams_today} | {r["userId"] for r in pm_today} | posted | chat_posted(today)
 
         result = PlanCheckResult(day=today, expected=len(expected))
         result.missing = find_missing(expected, planned, ignored | set(settings.get_teams_plan_ignore_ids()),
@@ -186,8 +211,9 @@ class TeamsPlanCheckAgent:
             out.append(f"<h3>Needs review ({len(r.review)})</h3>")
             out.append(self._table(["Sent", "By", "Reason", "Message"], [
                 [f"{i.sent_at:%H:%M}", e(i.sender), e(i.reason), e(i.evidence)] for i in r.review]))
-        out.append("<p style='color:#757575; font-size: 12px;'>Posted means: a Teams plan for today names the person "
-                   "(leave counts), the person wrote in the allocation chat today, or the PM tool has an allocation "
-                   "for them today. Expected: delivery staff, except IGNORE_ID, TEAMS_PLAN_IGNORE_IDS and floater holidays.</p>")
+        out.append("<p style='color:#757575; font-size: 12px;'>Posted means: the person sent today's plan in their "
+                   "1:1 chat with the agent (also before replying yes), the PM tool has an allocation for them today"
+                   + (", or a plan in the Teams allocation group names them (leave counts)" if group_plans_on() else "")
+                   + ". Expected: delivery staff, except IGNORE_ID, TEAMS_PLAN_IGNORE_IDS and floater holidays.</p>")
         out.append("</body></html>")
         return "\n".join(out)
