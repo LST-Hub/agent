@@ -187,8 +187,13 @@ class PmDataTests(unittest.TestCase):
             everything = self.data(manager=True).timesheet_entries("2026-11-01", "2026-11-30",
                                                                    people=["Sanket Lokhande"])
             self.assertIn("CEMCO", [e["project"] for e in everything["entries"]])
-            self.assertIn("Name a person or a project",
-                          self.data().call("timesheet_entries", {"start_date": "2026-11-01"})["error"])
+            self.assertIn("at most 14 days",                       # everyone: a month is too much
+                          self.data().call("timesheet_entries", {"start_date": "2026-11-01",
+                                                                 "end_date": "2026-11-30"})["error"])
+            week = self.data().timesheet_entries("2026-11-01", "2026-11-14")
+            self.assertEqual(calls[-1], (None, None))
+            self.assertNotIn("note 3", json.dumps(week["entries"]))  # still only what this PM may see
+            self.assertNotIn("CEMCO", json.dumps(week["entries"]))
 
     def test_allocations_use_the_same_limits_as_hours(self):
         from database.repositories.allocation_repo import ResourceAllocationRepository

@@ -46,6 +46,8 @@ OTHER_NOTE = ("hours on projects the asker is not the PM of; which projects and 
 GROUPS = ("person", "project", "task", "day", "week", "status", "pm", "billable")
 SEARCH_RESULTS = 25           # search_work matches given to the AI
 MAX_ENTRIES = 150
+MAX_ALL_ENTRIES = 400          # entries for everyone the asker may see (no person / project named)
+ALL_ENTRIES_DAYS = 14          # ... over at most this many days
 MAX_PROJECTS = 80
 TASKS_FOR_PROJECTS = 5
 MAX_PEOPLE = 60
@@ -61,13 +63,15 @@ _NAMES = {"type": "array", "items": {"type": "string"}}
 TOOLS = [
     {"type": "function", "function": {
         "name": "hours",
-        "description": "Hours logged in TaskSprint timesheets (rejected entries excluded; Draft included). Filter by "
-                       "any mix of people, projects and tasks (names as written; empty = all the asker may see) and "
-                       "group the totals. Idle time is the project 'Idle' (projects=['Idle']; any PM may ask it for "
-                       "their members). Use it for hours, idle time, who worked on what, comparisons. Group by "
-                       "'status' (Approved / Pending / Draft) for approval questions, 'pm' for totals per PM, "
-                       "'billable' (billable / non-billable / idle) for billable share and "
-                       "past utilisation.",
+        "description": ("Totals of hours LOGGED in TaskSprint timesheets (rejected excluded; Draft "
+                        "included), filtered by people, projects, tasks (names as written; empty = "
+                        "everyone the asker may see) and grouped (person, project, task, day, week, "
+                        "month, status, pm, billable). USE FOR: how much someone / a team / a project "
+                        "logged, 'timesheet of X', idle time (projects=['Idle']), comparisons, "
+                        "rankings, approved / pending / draft hours (group_by status), billable share "
+                        "and past utilisation (group_by billable), per-PM totals. NOT FOR: what the "
+                        "work was (timesheet_entries), who has NOT logged (timesheet_gaps), planned "
+                        "hours (allocations)."),
         "parameters": {"type": "object", "properties": {
             **_DATES,
             "people": {**_NAMES, "description": "person names, e.g. ['Sanket Lokhande']"},
@@ -78,9 +82,12 @@ TOOLS = [
         }, "required": ["start_date", "end_date"]}}},
     {"type": "function", "function": {
         "name": "timesheet_entries",
-        "description": "Single timesheet entries with the description the person wrote (date, project, task, hours, "
-                       "description, status). Use it for what someone did / worked on / learned, their descriptions, "
-                       "or to summarise their work. Name at least one person or project.",
+        "description": ("Single timesheet entries with what the person WROTE (date, project, task, "
+                        "hours, description, status). USE FOR: what someone or the team did / worked "
+                        "on, their descriptions, details of a timesheet, summaries of work. Without "
+                        "people / projects: everyone the asker may see, at most 14 days. NOT FOR: "
+                        "totals only (hours), a topic across all history (search_work), missing "
+                        "timesheets (timesheet_gaps)."),
         "parameters": {"type": "object", "properties": {
             **_DATES,
             "people": {**_NAMES, "description": "person names"},
@@ -89,10 +96,12 @@ TOOLS = [
         }, "required": ["start_date", "end_date"]}}},
     {"type": "function", "function": {
         "name": "search_work",
-        "description": "Search timesheet descriptions by meaning, over all history: which work was done on a topic, "
-                       "feature, ticket, module or client request, who worked on it and when (e.g. 'SSO login', "
-                       "'NetSuite upgrade', 'NSPHASEII-239'). Returns the most similar entries first. Dates, people "
-                       "and projects are optional filters.",
+        "description": ("Search timesheet descriptions by MEANING over all history: which work was "
+                        "done on a topic, feature, ticket, module or client request, who worked on it "
+                        "and when ('SSO login', 'NetSuite upgrade', 'NSPHASEII-239'); most similar "
+                        "first; dates, people, projects optional. USE FOR: a topic, not a person's "
+                        "period. NOT FOR: everything one person did in a period (timesheet_entries), "
+                        "hour totals (hours)."),
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "what to look for, in the asker's words (not names/dates)"},
             "start_date": {"type": "string", "description": "YYYY-MM-DD, optional"},
@@ -102,40 +111,55 @@ TOOLS = [
         }, "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "timesheet_gaps",
-        "description": "Who has not completed their timesheet: per working day (weekends, holidays, floaters and "
-                       "today skipped) nothing logged, only Draft (not submitted), or under 8 h.",
+        "description": ("Who has NOT completed their timesheet: per working day (weekends, holidays, "
+                        "floaters and today skipped) nothing logged, only Draft (not submitted), or "
+                        "under 8 h. USE FOR: missing, not filled, incomplete, short or unsubmitted "
+                        "timesheets, defaulters. NOT FOR: what people logged or the 'timesheet of' "
+                        "someone (hours / timesheet_entries), idle time (hours with "
+                        "projects=['Idle']), pending approval (hours group_by status)."),
         "parameters": {"type": "object", "properties": {
             **_DATES, "people": {**_NAMES, "description": "empty = everyone the asker may see"},
         }, "required": ["start_date", "end_date"]}}},
     {"type": "function", "function": {
         "name": "plans",
-        "description": "Day plans for one day: who has a plan (TaskSprint allocation, Teams allocation group, "
-                       "Agent chat waiting for yes) and who has not posted one.",
+        "description": ("Day PLANS for one day: who has a plan (TaskSprint allocation, Teams "
+                        "allocation group, Agent chat waiting for yes) and who has not posted one. USE"
+                        " FOR: who posted / did not post today's (or a day's) plan, the team's plans "
+                        "for a day. NOT FOR: planned hours over a range (allocations), logged time "
+                        "(hours)."),
         "parameters": {"type": "object", "properties": {
             "day": {"type": "string", "description": "YYYY-MM-DD; default today"},
             "people": {**_NAMES, "description": "empty = everyone the asker may see"},
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "project_health",
-        "description": "Delivery risks (effort over estimate, past end date, overdue tasks) and data issues of "
-                       "projects, as of today.",
+        "description": ("Delivery RISKS (effort over estimate, past end date, overdue tasks) and data "
+                        "issues of projects, as of today. USE FOR: risks, problems, which projects are"
+                        " in trouble / late / over budget, 'how is X doing'. NOT FOR: plain project "
+                        "facts like PM or dates (projects)."),
         "parameters": {"type": "object", "properties": {
             "project": {"type": "string", "description": "one project name; empty = all the asker may see"},
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "allocations",
-        "description": "Planned (allocated) hours in TaskSprint resource allocations for any dates, people and "
-                       "projects, grouped like hours. Use it for planned vs logged, who is allocated where, "
-                       "allocation for next week.",
+        "description": ("PLANNED (allocated) hours in TaskSprint resource allocations for any dates, "
+                        "people and projects, grouped like hours. USE FOR: who is allocated where and "
+                        "when, allocation for a day / next week, planned vs logged (with hours for the"
+                        " logged side). NOT FOR: free capacity in the coming weeks (forecast), who "
+                        "posted a plan today (plans)."),
         "parameters": {"type": "object", "properties": {
             **_DATES, "people": _NAMES, "projects": _NAMES,
             "group_by": {"type": "array", "items": {"type": "string", "enum": ["person", "project", "day", "week"]}},
         }, "required": ["start_date", "end_date"]}}},
     {"type": "function", "function": {
         "name": "projects",
-        "description": "Project facts: PM, status, active, billable, start / estimated end / actual end dates, "
-                       "estimate hours vs logged hours (all time), first and last timesheet day, members, and for "
-                       "up to 5 projects their tasks (estimate, logged, end date, who is assigned).",
+        "description": ("Project FACTS: PM, status, active, billable, client, type, start / estimated "
+                        "end / actual end dates, estimate vs logged hours (all time, budget used), "
+                        "first and last timesheet day, members, inactive members, and for up to 5 "
+                        "projects their tasks (estimate, logged, end date, who is assigned). USE FOR: "
+                        "anything about a project itself, lists of projects (billable, inactive, by PM"
+                        " / status / client), members and tasks of a project. NOT FOR: risks "
+                        "(project_health), hours in a period (hours)."),
         "parameters": {"type": "object", "properties": {
             "projects": {**_NAMES, "description": "empty = all the asker's active projects"},
             "include_inactive": {"type": "boolean", "description": "true = also the asker's inactive and "
@@ -143,22 +167,27 @@ TOOLS = [
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "inactive_people",
-        "description": "People whose TaskSprint account was made INACTIVE (deactivated), with the projects they are "
-                       "still a member of. The only lookup for 'inactive users / people / resources / accounts'.",
+        "description": ("People whose TaskSprint ACCOUNT was made inactive (deactivated), with the "
+                        "projects they are still on. USE FOR: inactive / deactivated / left users, "
+                        "resources, members, accounts. NOT FOR: people who just logged little (hours) "
+                        "or idle time."),
         "parameters": {"type": "object", "properties": {
             "projects": {**_NAMES, "description": "only these projects; empty = all the asker may see"},
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "people",
-        "description": "ACTIVE people only (never use it for inactive users): designation, which projects "
-                       "each person is a member of, which of those are billable projects, who is PM of what. "
-                       "Give people, or projects to list their members.",
+        "description": ("ACTIVE people: designation, department, supervisor, the projects each is a "
+                        "member of, which are billable, who is PM of what. USE FOR: who someone is, "
+                        "who is on which project, members of a project, who reports to whom. Give "
+                        "people, or projects to list their members. NOT FOR: inactive people "
+                        "(inactive_people), hours (hours)."),
         "parameters": {"type": "object", "properties": {"people": _NAMES, "projects": _NAMES}, "required": []}}},
     {"type": "function", "function": {
         "name": "forecast",
-        "description": "Resource forecast for the next 15 working days: capacity, confirmed (allocated / planned) "
-                       "and projected hours, free hours and utilisation per person, by project. Use it for who is "
-                       "free / overloaded / available, capacity, utilisation.",
+        "description": ("Resource FORECAST for the next 15 working days: capacity, confirmed "
+                        "(allocated / planned) and projected hours, free hours and utilisation per "
+                        "person, by project. USE FOR: who is free / available / overloaded / on the "
+                        "bench, capacity, upcoming utilisation. NOT FOR: any past period (hours)."),
         "parameters": {"type": "object", "properties": {
             "people": _NAMES, "skill": {"type": "string", "description": "e.g. NetSuite, Salesforce"},
             "projects": {**_NAMES, "description": "the members of these projects"},
@@ -396,14 +425,17 @@ class PmData:
         from database.repositories.timesheet_repo import TimesheetRepository
         first, last = self._dates(start_date, end_date)
         who, which = self._people(people), self._projects(projects)
-        if not who and not which:
-            raise ValueError("Name a person or a project for timesheet descriptions.")
+        everyone = not who and not which          # all the asker may see (a PM: own projects + members' Idle)
+        if everyone and (last - first).days + 1 > ALL_ENTRIES_DAYS:
+            raise ValueError(f"For everyone's descriptions ask for at most {ALL_ENTRIES_DAYS} days at a time "
+                             "(or name a person or project).")
+        cap = MAX_ALL_ENTRIES if everyone else MAX_ENTRIES
         tasks = [t for t in (tasks or []) if t and t.strip()]
         session = self._session_factory()
         try:
             rows = TimesheetRepository(session).get_entries(first, last, user_ids=sorted(who) if who else None,
                                                             project_ids=sorted(which) if which else None,
-                                                            limit=MAX_ENTRIES * 4)
+                                                            limit=cap * 4)
         finally:
             session.close()
         visible = self.visible_people()
@@ -421,7 +453,7 @@ class PmData:
                 other[r.get("userName") or str(uid)] += int(r["seconds"] or 0)
                 continue
             total += int(r["seconds"] or 0)
-            if len(entries) < MAX_ENTRIES:
+            if len(entries) < cap:
                 entries.append({"date": pmc._day(r["date"]).isoformat(), "person": r.get("userName"),
                                 "project": project, "task": r.get("taskName") or "(no task)",
                                 "hours": round(int(r["seconds"] or 0) / 3600, 2), "status": r.get("status"),
@@ -430,8 +462,8 @@ class PmData:
                   "filters": {"people": list(who.values()) if who else "all visible",
                               "projects": list(which.values()) if which else "all visible", "tasks": tasks or "all"},
                   "entries_count": len(entries), "total_hours": round(total / 3600, 2), "entries": entries}
-        if len(entries) == MAX_ENTRIES:
-            result["note"] = f"only the first {MAX_ENTRIES} entries are listed; ask for fewer dates for the rest"
+        if len(entries) == cap:
+            result["note"] = f"only the first {cap} entries are listed; ask for fewer dates for the rest"
         if hidden:
             result["not_shown"] = {"entries": hidden, "hours": round(hidden_seconds / 3600, 2),
                                    "why": f"on other PMs' projects; descriptions not shown",
@@ -753,10 +785,16 @@ Consultancy's operations agent. Who is asking, what they may see, today's date a
 periods are under ABOUT THIS CHAT at the end.
 
 Use the lookups for every number, name and date in your answer; never guess or reuse numbers from memory.
+When the data cannot answer exactly (a date or detail TaskSprint does not keep, a period a lookup does not cover),
+still give the closest answer the lookups can (e.g. the inactive accounts now, without the date they were made
+inactive) and say in one line what is missing; never stop at "I can't" when a close answer exists.
 Which lookup:
 - idle / idle hours / idle time = hours logged on the project "Idle": hours with projects=["Idle"] (group_by
   ["person"] for "who was idle"). Never timesheet_gaps for idle.
 - not filled / missing / incomplete / pending timesheets: timesheet_gaps.
+- "timesheet(s) of X / of all the resources / of the team": what they LOGGED: hours grouped by person and day (and
+  timesheet_entries when descriptions, tasks or details are asked for). Never timesheet_gaps unless they ask what is
+  missing, not filled or pending.
 - which work was done on a topic, feature, module, ticket or client request, who worked on it, when it was done
   ("who worked on SSO", "when did we upgrade NetSuite for Protecta", "anything about invoices in October"):
   search_work with the topic as query (and dates / people / projects only if the question names them). Use only
@@ -780,7 +818,8 @@ Which lookup:
   working lately" for inactive. If inactive_members is empty, say all the project's members are active.
 - "allocated to a project" with no dates = project members (say so); with dates or "today" = allocations.
 - who is free / available / overloaded, capacity, utilisation in the coming weeks: forecast (it covers only the
-  next 15 working days; never use it for a past period).
+  next 15 working days; never use it for a past period). For a PAST period, answer it from hours (group_by person)
+  against 8 h per working day: free = well under, overloaded = over; say that is how it was measured.
 - utilisation, billable share, billable vs idle for a past period: hours with group_by ["person", "billable"]
   (utilisation = billable hours / all logged hours, or / 8 h per working day if they ask against capacity; say which).
 - approved / unapproved / pending / draft hours: hours with group_by ["status"] (add "pm" or "project" to rank).
@@ -1098,7 +1137,12 @@ Do exactly what the asker says: "remove her from all my projects" is remove_peop
 (offboard_user is for management making the whole account inactive). A statement of how things should be is an
 action too: "Mayur should also be on Apollo" = add_people, "Rohan reports to Varad now" = edit_user, "the whole X team should
 also work on Y" = team_move (copy; a project's team is never a person's name). When the agent
-earlier asked the asker to make a change, "I have assigned him", "added", "already did it" = pm_done. A question about data (hours, people, who is on
+earlier asked the asker to make a change, "I have assigned him", "added", "already did it" = pm_done.
+Putting people ON or OFF a project / task (add_people, remove_people, team_move) has no date: membership just is.
+Planning hours is allocate_team and needs hours per day; it works from a week back to three months ahead. "Add /
+assign / put X on P" without hours = add_people, even with a day in the sentence; "allocate X on P" without hours: ask
+how many hours. "New joiner / joinee / new employee" = new_user (a new account), not add_people. A name at the start followed by a
+comma ("Rohan, make Flatirons active again") is usually who the message is addressed to, not what it is about. A question about data (hours, people, who is on
 which project, inactive users or projects, plans, timesheets) is never an action: use the lookups. An action needs an
 action word (add, remove, take off, assign, put, deactivate, close, create, remind, undo ...); a list or a phrase
 without one ("all the inactive users from all the projects", "inactive members on X", "full list") is a question. When a message

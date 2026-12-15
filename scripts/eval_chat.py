@@ -4,7 +4,8 @@
 
 Each case: {"id", "text", "role": "manager"|"pm", "expect": action, "accept": [other actions also right],
 "people": [names that must be in the action], "project": "text the project must contain",
-"earlier": [{"from": "me"|"agent", "text": ...}], "src": "real"|"made"}.
+"earlier": [{"from": "me"|"agent", "text": ...}], "src": "real"|"made",
+"lookups": [for an answer: the first lookups, any of which is right]}.
 
 Actions: answer (a question: lookups or a plain reply), add_people, remove_people, change_projects, new_project,
 new_user, remind_people, approve_request, pm_done, my_plan, my_tasks_list, add_me, fill_my_timesheet,
@@ -128,6 +129,9 @@ def grade(case, action, args):
         return False, False, f"got {action}"
     if action != case["expect"]:
         return True, True, ""
+    want_lookups = case.get("lookups") or []
+    if want_lookups and not set(want_lookups) & set(args.get("lookups") or []):
+        return True, False, f"lookups {args.get('lookups')} not any of {want_lookups}"
     people, projects = people_of(args), projects_of(args)
     missing = [p for p in case.get("people") or [] if not any(p.lower() in g for g in people)]
     want = (case.get("project") or "").lower()
