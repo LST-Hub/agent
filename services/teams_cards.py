@@ -131,19 +131,48 @@ def change_card(summary_html: str, change_id: int) -> Dict:
 
 # ------------------------------------------------------------------ the day's timesheet form
 
+CARD_BUDGET = 22000                      # bytes; Teams refuses cards over about 28 KB
+
+
+def _add_rows(picks: Sequence[tuple], wanted: int) -> List[Dict]:
+    """The "Add work" rows: a searchable Project – Task list, hours, description, ticket. Fewer rows when the
+    list is long, so the card stays under Teams' size limit."""
+    import json as _json
+    choices, size = [], 2
+    for v, t in picks:                         # a very long list is cut (the rest can be typed in the chat)
+        c = {"title": t, "value": v}
+        size += len(_json.dumps(c)) + 2
+        if size > CARD_BUDGET:
+            break
+        choices.append(c)
+    rows = max(1, min(wanted, CARD_BUDGET // size))
+    out = []
+    for j in range(1, rows + 1):
+        out.append({"type": "Container", "separator": True, "spacing": "Medium", "items": [
+            {"type": "Input.ChoiceSet", "id": f"pick_{j}", "label": f"Add work {j}: project and task",
+             "style": "filtered", "placeholder": "Type to search, e.g. Protecta", "choices": choices},
+            {"type": "Input.Number", "id": f"newhours_{j}", "label": "Hours", "min": 0, "max": 24},
+            {"type": "Input.Text", "id": f"newdesc_{j}", "label": "What did you do?", "isMultiline": True,
+             "maxLength": 2000, "placeholder": "At least 10 characters (optional for leave / idle)"},
+            {"type": "Input.Text", "id": f"newticket_{j}", "label": "Ticket (only if the project needs one)"}]})
+    return out
+
+
 def timesheet_card(day: date, lines: Sequence, sheet_id: Optional[int], mode: str = "submit",
                    notes: Sequence[str] = (), todo: Sequence[str] = (), skipped: Sequence[str] = (),
-                   unclear: Sequence[str] = ()) -> Dict:
-    """One block per line: hours and what they did (and the ticket where the project needs one)."""
-    from services.chat_timesheets import time_off
+                   unclear: Sequence[str] = (), picks: Sequence[tuple] = ()) -> Dict:
+    """One block per line: hours and what they did (and the ticket where the project needs one); with picks
+    ((value, "Project – Task")), "Add work" rows to choose more work (all of it when there is no plan)."""
+    from services.chat_timesheets import MAX_NEW_ROWS, time_off
     body = [text(f"Timesheet for {day:%a %d-%m-%Y}", weight="Bolder", size="Medium")]
     for n in notes:
         body.append(text(n, color="Attention"))
     if todo:
         body.append(text("Still needed: " + "; ".join(todo), color="Attention"))
     if not lines:
-        body.append(text("No plan for today that is not in your timesheet yet. Type your work in the chat as "
-                         "Project, Task, hours, description."))
+        body.append(text("No plan for today that is not in your timesheet yet. " +
+                         ("Choose your work below, or type it in the chat as Project, Task, hours, description."
+                          if picks else "Type your work in the chat as Project, Task, hours, description.")))
     for i, l in enumerate(lines, 1):
         off = time_off(l)
         block = [text(f"{i}. **{l.project_name}** – {l.task_name}", weight="Bolder"),
@@ -162,13 +191,16 @@ def timesheet_card(day: date, lines: Sequence, sheet_id: Optional[int], mode: st
     if unclear:
         body.append(text("Also in your plan, task not clear: " + "; ".join(unclear) +
                          ". Type those in the chat as Project, Task, hours, description.", isSubtle=True))
-    body.append(text("Other work? Type it in the chat as Project, Task, hours, description.", isSubtle=True,
-                     size="Small"))
+    if picks:
+        body.append(text("Other work" if lines else "Your work today", weight="Bolder"))
+        body.extend(_add_rows(picks, 2 if lines else MAX_NEW_ROWS))
+    body.append(text("Other work? " + ("Pick it above or type" if picks else "Type") +
+                     " it in the chat as Project, Task, hours, description.", isSubtle=True, size="Small"))
     data = {"action": "timesheet_submit", "date": day.isoformat(), "n": len(lines)}
     if sheet_id is not None:
         data["sheet"] = sheet_id
     title = "Submit timesheet" if mode == "submit" else "Save as Draft"
-    actions = [submit(title, data, "positive")] if lines else []
+    actions = [submit(title, data, "positive")] if lines or picks else []
     actions.append(submit("Cancel", {"action": "timesheet_cancel"}, "destructive", inputs=False))
     return card(body, actions)
 

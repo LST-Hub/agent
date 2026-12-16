@@ -160,7 +160,7 @@ class ChatFlowTests(unittest.TestCase):
                 mock.patch.object(ca.settings, "timesheet_chat_mode", self.mode), \
                 mock.patch.object(ca.settings, "tasksprint_url", "https://ts.example"), \
                 mock.patch.object(cts, "OpenAITimesheetExtractor", FakeTsExtractor), \
-                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u: (*cts.plan_lines(PLAN, []), [])):
+                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u, store=None: (*cts.plan_lines(PLAN, []), [])):
             _, teams, _, _ = self.run_agent([self.msg(f"t{self.count}", text, hour=hour)], [], client=client,
                                             store=self.store)
         return teams.sent[0][1] if teams.sent else "", client
@@ -266,7 +266,7 @@ class TeamsPlanTests(unittest.TestCase):
 
 
 class EveningPromptTests(unittest.TestCase):
-    def run_prompt(self, store, dry_run=False, users="sachin@x.com", chat_users="sachin@x.com", plan=PLAN):
+    def run_prompt(self, store, dry_run=False, users="sachin@x.com", chat_users="sachin@x.com", plan=PLAN, done=()):
         from agents import chat_allocation_agent as ca
         teams = tca.FakeTeams([])
         agent = ca.ChatAllocationAgent(dry_run=dry_run, today=TODAY, teams=teams, store=store)
@@ -275,7 +275,7 @@ class EveningPromptTests(unittest.TestCase):
                 mock.patch.object(ca, "is_holiday", lambda d: False), \
                 mock.patch.object(ca.ChatAllocationAgent, "_load_people",
                                   lambda s, e: [(x, tca.User()) for x in e]), \
-                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u: (*cts.plan_lines(plan, []), [])):
+                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u, store=None: (*cts.plan_lines(plan, list(done)), [])):
             results = agent.prompt_timesheets()
         return results, teams
 
@@ -288,9 +288,16 @@ class EveningPromptTests(unittest.TestCase):
         _, teams2 = self.run_prompt(store)
         self.assertEqual(teams2.sent, [])
 
-    def test_not_asked_without_a_plan_dry_run_or_chat(self):
+    def test_no_plan_still_asked_already_filled_not(self):
         store = tca.FakeStore()
-        self.assertEqual(self.run_prompt(store, plan=[])[1].sent, [])
+        sent = self.run_prompt(store, plan=[])[1].sent
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Send your work as", sent[0][1])
+        task_ids = [r["taskId"] for r in PLAN]
+        self.assertEqual(self.run_prompt(tca.FakeStore(), done=task_ids)[1].sent, [])
+
+    def test_not_asked_dry_run_or_chat(self):
+        store = tca.FakeStore()
         results, teams = self.run_prompt(store, dry_run=True)
         self.assertEqual((len(results), teams.sent, store.of("ChatTimesheetDraft")), (1, [], []))
         self.assertEqual(self.run_prompt(store, chat_users="other@x.com")[1].sent, [])

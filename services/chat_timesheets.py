@@ -146,9 +146,10 @@ def prompt_html(day: date, lines: Sequence[Line], skipped: Sequence[str] = (), u
         return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}.</p>" + done +
                 "<p>I will show you everything before saving; <b>cancel</b> stops.</p>")
     if not lines:
-        return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}. I don't see a plan for today in TaskSprint "
+        return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}. I don't see a plan for today "
                 "that is not in your timesheet yet.</p>" + done +
-                "<p>Send your work as <b>Project, Task, hours, description</b> (one line per task).</p>")
+                "<p>Send your work as <b>Project, Task, hours, description</b> (one line per task), e.g. "
+                "<i>Protecta, Testing, 4h, regression of the login module</i>.</p>")
     return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}. Your plan:</p>{_list_html(lines)}{done}"
             "<p>Reply with what you did on each, as <b>Project, Task, description</b> (one line each; or by number: "
             "<i>1. what you did</i>). You can change hours (<i>Testing 4h</i>), drop work you did not do "
@@ -322,6 +323,36 @@ def from_form(lines: Sequence[Line], value: Dict) -> List[Line]:
         if f"ticket_{i}" in value:
             line.ticket = str(value.get(f"ticket_{i}") or "").strip()[:200]
         out.append(line)
+    return out
+
+
+MAX_NEW_ROWS = 3                         # "Add work" rows on the timesheet card
+
+
+def add_from_form(lines: Sequence[Line], value: Dict, picks: Dict[str, Line]) -> List[Line]:
+    """The card's "Add work" rows: pick_N (a picks key "projectId:taskId"), newhours_N, newdesc_N, newticket_N.
+    A task already in the list gets the new hours / description; others are added. Unknown picks are ignored."""
+    out = [Line(**asdict(l)) for l in lines]
+    for j in range(1, MAX_NEW_ROWS + 1):
+        key = str(value.get(f"pick_{j}") or "").strip()
+        if not key or key not in picks:
+            continue
+        try:
+            hours = float(str(value.get(f"newhours_{j}") or "0").replace(",", "."))
+        except ValueError:
+            hours = 0
+        desc = str(value.get(f"newdesc_{j}") or "").strip()[:2000]
+        ticket = str(value.get(f"newticket_{j}") or "").strip()[:200]
+        same = next((l for l in out if l.task_id == picks[key].task_id), None)
+        line = same or Line(**asdict(picks[key]))
+        if hours > 0:
+            line.seconds = int(round(min(hours, 24) * 3600))
+        if desc:
+            line.description = desc
+        if ticket:
+            line.ticket = ticket
+        if same is None:
+            out.append(line)
     return out
 
 

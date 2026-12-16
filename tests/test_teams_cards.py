@@ -88,7 +88,7 @@ class CardFlowTests(tct.ChatFlowTests):
                     mock.patch.object(ca.settings, "timesheet_chat_mode", self.mode), \
                     mock.patch.object(ca.settings, "tasksprint_url", "https://ts.example"), \
                     mock.patch.object(ca.ChatAllocationAgent, "_day_lines",
-                                      lambda s, u: (*cts.plan_lines(tct.PLAN, []), [])):
+                                      lambda s, u, store=None: (*cts.plan_lines(tct.PLAN, []), [])):
                 _, teams, _, _ = self.run_agent([self.msg(f"a{self.count}", text)], [tca.raw(msg=f"a{self.count}")],
                                                 client=client, store=self.store)
         return teams, client
@@ -440,3 +440,38 @@ class ReplyOrderAndLockTests(unittest.TestCase):
         self.assertEqual([s for _, s in log], ["pg_try_advisory_lock", "pg_advisory_unlock"])
         self.assertTrue(conns[0].closed)
 
+
+
+class TimesheetPickTests(unittest.TestCase):
+    PICKS = [("2:21", "Minimalist – Development"), ("2:22", "Minimalist – Testing"), ("9:90", "Leave – Full - Day Leave")]
+
+    def test_card_without_plan_offers_three_pick_rows_and_submit(self):
+        from datetime import date
+        from services import teams_cards as tc
+        card = tc.timesheet_card(date(2026, 12, 16), [], 5, picks=self.PICKS)
+        ids = [i["id"] for c in card["body"] if c.get("type") == "Container" for i in c["items"] if "id" in i]
+        self.assertIn("pick_3", ids)
+        self.assertEqual(card["actions"][0]["title"], "Submit timesheet")
+        choice = next(i for c in card["body"] if c.get("type") == "Container" for i in c["items"]
+                      if i.get("id") == "pick_1")
+        self.assertEqual(choice["style"], "filtered")
+
+    def test_long_task_list_means_fewer_rows(self):
+        from datetime import date
+        from services import teams_cards as tc
+        import json
+        picks = [(f"{i}:{i}", f"Project number {i} – A rather long task name {i}") for i in range(400)]
+        card = tc.timesheet_card(date(2026, 12, 16), [], 5, picks=picks)
+        self.assertLess(len(json.dumps(card)), 28000)
+
+    def test_picked_rows_become_lines(self):
+        from services import chat_timesheets as cts
+        picks = {"2:21": cts.Line(2, "Minimalist", 21, "Development"),
+                 "2:22": cts.Line(2, "Minimalist", 22, "Testing", needs_ticket=True)}
+        lines = cts.add_from_form([cts.Line(2, "Minimalist", 21, "Development", 3600)], {
+            "pick_1": "2:21", "newhours_1": "2", "newdesc_1": "built the export screen",
+            "pick_2": "2:22", "newhours_2": "3", "newdesc_2": "regression tests", "newticket_2": "MIN-12",
+            "pick_3": "9:99", "newhours_3": "1"}, picks)
+        self.assertEqual([(l.task_name, l.seconds) for l in lines], [("Development", 7200), ("Testing", 10800)])
+        self.assertEqual(lines[1].ticket, "MIN-12")
+        self.assertTrue(cts.ready(lines))

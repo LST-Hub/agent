@@ -615,13 +615,18 @@ class ChatAllocationAgent:
         from database.agent_store import _utcnow
         mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
         lines = cts.from_form(cts.lines_from_json(sheet.data), value)
+        ctx = None
+        if any(value.get(f"pick_{j}") for j in range(1, cts.MAX_NEW_ROWS + 1)):
+            ctx = self._context(user)
+            lines = cts.add_from_form(lines, value, self._pick_lines(ctx))
         if not self.dry_run:
             sheet.data, sheet.updated_at = cts.lines_to_json(lines), _utcnow()
         if cts.ready(lines):
             return self._save_timesheet(store, user, sheet, lines, mode)
         part = cts.summary_html(self.today, lines, mode=mode)
         return self._card(part, teams_cards.timesheet_card(self.today, lines, sheet.id, mode,
-                                                           todo=cts.problems(lines)))
+                                                           todo=cts.problems(lines),
+                                                           picks=self._picks_safe(user, ctx)))
 
     def _intent(self, m, earlier, ctx) -> Intent:
         """Keywords first (certain), else the AI. Names come from the AI; a missing period from the sender's
@@ -2125,10 +2130,52 @@ class ChatAllocationAgent:
         return (store.query(ChatTimesheetDraft).filter_by(user_id=user_id, work_date=self.today, status="open")
                 .order_by(ChatTimesheetDraft.id.desc()).first())
 
-    def _day_lines(self, user):
-        """(lines, already in the timesheet, unclear) for today: the person's TaskSprint allocations, or when there
-        are none, the plan they posted in the Teams allocation chat (saved by teams-allocations), each task matched
-        to their TaskSprint tasks; a plan whose task is not clear is listed for them to write out (read-only)."""
+    def _task_picks(self, ctx) -> List[tuple]:
+        """("projectId:taskId", "Project – Task") for every task the person is on in an open project: the
+        timesheet card's "Add work" list."""
+        out = []
+        for pid in ctx["member_ids"]:
+            if pid not in ctx["active"] or pid not in ctx["projects"]:
+                continue
+            for t in ctx["tasks"].get(pid, []):
+                if t.get("assigned"):
+                    out.append((f"{pid}:{t['id']}", f"{ctx['names'][pid]} – {t['name']}"))
+        return sorted(out, key=lambda x: x[1].lower())
+
+    def _pick_lines(self, ctx) -> Dict[str, "cts.Line"]:
+        """The picks as timesheet lines (no hours / description yet)."""
+        out = {}
+        for key, _ in self._task_picks(ctx):
+            pid, tid = (int(x) for x in key.split(":"))
+            task = next(t for t in ctx["tasks"][pid] if t["id"] == tid)
+            out[key] = cts.Line(pid, ctx["names"][pid], tid, task["name"],
+                                needs_ticket=bool(ctx["projects"][pid].get("needsTicket")))
+        return out
+
+    def _pending_plan_rows(self, user_id: int, store=None) -> List[Dict]:
+        """Today's plan the person sent in the 1:1 chat but did not confirm with yes yet (agent-db), as plan rows."""
+        from services.chat_allocations import rows_from_json
+        own = store is None
+        try:
+            store = store or self._open_store()
+            row = self._pending(store, user_id)
+            if row is None:
+                return []
+            return [{"allocationId": None, "projectId": r.project_id, "projectName": r.project_name,
+                     "needsTicket": 0, "taskId": r.task_id, "taskName": r.task_name, "seconds": int(r.seconds or 0)}
+                    for r in rows_from_json(row.rows) if r.task_id]
+        except Exception:
+            logger.exception("Reading the unconfirmed chat plan failed")
+            return []
+        finally:
+            if own and store is not None and self._store is None:
+                store.close()
+
+    def _day_lines(self, user, store=None):
+        """(lines, already in the timesheet, unclear) for today: the person's TaskSprint allocations; when there
+        are none, the plan they sent in the 1:1 chat without replying yes yet; else the plan they posted in the
+        Teams allocation chat (saved by teams-allocations), each task matched to their TaskSprint tasks; a plan
+        whose task is not clear is listed for them to write out (read-only)."""
         from database.repositories.timesheet_repo import TimesheetRepository
         session = next(get_db_session())
         try:
@@ -2137,6 +2184,8 @@ class ChatAllocationAgent:
         finally:
             session.close()
         unclear = []
+        if not plan:
+            plan = self._pending_plan_rows(user.id, store)
         if not plan:
             from services.teams_plans import load_plans_safe
             posted = [r for r in load_plans_safe(self.today, self.today) if r["userId"] == user.id]
@@ -2152,6 +2201,8 @@ class ChatAllocationAgent:
                 plan.append({"allocationId": None, "projectId": pid, "projectName": pname, "needsTicket": 0,
                              "taskId": found["id"], "taskName": found["name"], "seconds": int(r["seconds"] or 0)})
         lines, skipped = cts.plan_lines(plan, done)
+        if not plan and not unclear and done:        # no plan, but they already logged today in TaskSprint
+            skipped = ["the entries you already logged today"]
         return lines, skipped, unclear
 
     def _new_timesheet(self, store, user, lines):
@@ -2167,13 +2218,21 @@ class ChatAllocationAgent:
         return row
 
     def _start_timesheet(self, store, user, message) -> str:
-        lines, skipped, unclear = self._day_lines(user)
+        lines, skipped, unclear = self._day_lines(user, store)
         row = self._new_timesheet(store, user, lines)
         part = cts.prompt_html(self.today, lines, skipped, unclear)
         self._mark(store, [message], user.id, "timesheet", part)
         mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
         return self._card(part, teams_cards.timesheet_card(self.today, lines, getattr(row, "id", None), mode,
-                                                           skipped=skipped, unclear=unclear))
+                                                           skipped=skipped, unclear=unclear,
+                                                           picks=self._picks_safe(user)))
+
+    def _picks_safe(self, user, ctx=None) -> List[tuple]:
+        try:
+            return self._task_picks(ctx or self._context(user))
+        except Exception:
+            logger.exception("Task list for the timesheet card failed")
+            return []
 
     def _find_task_line(self, ctx):
         """For work the person adds: (line, problem) when they are on that project's task."""
@@ -2227,7 +2286,8 @@ class ChatAllocationAgent:
                 sheet.data, sheet.updated_at = cts.lines_to_json(lines), _utcnow()
             part = cts.summary_html(self.today, lines, notes, mode)
             part = self._card(part, teams_cards.timesheet_card(self.today, lines, sheet.id, mode, notes=notes,
-                                                               todo=cts.problems(lines)))
+                                                               todo=cts.problems(lines),
+                                                               picks=self._picks_safe(user, ctx)))
         self._mark(store, [message], user.id, "timesheet", part)
         return part
 
@@ -2264,8 +2324,10 @@ class ChatAllocationAgent:
             return None
 
     def prompt_timesheets(self, only: Optional[str] = None) -> List[Dict]:
-        """Evening (cron): ask each TIMESHEET_CHAT_USERS person with a plan today for their timesheet descriptions.
-        Skipped: no plan left to fill, or today's timesheet already started in the chat."""
+        """Evening (cron): ask each TIMESHEET_CHAT_USERS person for today's timesheet: their plan (TaskSprint
+        allocations, else the plan they sent in the chat without yes) to describe, or, with no plan, their work to
+        choose (the card's Project – Task list) or type. Skipped: today's timesheet already started in the chat,
+        or no plan and the TaskSprint timesheet already has entries for today."""
         from database.agent_store import ChatTimesheetDraft
         if is_weekend(self.today) or is_holiday(self.today):
             logger.info(f"{self.today}: weekend or company holiday, no timesheet messages.")
@@ -2286,22 +2348,26 @@ class ChatAllocationAgent:
             for email, user in people:
                 if store.query(ChatTimesheetDraft).filter_by(user_id=user.id, work_date=self.today).first():
                     continue
-                lines, skipped, unclear = self._day_lines(user)
-                if not lines and not unclear:
-                    logger.info(f"{user.name}: nothing left to fill for {self.today}; not asked.")
+                lines, skipped, unclear = self._day_lines(user, store)
+                if not lines and not unclear and skipped:
+                    logger.info(f"{user.name}: today's timesheet already filled in TaskSprint; not asked.")
                     continue
                 html_text = greeting_html(user.name) + cts.prompt_html(self.today, lines, skipped, unclear)
                 results.append({"user": user.name, "lines": len(lines), "reply": html_text})
                 if self.dry_run:
                     print(f"\n--- {user.name} ({email}) ---\n  {html_text}")
                     continue
-                row = self._new_timesheet(store, user, lines)
                 app = self._app_sender(store, email)
+                from services.teams_bot import send_mode
+                if app is None and send_mode() == "bot":
+                    logger.info(f"{user.name}: no LST Ops app and TEAMS_SEND_VIA=bot; not asked.")
+                    continue
+                row = self._new_timesheet(store, user, lines)
                 if app is not None:            # they use the Teams app: the form instead of the text
                     mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
                     sent = app.send_card(email, teams_cards.timesheet_card(
-                        self.today, lines, getattr(row, "id", None), mode, skipped=skipped, unclear=unclear),
-                        html_text)
+                        self.today, lines, getattr(row, "id", None), mode, skipped=skipped, unclear=unclear,
+                        picks=self._picks_safe(user)), html_text)
                 else:
                     sent = teams.send(email, html_text)
                 if not sent.ok:
