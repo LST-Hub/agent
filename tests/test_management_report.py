@@ -238,6 +238,7 @@ class FakeApp:
         return SimpleNamespace(ok=True, error="")
 
 
+@mock.patch.dict(os.environ, {"EMAIL_FALLBACK": "on"})
 class TeamsDeliveryTests(AgentTests):
     def run_via(self, agent, via, to="boss@x.com,ceo@x.com"):
         from agents import management_report_agent as ma

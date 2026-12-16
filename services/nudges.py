@@ -211,7 +211,12 @@ def send(nudges: List[Nudge], today: date, kind: str, test_recipient: str = "", 
     from database.agent_store import NotificationLog
     from services.teams_sender import TeamsSignInError
 
+    from services.teams_bot import email_fallback
+
     def by_email(n: Nudge, why: str) -> None:
+        if not email_fallback():
+            n.status = f"{why}; not sent (EMAIL_FALLBACK off)"
+            return
         ok = bool(email_service and n.email and email_service.send_alert(
             to_email=n.email, subject=n.subject, body=n.html, is_html=True))
         n.status = f"{why}; " + ("email sent" if ok else "email not sent")

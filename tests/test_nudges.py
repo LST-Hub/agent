@@ -1,5 +1,6 @@
 """Approval and description reminders (services/nudges.py, agents/nudge_agent.py)."""
 
+import os
 import unittest
 from datetime import date
 from unittest import mock
@@ -96,6 +97,7 @@ class DescriptionTests(unittest.TestCase):
         self.assertEqual(n.summary, "2 entries, 5 h")
 
 
+@mock.patch.dict(os.environ, {"EMAIL_FALLBACK": "on"})
 class SendTests(unittest.TestCase):
     def items(self):
         return [nudges.Nudge(1, "A Person", "a@x.com", "<p>hi A</p>", subject="S"),

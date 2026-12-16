@@ -1,6 +1,8 @@
 """Unit tests for missing-timesheet reminders on email / Teams. Run with: python -m unittest discover tests"""
 
+import os
 import unittest
+from unittest import mock
 from datetime import date
 
 from services import timesheet_reminders as tr
@@ -64,6 +66,7 @@ def reminders():
             tr.Reminder(4, "Ojas", "Ojas T", "ojas@x.com", missing=[date(2026, 11, 20)])]
 
 
+@mock.patch.dict(os.environ, {"EMAIL_FALLBACK": "on"})
 class ReminderTests(unittest.TestCase):
     def run_deliver(self, channel, sender=None, store=None, test_recipient="", sender_error=None):
         email, store = FakeEmail(), store or FakeStore()
@@ -110,6 +113,15 @@ class ReminderTests(unittest.TestCase):
         rs, email, _, _, note = self.run_deliver("teams", sender_error="login expired")
         self.assertEqual(len(email.sent), 4)
         self.assertIn("by email instead", note)
+
+    def test_fallback_off_means_teams_only(self):
+        with mock.patch.dict(os.environ, {"EMAIL_FALLBACK": "off"}):
+            rs, email, _, _, _ = self.run_deliver("teams", sender=FakeSender(fail_for={"ravi@x.com"}))
+            self.assertEqual(email.sent, [])
+            self.assertTrue(rs[1].status.endswith("not sent"))
+            rs, email, _, _, note = self.run_deliver("teams", sender_error="login expired")
+            self.assertEqual(email.sent, [])
+            self.assertIn("not sent", note)
 
     def test_only_once_per_day(self):
         from database.agent_store import NotificationLog

@@ -227,7 +227,7 @@ def _send_alert(to: List[str], title: str, html_body: str, session) -> None:
     sent_teams = set()
     try:
         from services.teams_bot import make_sender
-        sender = make_sender(session, "auto")
+        sender = make_sender(session)
         for email in to:
             try:
                 if sender.send(email, f"<p><b>⚠️ {title}</b></p>{html_body}").ok:
@@ -237,6 +237,10 @@ def _send_alert(to: List[str], title: str, html_body: str, session) -> None:
     except Exception:
         pass                                  # no Teams set up: email below
     rest = [e for e in to if e not in sent_teams]
+    from services.teams_bot import email_fallback
+    if rest and not email_fallback():
+        logger.warning(f"Alert '{title}' not delivered in Teams to {', '.join(rest)} (EMAIL_FALLBACK off).")
+        rest = []
     if rest:
         from services.email_service import EmailService
         EmailService().send_alert(to_email=rest, subject=f"LST Ops agent: {title}",
@@ -517,14 +521,48 @@ def check(now: datetime = None, session_factory=None) -> List[Dict]:
     return s["missed"]
 
 
+def status_markdown(s: Dict) -> str:
+    """The weekly summary for Teams (services/summaries.py: a card in the app, a message otherwise)."""
+    from services.misreads import WHY
+    from services.summaries import markdown_table
+    t = s["total"]
+    out = [f"Last {s['days']} days (UTC). **AI cost: about ${t['cost']:.2f}** for {t['calls']} calls "
+           f"({t['errors']} errors, {t['tokens']:,} tokens)."]
+    out.append(f"**Missed jobs: {len(s['missed'])}**" if s["missed"] else "**Missed jobs: none**")
+    if s["missed"]:
+        out.append(markdown_table(["Job", "Due", "Last good run"],
+                                  [[m["command"], _t(m["due"]), _t(m["last_ok"])] for m in s["missed"]]))
+    if s["jobs"]:
+        out.append("**Jobs**")
+        out.append(markdown_table(["Command", "Runs", "Failed", "Last run", "Last error"],
+                                  [[j["command"], j["runs"], j["failed"], _t(j["last"]), j["last_error"][:80]]
+                                   for j in s["jobs"]]))
+    if s["features"]:
+        out.append("**AI cost per feature**")
+        out.append(markdown_table(["Feature", "Calls", "Errors", "Cost $"],
+                                  [[f["feature"], f["calls"], f["errors"], f"{f['cost']:.2f}"] for f in s["features"]]))
+    misread = s.get("misread") or []
+    out.append(f"**Possibly misunderstood chat messages: {len(misread)}**")
+    if misread:
+        out.append(markdown_table(["When", "Who", "Why", "Message"],
+                                  [[_t(m["when"]), m["who"], WHY[m["why"]], m["text"][:120]] for m in misread]))
+    return "\n".join(out)
+
+
 def send_status(days: int = 7, session_factory=None) -> bool:
-    """ops-status --send: the weekly summary by email to OPS_ALERT_TO."""
+    """ops-status --send: the weekly summary to OPS_ALERT_TO, in Teams by SUMMARY_VIA (email for the rest)."""
     to = alert_recipients()
     if not to:
         logger.warning("OPS_ALERT_TO is not set; the ops summary is not sent.")
         return False
+    from services import summaries
     from services.email_service import EmailService
     s = collect(days, session_factory=session_factory)
-    return EmailService().send_alert(to_email=to, subject=f"LST Ops agent: weekly summary (AI about "
-                                                         f"${s['total']['cost']:.2f})",
-                                     body=status_html(s), is_html=True)
+    try:
+        summaries.deliver(to, "LST Ops agent: weekly summary", status_markdown(s),
+                          f"LST Ops agent: weekly summary (AI about ${s['total']['cost']:.2f})", status_html(s),
+                          EmailService().send_alert)
+        return True
+    except RuntimeError as exc:
+        logger.error(str(exc))
+        return False

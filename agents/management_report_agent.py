@@ -210,7 +210,8 @@ class ManagementReportAgent:
             missed = self.send_teams(teams_to, cards)
             in_teams = [e for e in teams_to if e not in missed]
             if via == "teams":
-                email_to = missed if test_to else [e for e in to if e in missed]
+                from services.teams_bot import email_fallback
+                email_to = (missed if test_to else [e for e in to if e in missed]) if email_fallback() else []
                 if missed:
                     logger.info(f"Not in the LST Ops app, so by email: {', '.join(missed)}")
         if email_to:
@@ -283,7 +284,7 @@ def _deliver(email: str, cards, text_html: str, sender_factory=None) -> None:
             from services.teams_bot import BotSender, bot_configured, make_sender
             session = get_agent_session()
             app = BotSender(session) if bot_configured() else None
-            other = None if app is not None and app.has(email) else make_sender(session, "auto")
+            other = None if app is not None and app.has(email) else make_sender(session)
         if cards and app is not None and app.has(email):
             for card, fallback in cards:
                 result = app.send_card(email, card, fallback)

@@ -128,8 +128,10 @@ class TeamsPlanCheckAgent:
         else:
             if not settings.get_pm_email():
                 raise ValueError("PM_EMAIL environment variable is not set")
-            if not self.email_service.send_alert(settings.get_pm_email(), subject, body, is_html=True):
-                raise RuntimeError("Failed to send the Teams plan check email")
+            from services import summaries
+            summaries.deliver(settings.get_pm_email(), f"Plan check {today:%a %d-%m-%Y}", self._summary_markdown(result),
+                              subject, body, self.email_service.send_alert,
+                              test_recipient=self.test_recipient)
         logger.info(f"Plan check {today}: {result.expected} expected, {len(result.missing)} not posted, "
                     f"{len(result.over)} over 8 h, {len(result.review)} to review.")
         return result
@@ -191,6 +193,26 @@ class TeamsPlanCheckAgent:
         lines += ['<tr>' + "".join(f'<td style="vertical-align: top;">{c}</td>' for c in row) + '</tr>' for row in rows]
         lines.append('</tbody></table>')
         return "\n".join(lines)
+
+    def _summary_markdown(self, r: PlanCheckResult) -> str:
+        """The same summary for Teams (services/summaries.py turns it into a card or a chat message)."""
+        from services.summaries import markdown_table
+        out = [f"**{r.expected}** expected, **{len(r.missing)}** not posted, {len(r.over)} planned over 8 h"
+               + (f", {len(r.review)} message(s) need review" if r.review else "") + "."]
+        if r.note:
+            out.append(r.note)
+        out.append(f"**Not posted ({len(r.missing)})**")
+        out.append(markdown_table(["Person", "Teams reminder"], [[m.name, m.status] for m in r.missing])
+                   if r.missing else "Everyone has posted.")
+        if r.over:
+            out.append(f"**Planned over 8 h ({len(r.over)})**")
+            out.append(markdown_table(["Person", "Planned", "Plan"], [
+                [o["userName"], _h(o["seconds"]), ", ".join(f"{p} {_h(s)}" for p, s in o["projects"])] for o in r.over]))
+        if r.review:
+            out.append(f"**Needs review ({len(r.review)})**")
+            out.append(markdown_table(["Sent", "By", "Reason"], [[f"{i.sent_at:%H:%M}", i.sender, i.reason]
+                                                                  for i in r.review]))
+        return "\n".join(out)
 
     def _build_summary(self, r: PlanCheckResult) -> str:
         e = html.escape

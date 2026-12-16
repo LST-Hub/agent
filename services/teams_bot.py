@@ -77,6 +77,12 @@ def send_mode() -> str:
     return mode if mode in SEND_MODES else "user"
 
 
+def email_fallback() -> bool:
+    """EMAIL_FALLBACK=on: a reminder / summary / alert that Teams could not deliver is emailed instead.
+    Default off: Teams only (the failure is logged and shown in the run's status)."""
+    return (os.getenv("EMAIL_FALLBACK") or "off").strip().lower() in ("on", "1", "true", "yes")
+
+
 def safe_service_url(url: str) -> bool:
     try:
         u = urlparse(url or "")

@@ -73,6 +73,9 @@ def deliver(reminders: List[Reminder], today: date, channel: str, email_service,
     if channel not in CHANNELS:
         raise ValueError(f"TIMESHEET_REMINDER_CHANNEL must be one of {CHANNELS}, got '{channel}'")
 
+    from services.teams_bot import email_fallback
+    fallback = email_fallback()
+
     def send_email(r: Reminder) -> bool:
         if not r.email:
             return False
@@ -96,6 +99,11 @@ def deliver(reminders: List[Reminder], today: date, channel: str, email_service,
         try:
             sender = sender_factory(store)
         except TeamsSignInError as exc:
+            if not fallback:
+                logger.error(f"Teams timesheet reminders not sent ({exc}); EMAIL_FALLBACK off, so no email.")
+                for r in reminders:
+                    r.status = "Teams login problem; not sent"
+                return f"Teams login problem ({exc}); reminders not sent."
             logger.error(f"Teams timesheet reminders not sent ({exc}); falling back to email.")
             for r in reminders:
                 r.status = "Teams login problem; " + ("email sent" if send_email(r) else "email failed")
@@ -131,6 +139,9 @@ def deliver(reminders: List[Reminder], today: date, channel: str, email_service,
                 r.status = "Teams sent"
                 if channel == "both":
                     r.status += "; " + ("email sent" if send_email(r) else "email failed")
+            elif not fallback and channel == "teams":
+                logger.warning(f"Teams timesheet reminder for {r.name} failed: {error} (EMAIL_FALLBACK off).")
+                r.status = f"Teams failed ({error}); not sent"
             else:
                 logger.warning(f"Teams timesheet reminder for {r.name} failed: {error}; sending email.")
                 r.status = f"Teams failed ({error}); " + ("email sent" if send_email(r) else "email failed")

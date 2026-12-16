@@ -121,6 +121,12 @@ Teams login) lives in its own PostgreSQL `agent-db`.
   - `WEEKLY_STATUS_WORKBOOK_URL`: SharePoint link to the status workbook; each week becomes a new tab (uses the
     `TENANT_ID` / `CLIENT_ID` / `CLIENT_SECRET` app, which needs write access to that file).
   - `PM_EMAIL`: summary report recipients.
+  - `SUMMARY_VIA` (teams by default | email | both): the 11:00 plan-check summary (to `PM_EMAIL`) and the weekly ops
+    summary (`ops-status --send`, to `OPS_ALERT_TO`) go to Teams (`services/summaries.py`: a card in the LST Ops app,
+    or the signed-in account as `TEAMS_SEND_VIA` allows). In Teams test mode the Teams copy goes to the test recipient.
+  - `EMAIL_FALLBACK` (off by default | on): with on, a Teams reminder, summary, alert or management report that Teams
+    could not deliver is emailed instead; off = Teams only (logged as not sent). `TIMESHEET_REMINDER_CHANNEL=email|both`
+    and `SUMMARY_VIA=email|both` still email on purpose.
   - `OPS_ALERT_TO`: who gets failure / missed-job alerts and the weekly ops summary (`ops-status`; empty = none).
   - Test recipients and email transport settings (`EMAIL_TRANSPORT` smtp|graph, `GRAPH_SENDER_MAILBOX`).
   - Teams app: `BOT_APP_ID`, `BOT_APP_PASSWORD` (secret), `BOT_TENANT_ID` (default `TENANT_ID`), `BOT_HOST`,
