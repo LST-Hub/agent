@@ -915,3 +915,23 @@ class ChatUsersOnIgnoreIdTests(unittest.TestCase):
                 mock.patch.object(ca.settings, "ignore_ids", "59"):
             people = ca.ChatAllocationAgent(dry_run=True, today=TODAY)._load_people(["sanket@x.com", "old@x.com"])
         self.assertEqual([(e, u.id) for e, u in people], [("sanket@x.com", 59)])     # not active: skipped
+
+
+class PersonAlertTests(unittest.TestCase):
+    def test_alert_only_after_three_failed_rounds_in_a_row(self):
+        from agents import chat_allocation_agent as ca
+        ca.PERSON_FAILS.clear()
+        agent = ca.ChatAllocationAgent(teams=FakeTeams([]), store=FakeStore(), today=TODAY)
+        sent = []
+        with mock.patch.object(ca.ChatAllocationAgent, "_handle_person", side_effect=RuntimeError("504 Gateway Timeout")), \
+                mock.patch.object(ca.ChatAllocationAgent, "_lock", lambda s, st, take=True: True), \
+                mock.patch("services.observability.alert", lambda key, title, body, **kw: sent.append(title)):
+            for _ in range(2):
+                agent.run(people=[("varad@x.com", User())])
+            self.assertEqual(sent, [])
+            agent.run(people=[("varad@x.com", User())])
+            self.assertEqual(len(sent), 1)
+        with mock.patch.object(ca.ChatAllocationAgent, "_handle_person", return_value=None), \
+                mock.patch.object(ca.ChatAllocationAgent, "_lock", lambda s, st, take=True: True):
+            agent.run(people=[("varad@x.com", User())])
+        self.assertNotIn("varad@x.com", ca.PERSON_FAILS)

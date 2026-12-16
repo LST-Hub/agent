@@ -160,6 +160,10 @@ def pc_is_undo(text: str) -> bool:
 UNDO_DAYS = 30          # a PM's "undo" reaches their changes of the last 30 days, newest first
 UNDO_HINT = "<p>Made a mistake? Send <b>undo</b> to put it back.</p>"
 
+PERSON_FAILS: Dict[str, int] = {}     # email -> failed rounds in a row (this process)
+PERSON_ALERT_AFTER = 3
+
+
 class ChatAllocationAgent:
     def __init__(self, dry_run: bool = False, today: Optional[date] = None,
                  teams=None, client=None, extractor=None, store=None, intents=None, writer=None, ack=None,
@@ -268,12 +272,16 @@ class ChatAllocationAgent:
             for email, user in people:
                 try:
                     results.append(self._handle_person(store, teams, email, user))
+                    PERSON_FAILS.pop(email, None)
                 except Exception as exc:    # one person's problem must not stop the others
                     logger.exception(f"chat-allocations failed for {email}")
-                    if not self.dry_run:
+                    PERSON_FAILS[email] = PERSON_FAILS.get(email, 0) + 1
+                    # one failed round is usually a short Microsoft Graph hiccup (e.g. 504): alert only when
+                    # the same person's chat fails PERSON_ALERT_AFTER rounds in a row
+                    if not self.dry_run and PERSON_FAILS[email] >= PERSON_ALERT_AFTER:
                         from services.observability import alert
                         alert(f"chat-person:{email}", f"The Agent chat could not answer {email}",
-                              f"{type(exc).__name__}: {exc}")
+                              f"{PERSON_FAILS[email]} rounds in a row. {type(exc).__name__}: {exc}")
                     if hasattr(store, "rollback"):
                         store.rollback()
             return [r for r in results if r]
