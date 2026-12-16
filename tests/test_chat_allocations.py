@@ -210,6 +210,12 @@ class TaskSprintClientTests(unittest.TestCase):
         self.assertEqual(kw["json"], {"projectId": 7, "date": "2026-11-27", "repetationType": "DontRepeat",
                                       "tasksData": [{"employeeId": 60, "taskId": 11, "duration": 7200}]})
 
+    def test_own_plan_sends_notify_false(self):
+        http = FakeHttp()
+        c = TaskSprintClient("https://ts.example/", "agent@x.com", "pw", http=http)
+        c.create_allocation(7, TODAY, [{"employeeId": 60, "taskId": 11, "seconds": 7200}], notify=False)
+        self.assertIs(http.calls[-1][2]["json"]["notify"], False)
+
     def test_login_failure(self):
         c = TaskSprintClient("https://ts.example", "agent@x.com", "bad", http=FakeHttp(login_ok=False))
         with self.assertRaises(TaskSprintError):
@@ -276,10 +282,11 @@ class FakeClient:
     def __init__(self, fail_projects=()):
         self.created, self.fail = [], set(fail_projects)
 
-    def create_allocation(self, project_id, day, tasks):
+    def create_allocation(self, project_id, day, tasks, notify=True):
         if project_id in self.fail:
             raise TaskSprintError("POST /resource-allocation: 500")
         self.created.append((project_id, day, tasks))
+        self.notify = notify
 
 
 class FakeQuery:
@@ -389,6 +396,7 @@ class AgentTests(unittest.TestCase):
         _, teams2, client2, _ = self.run_agent(history, rows, store=store)
         self.assertEqual(sorted(c[0] for c in client2.created), [1, 2])
         self.assertEqual(client2.created[0][2][0]["employeeId"], 60)
+        self.assertIs(client2.notify, False)                      # own plan: TaskSprint sends no email
         self.assertIn("Saved your plan", teams2.sent[0][1])
         self.assertEqual(store.of("ChatPendingPlan")[0].status, "confirmed")
 

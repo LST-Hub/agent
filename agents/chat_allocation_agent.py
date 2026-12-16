@@ -136,8 +136,9 @@ def write_plan(client, today: date, user_id: int, plan: ChatPlan) -> ChatPlan:
     saved: List[AllocationRow] = []
     for project_id, rows in by_project.items():
         try:
+            # The person's own plan: no TaskSprint email (only allocations made by a PM send one).
             client.create_allocation(project_id, today, [{"employeeId": user_id, "taskId": r.task_id, "seconds": r.seconds}
-                                                         for r in rows])
+                                                         for r in rows], notify=False)
             saved.extend(rows)
         except (TaskSprintError, OSError) as exc:
             logger.error(f"TaskSprint refused the allocation for user {user_id}, project {project_id}: {exc}")
@@ -1342,8 +1343,10 @@ class ChatAllocationAgent:
             d = date.fromisoformat(day)
             before = self._allocation_ids(group, d)
             try:
+                # A PM allocating someone else: TaskSprint emails them; their own rows: no email.
                 client.create_allocation(pid, d, [{"employeeId": r["user_id"], "taskId": r["task_id"],
-                                                   "seconds": r["seconds"]} for r in group])
+                                                   "seconds": r["seconds"]} for r in group],
+                                         notify=any(r["user_id"] != user.id for r in group))
             except TaskSprintError as exc:
                 logger.error(f"Allocating on {group[0]['project']} {day} for {user.name} failed: {exc}")
                 failed.append(f"{group[0]['project']} on {d:%a %d %b}: {exc}{pc_access_note(str(exc))}")

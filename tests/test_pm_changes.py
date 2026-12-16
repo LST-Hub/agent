@@ -206,7 +206,7 @@ class FakeChangeClient:
         self._do("update_project", project_id, dict(changes))
         return {}
 
-    def create_allocation(self, project_id, day, tasks):
+    def create_allocation(self, project_id, day, tasks, notify=True):
         self._do("allocate", project_id, day.isoformat(), [(t["employeeId"], t["taskId"], t["seconds"]) for t in tasks])
 
     def delete_allocation(self, allocation_id):

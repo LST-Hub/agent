@@ -74,7 +74,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
 - **The TaskSprint DB is read-only.** Never write to it. For questions use `scripts/pm_query.py`; it only allows SELECT.
   The only TaskSprint writes go through the TaskSprint API as the agent account (`TASKSPRINT_URL`,
   `TASKSPRINT_AGENT_EMAIL`, `TASKSPRINT_AGENT_PASSWORD`), from the Agent chat (`chat-allocations` / bot), and each one is
-  in the audit log: allocations after the person replies yes (TaskSprint emails the person); putting someone on a
+  in the audit log: allocations after the person replies yes (no TaskSprint email: the agent sends `notify: false`; only a PM allocating someone else emails them); putting someone on a
   project or task, or creating the missing task, after the PM replies **add** to the agent's request; creating a new
   project and its tasks after a PM describes it (**new project** ...) and replies yes (`services/pm_changes.py`);
   inviting a new TaskSprint user after a PM in `CHAT_CHANGE_PM_IDS` or management fills in **new user** and

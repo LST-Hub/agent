@@ -100,11 +100,12 @@ class TaskSprintClient:
             params["allocatedUserId"] = user_id
         return self._call("GET", "/resource-allocation", params=params) or []
 
-    def create_allocation(self, project_id: int, day: date, tasks: List[Dict]) -> None:
+    def create_allocation(self, project_id: int, day: date, tasks: List[Dict], notify: bool = True) -> None:
         """
         One-day allocation ("Don't Repeat") on one project. tasks: [{"employeeId", "taskId", "seconds"}].
-        TaskSprint emails each employee about the allocation. Never retried automatically: a failure
-        after TaskSprint saved the rows would otherwise create them twice.
+        TaskSprint emails each employee about the allocation, unless notify is False: then "notify": false is
+        sent, which TaskSprint honours for the agent account only (a person's own confirmed plan: no email).
+        Never retried automatically: a failure after TaskSprint saved the rows would otherwise create them twice.
         """
         if not tasks:
             return
@@ -115,6 +116,8 @@ class TaskSprintClient:
             "tasksData": [{"employeeId": int(t["employeeId"]), "taskId": int(t["taskId"]),
                            "duration": int(t["seconds"])} for t in tasks],
         }
+        if not notify:
+            body["notify"] = False
         from services import audit
         employees = sorted({t["employeeId"] for t in body["tasksData"]})
         try:
