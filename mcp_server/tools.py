@@ -387,16 +387,25 @@ MANUAL_LOG_KIND = "teams_plan_reminder_manual"
 
 def resolve_person(query: str, users: List) -> object:
     """One active TaskSprint user for a name, part of a name or an email; a readable error otherwise."""
-    q = (query or "").strip().lower()
+    import difflib
+
+    def plain(value) -> str:          # TaskSprint names can hold double spaces ("Pranali  Pawar")
+        return " ".join((value or "").lower().split())
+
+    q = plain(query)
     if not q:
         raise ValueError("Give the person's name.")
-    exact = [u for u in users if q in ((u.email or "").lower(), (u.name or "").strip().lower())]
+    exact = [u for u in users if q in ((u.email or "").strip().lower(), plain(u.name))]
     if len(exact) == 1:
         return exact[0]
-    partial = exact or [u for u in users if q in (u.name or "").lower()]
+    partial = exact or [u for u in users if q in plain(u.name)]
     if len(partial) == 1:
         return partial[0]
     if not partial:
+        # a small spelling slip ("pranali pawer"): only when exactly one full name is that close
+        close = [u for u in users if difflib.SequenceMatcher(None, q, plain(u.name)).ratio() >= 0.85]
+        if len(close) == 1:
+            return close[0]
         raise ValueError(f"No active TaskSprint person matches '{query}'.")
     names = ", ".join(sorted(u.name for u in partial)[:10])
     raise ValueError(f"'{query}' matches several people ({names}); use the full name.")

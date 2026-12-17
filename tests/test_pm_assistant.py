@@ -250,6 +250,16 @@ class PmDataTests(unittest.TestCase):
         self.assertEqual(by["PV Vasanth"]["billable_projects"], [])
         self.assertNotIn("billable_resource", by["PV Vasanth"])          # LST does not mark people as billable
 
+    def test_pm_finds_themselves_by_name_but_is_not_added_to_lists(self):
+        """Varad is the PM, not a member of his projects: "my role" works, "everyone" lists stay members only."""
+        d = self.data()
+        d.ctx["projects"] = {1: {"name": PROJECTS[1], "billable": 1, "pmName": "Varad Khaire"}}
+        me = d.people(people=["varad  khaire"])["people"]
+        self.assertEqual([(x["person"], x["pm_of"]) for x in me], [("Varad Khaire", [PROJECTS[1]])])
+        self.assertNotIn("Varad Khaire", [x["person"] for x in d.people()["people"]])
+        with self.assertRaises(ValueError):
+            d.people(people=["Outside Person"])                           # others still only members
+
     def test_forecast_keeps_a_pm_to_their_people_and_projects(self):
         from mcp_server import tools
         fake = {"per_person": [

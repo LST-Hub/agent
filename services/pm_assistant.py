@@ -214,6 +214,7 @@ class PmData:
         self._session_factory = session_factory
         self._pending_plans = pending_plans or (lambda day: {})
         self._users = None
+        self._me = None                        # the asker as a TaskSprint user (found by _load)
         self._similar: Dict[int, str] = {}     # projects whose names contain the one asked for (not counted)
         self._members = None
         self.calls: List[Dict] = []            # lookups used (for the audit log)
@@ -255,6 +256,7 @@ class PmData:
         finally:
             session.close()
         ignored = set(settings.get_ignore_id_list())
+        self._me = next((u for u in users if u.id == getattr(self.user, "id", None)), None)
         self._users = {u.id: u for u in users if u.id not in ignored}
         self._members = None if self.manager else {uid for _, uid in pairs if uid in self._users}
 
@@ -272,6 +274,8 @@ class PmData:
             return None
         from mcp_server.tools import resolve_person
         pool = list(self.visible_people().values())
+        if self._me is not None and all(u.id != self._me.id for u in pool):
+            pool.append(self._me)          # the asker by name ("my role"), even when not a member of their projects
         picked = {}
         for n in names:
             try:
@@ -565,7 +569,7 @@ class PmData:
                 pm_of[p["pmName"]].append(p["name"])
         out = []
         for uid in ids[:MAX_PEOPLE]:
-            u = self._users.get(uid)
+            u = self._users.get(uid) or (self._me if self._me is not None and self._me.id == uid else None)
             if u is None:
                 continue
             member_of = sorted(projects_of.get(uid, []))

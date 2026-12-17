@@ -228,6 +228,19 @@ class PlanReminderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No active"):
             tools.resolve_person("nobody", self.users)
 
+    def test_resolve_person_double_space_and_small_typo(self):
+        from types import SimpleNamespace as U
+        users = self.users + [U(id=117, name="Pranali  Pawar", firstName="Pranali", email="pranali@lst.com"),
+                              U(id=26, name="Alka  Pawar", firstName="Alka", email="alka@lst.com")]
+        self.assertEqual(tools.resolve_person("pranali pawar", users).id, 117)     # TaskSprint's double space
+        self.assertEqual(tools.resolve_person("Pranali  Pawar", users).id, 117)
+        self.assertEqual(tools.resolve_person("pranali pawer", users).id, 117)     # one letter off
+        self.assertEqual(tools.resolve_person("poonam kalee", users).id, 3)
+        with self.assertRaisesRegex(ValueError, "several people"):
+            tools.resolve_person("pawar", users)
+        with self.assertRaisesRegex(ValueError, "No active"):
+            tools.resolve_person("prakash pawar", users)                           # not close enough
+
     def test_sends_the_fixed_text_without_who_asked(self):
         out, sender, _ = self.run_remind(["poonam"])
         self.assertEqual(sender.sent[0][0], "poonam@lst.com")
