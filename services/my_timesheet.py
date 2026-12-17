@@ -27,7 +27,10 @@ _VIEW = re.compile(
     r"^(please |pls |hi |hello )*"
     r"((show|view|see|check|get|send|give|share|list|display)( me)? |(what|whats|what s|how many|how much)"
     r"( is| are| were| was)? )?"
-    r"(all )?my (own )?(time ?sheets?|time ?sheet entries|entries|logged hours|hours logged|hours|logs?|log)"
+    r"(all )?my (own )?"
+    r"(?P<pre>((last|this|previous|past) )?(yesterday|today|week|month|monday|tuesday|wednesday|thursday|friday"
+    r"|saturday|sunday|mon|tue|wed|thu|fri)(s| s)? )?"
+    r"(time ?sheets?|time ?sheet entries|entries|logged hours|hours logged|hours|logs?|log)"
     r"(?P<rest>( .*)?)$")
 _LOGGED = re.compile(
     r"^(please |pls )?(what|how much|how many hours|how many hrs)( time)? (did|have|has) i "
@@ -147,7 +150,9 @@ def view_request(text: str, today: date) -> Optional[Period]:
     m = _VIEW.match(key) or _LOGGED.match(key)
     if not m:
         return None
-    return period_for(m.group("rest").strip(), today)
+    pre = (m.groupdict().get("pre") or "").strip()      # "my yesterday's timesheet": the period before the noun
+    pre = re.sub(r"( s|s)$", "", pre)                     # yesterday's / yesterdays -> yesterday
+    return period_for(f"{pre} {m.group('rest').strip()}".strip(), today)
 
 
 def collect(rows: Sequence[Dict], period: Period, today: date, user_id: int) -> MyTimesheet:

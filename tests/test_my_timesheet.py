@@ -32,6 +32,14 @@ class ViewRequestTests(unittest.TestCase):
         self.assertEqual(self.period("show me my timesheet last month"), (date(2026, 11, 1), date(2026, 11, 30)))
         self.assertEqual(self.period("what did I log yesterday"), (date(2026, 12, 16),) * 2)
 
+    def test_period_before_the_word_timesheet(self):
+        for text in ("what was my yesterdays timesheet", "what was my yesterday's timesheet", "my yesterday timesheet"):
+            self.assertEqual(self.period(text), (date(2026, 12, 16),) * 2, text)
+        self.assertEqual(self.period("show my last week timesheet"), (date(2026, 12, 7), date(2026, 12, 13)))
+        self.assertEqual(self.period("my last week's hours"), (date(2026, 12, 7), date(2026, 12, 13)))
+        self.assertEqual(self.period("my monday's timesheet"), (date(2026, 12, 14),) * 2)
+        self.assertIsNone(mts.view_request("my project timesheet", TODAY))
+
     def test_weekdays_and_dates(self):
         self.assertEqual(self.period("my timesheet from last Thursday"), (date(2026, 12, 10),) * 2)
         self.assertEqual(self.period("my timesheet monday"), (date(2026, 12, 14),) * 2)

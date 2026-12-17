@@ -293,7 +293,8 @@ PM_HELP_HTML = ("<p>As a PM you can send me, in your own words:</p><ul>"
                 "<li><b>who hasn't filled timesheets</b> last week</li></ul>"
                 "<p>Your own plan works as usual: Project - Task - Hours, then yes; <b>my timesheet</b> (or "
                 "<b>my timesheet last week</b>) shows what you logged.</p>")
-NOT_A_PM_HTML = "<p>That command is for project managers. Send <b>my tasks</b> or post today's plan.</p>"
+NOT_A_PM_HTML = ("<p>That command is for project managers. Send <b>my tasks</b>, <b>my timesheet</b> (or "
+                 "<b>my timesheet yesterday</b> / <b>last week</b>) or post today's plan.</p>")
 
 
 # Common wordings matched without AI (fast and certain); anything else goes to the AI classifier
