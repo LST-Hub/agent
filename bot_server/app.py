@@ -91,11 +91,31 @@ class Worker:
             if conv is None:
                 return
             if kind == "welcome":
-                bot.send(email, tb.welcome_html(conv.name, allowed_email(conv) is not None))
+                self._welcome(store, bot, conv)
             elif kind == "message":
                 self._message(store, bot, conv)
         finally:
             store.close()
+
+    def _welcome(self, store, bot: tb.BotSender, conv):
+        """The role-based menu card (services/bot_menu.py) for people the chat is on for; else the short text."""
+        listed = allowed_email(conv)
+        got = None
+        if listed is not None:
+            try:
+                from agents.chat_allocation_agent import ChatAllocationAgent, office_today
+                factory = self.agent_factory or ChatAllocationAgent
+                agent = factory(teams=tb.BotChat(store, bot), client=self._client, ack=False, lock_key=BOT_LOCK_KEY,
+                                store=store, today=self.today() if self.today else office_today())
+                got = agent.welcome(listed) if hasattr(agent, "welcome") else None
+            except Exception:
+                logger.exception(f"Teams app: welcome card for {conv.email} failed; sending the text")
+        if got is None:
+            bot.send(conv.email, tb.welcome_html(conv.name, listed is not None))
+            return
+        card, part, quick = got
+        bot.suggest(conv.email, quick)
+        bot.send_card(conv.email, card, part)
 
     def _message(self, store, bot: tb.BotSender, conv):
         listed = allowed_email(conv)

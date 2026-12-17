@@ -49,7 +49,7 @@ from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
 from services.management_report import is_report_request as mr_is_report_request
 from services import guardrails
 from services import chat_timesheets as cts
-from services import my_timesheet
+from services import bot_menu, my_timesheet
 from services import teams_cards
 from services import pm_commands as pmc
 
@@ -377,6 +377,10 @@ class ChatAllocationAgent:
                                  result="messages paused")
                     parts.append(note)
                 continue
+            if self._cards_ok and bot_menu.is_menu_request(m.text):   # "menu" / "help" in the app: buttons
+                flush()
+                parts.append(self._menu(store, user, m, ctx, timesheet_on))
+                continue
             asked = my_timesheet.view_request(m.text, self.today)   # "my timesheet [period]": own entries, read only
             if asked is not None:
                 flush()
@@ -554,6 +558,8 @@ class ChatAllocationAgent:
         if self.dry_run:
             print(f"\n--- {user.name} ({email}): {len(new)} new message(s) ---\n  reply: {result['reply']}")
             return result
+        if self._cards_ok and hasattr(teams, "suggest") and bot_menu.suggestions_on():
+            teams.suggest(email, bot_menu.suggestions(ctx["role"]))     # quick replies for the person's role
         for kind, value in steps:
             if kind == "text":
                 sent = teams.send(email, value)
@@ -564,6 +570,29 @@ class ChatAllocationAgent:
                 if not sent.ok:
                     logger.error(f"Card to {email} not sent: {sent.error}")
         return result
+
+    def _menu_for(self, user, ctx, timesheet_on: bool, welcome: bool = False):
+        change = user.id in set(settings.get_chat_change_pm_ids())
+        return bot_menu.for_person(user.name, ctx["role"], timesheet_on, change and bool(ctx["managed"]),
+                                   change or bool(ctx["manager"]), welcome)
+
+    def _menu(self, store, user, message, ctx, timesheet_on: bool) -> str:
+        """'menu' / 'help' in the Teams app: the person's commands as buttons (role-based)."""
+        card, part = self._menu_for(user, ctx, timesheet_on)
+        self._card(part, card)
+        self._mark(store, [message], user.id, "menu", part)
+        return part
+
+    def welcome(self, email: str) -> Optional[tuple]:
+        """(card, fallback html, quick replies) greeting a person who just installed the app, or None when they
+        are not a TaskSprint person."""
+        people = self._load_people([email])
+        if not people:
+            return None
+        email, user = people[0]
+        ctx = self._context(user)
+        card, part = self._menu_for(user, ctx, email in set(settings.get_timesheet_chat_users()), welcome=True)
+        return card, part, (bot_menu.suggestions(ctx["role"]) if bot_menu.suggestions_on() else [])
 
     def _card(self, part: str, card: Dict, replace: bool = True) -> str:
         """Send this card with the reply where the chat can show cards (the Teams app). replace: the card says

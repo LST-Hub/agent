@@ -327,9 +327,27 @@ class BotSender:
     def __init__(self, session, connector: BotConnector = None):
         self.session = session
         self.connector = connector or BotConnector()
+        self._suggested: Dict[str, List[Dict]] = {}     # conversation id -> quick-reply buttons (services/bot_menu)
 
     def has(self, email: str) -> bool:
         return find_conversation(self.session, email) is not None
+
+    def suggest(self, recipient_email: str, actions: List[Dict]) -> None:
+        """Quick-reply buttons for the messages this sender sends to the person from now on (Teams shows the
+        last message's, above the message box)."""
+        conv = find_conversation(self.session, recipient_email)
+        if conv is not None:
+            if actions:
+                self._suggested[conv.conversation_id] = list(actions)
+            else:
+                self._suggested.pop(conv.conversation_id, None)
+
+    def _with_suggestions(self, conv, activity: Dict) -> Dict:
+        actions = self._suggested.get(conv.conversation_id)
+        if actions:
+            activity["suggestedActions"] = {"to": [conv.teams_user_id] if conv.teams_user_id else [],
+                                            "actions": actions}
+        return activity
 
     def send(self, recipient_email: str, html_text: str) -> SendResult:
         from services import audit
@@ -342,8 +360,8 @@ class BotSender:
         conv = find_conversation(self.session, recipient_email)
         if conv is None:
             return SendResult(False, f"{recipient_email} has not installed the {APP_NAME} app in Teams")
-        result = self.connector.send(conv.service_url, conv.conversation_id,
-                                     {"type": "message", "textFormat": "xml", "text": html_text})
+        result = self.connector.send(conv.service_url, conv.conversation_id, self._with_suggestions(
+            conv, {"type": "message", "textFormat": "xml", "text": html_text}))
         if result.ok:
             from services.audit import plain
             save_message(self.session, f"out:{uuid.uuid4().hex}", conv.email, False, APP_NAME,
@@ -359,9 +377,9 @@ class BotSender:
         if conv is None:
             result = SendResult(False, f"{recipient_email} has not installed the {APP_NAME} app in Teams")
         else:
-            result = self.connector.send(conv.service_url, conv.conversation_id,
-                                         {"type": "message", "summary": plain(fallback_html, limit=200),
-                                          "attachments": [attachment(card)]})
+            result = self.connector.send(conv.service_url, conv.conversation_id, self._with_suggestions(
+                conv, {"type": "message", "summary": plain(fallback_html, limit=200),
+                       "attachments": [attachment(card)]}))
             if result.ok:
                 save_message(self.session, f"out:{uuid.uuid4().hex}", conv.email, False, APP_NAME,
                              plain(fallback_html, limit=4000))
@@ -407,6 +425,9 @@ class RoutedSender:
         login = self.session.get(TeamsSenderLogin, 1)
         rest = f"the Teams account of {login.display_name}" if login else "nobody (no teams-signin)"
         return f"{self.bot.sender_name} (people without it: {rest})"
+
+    def suggest(self, recipient_email: str, actions: List[Dict]) -> None:
+        self.bot.suggest(recipient_email, actions)
 
     def send_card(self, recipient_email: str, card: Dict, fallback_html: str) -> SendResult:
         """The card for people who installed the app; the text for the rest."""
@@ -469,6 +490,10 @@ class BotChat:
 
     def send(self, to: str, html_text: str) -> SendResult:
         return self.sender.send(to, html_text)
+
+    def suggest(self, to: str, actions: List[Dict]) -> None:
+        if hasattr(self.sender, "suggest"):
+            self.sender.suggest(to, actions)
 
     def send_card(self, to: str, card: Dict, fallback_html: str) -> SendResult:
         if hasattr(self.sender, "send_card"):

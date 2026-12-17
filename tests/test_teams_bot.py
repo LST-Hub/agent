@@ -229,8 +229,63 @@ class WorkerTests(Base):
     def test_welcome(self):
         self.install()
         with mock.patch("config.settings.settings.chat_allocation_users", "sachin@lst.com"):
-            self.worker().handle("welcome", "sachin@lst.com")
+            self.worker(agent_factory=lambda **kw: object()).handle("welcome", "sachin@lst.com")
         self.assertIn("Project - Task - Hours", self.connector.texts()[0])
+
+    def test_welcome_card_with_the_persons_menu_and_quick_replies(self):
+        self.install()
+        quick = [{"type": "imBack", "title": "Menu", "value": "menu"}]
+
+        class FakeAgent:
+            def __init__(self, **kw):
+                pass
+
+            def welcome(self, email):
+                return {"type": "AdaptiveCard", "body": []}, "<p>Hi Sachin, I am LST Ops</p>", quick
+
+        with mock.patch("config.settings.settings.chat_allocation_users", "sachin@lst.com"):
+            self.worker(agent_factory=FakeAgent).handle("welcome", "sachin@lst.com")
+        (_, act), = self.connector.sent
+        self.assertEqual(act["attachments"][0]["content"]["type"], "AdaptiveCard")
+        self.assertEqual(act["suggestedActions"]["actions"], quick)
+
+    def test_welcome_falls_back_to_text_when_the_card_fails(self):
+        self.install()
+
+        class Broken:
+            def __init__(self, **kw):
+                pass
+
+            def welcome(self, email):
+                raise RuntimeError("db down")
+
+        with mock.patch("config.settings.settings.chat_allocation_users", "sachin@lst.com"):
+            self.worker(agent_factory=Broken).handle("welcome", "sachin@lst.com")
+        self.assertIn("Project - Task - Hours", self.connector.texts()[0])
+
+    def test_not_listed_gets_the_short_welcome(self):
+        self.install()
+        with mock.patch("config.settings.settings.chat_allocation_users", "someone@lst.com"):
+            self.worker(agent_factory=lambda **kw: self.fail("no agent needed")).handle("welcome", "sachin@lst.com")
+        self.assertNotIn("Project - Task - Hours", self.connector.texts()[0])
+
+    def test_quick_replies_go_with_every_message_to_that_person_only(self):
+        self.connector.email = "rohan@lst.com"
+        tb.remember_conversation(self.session, activity("installationUpdate", action="add", conv="a:conv2",
+                                                        user="29:user2"),
+                                 self.connector.member(SERVICE, "a:conv2", "29:user2"))
+        self.install()
+        bot = tb.BotSender(self.session, self.connector)
+        quick = [{"type": "imBack", "title": "Menu", "value": "menu"}]
+        bot.suggest("sachin@lst.com", quick)
+        bot.send("sachin@lst.com", "a")
+        bot.send_card("sachin@lst.com", {"type": "AdaptiveCard"}, "<p>b</p>")
+        bot.send("rohan@lst.com", "c")
+        acts = [a for _, a in self.connector.sent]
+        self.assertEqual([a.get("suggestedActions", {}).get("actions") for a in acts], [quick, quick, None])
+        bot.suggest("sachin@lst.com", [])
+        bot.send("sachin@lst.com", "d")
+        self.assertNotIn("suggestedActions", self.connector.sent[-1][1])
 
     def test_not_enabled(self):
         self.install()

@@ -68,6 +68,7 @@ SECTIONS = [
         ("BOT_APP_ID", "The bot's app ID (Teams Developer Portal / Azure Bot)"),
         ("BOT_APP_PASSWORD", "[secret] The bot's client secret"),
         ("BOT_APP_TYPE", "SingleTenant (default, Developer Portal bots) or MultiTenant (old registrations)"),
+        ("BOT_SUGGESTIONS", "on (default) = 3 role-based quick-reply buttons on every app reply; off = none"),
         ("BOT_TENANT_ID", "Tenant of the bot (default TENANT_ID)"),
         ("BOT_APP_WEBSITE", "Website link in the Teams app package"),
     ]),
