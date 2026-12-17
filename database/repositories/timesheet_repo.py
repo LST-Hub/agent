@@ -245,6 +245,23 @@ class TimesheetRepository(BaseRepository[Timesheet]):
         result = self.session.execute(query, params).fetchall()
         return [dict(row._mapping) for row in result]
 
+    def get_user_entries(self, user_id: int, start_date: date, end_date: date, limit: int = 500) -> List[dict]:
+        """One person's own timesheet entries ('my timesheet' in the Agent chat), rejected ones included."""
+        query = text("""
+            SELECT t.date, COALESCE(p.name, 'Idle') AS projectName, k.name AS taskName,
+                   t.duration AS seconds, t.description, t.status, t.rejected
+            FROM Timesheet t
+            LEFT JOIN Project p ON p.id = t.projectId AND p.workspaceId = 3
+            LEFT JOIN Task k ON k.id = t.taskId AND k.workspaceId = 3
+            WHERE t.workspaceId = 3 AND t.createdById = :user_id
+            AND t.date >= :start_date AND t.date <= :end_date
+            ORDER BY t.date, t.id
+            LIMIT :limit
+        """)
+        result = self.session.execute(query, {"user_id": int(user_id), "start_date": start_date,
+                                              "end_date": end_date, "limit": int(limit)}).fetchall()
+        return [dict(row._mapping) for row in result]
+
     def get_user_day_submitted_totals(self, start_date: date, end_date: date) -> List[dict]:
         """
         Logged seconds per active user and date, with the part still in Draft (rejected excluded).

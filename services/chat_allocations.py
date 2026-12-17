@@ -358,7 +358,8 @@ NOTHING_WAITING_HTML = ("<p>There is no plan waiting to be saved. Send today's p
 CANCELLED_HTML = "<p>OK, that plan was not saved. Send the corrected plan when you are ready.</p>"
 HELP_HTML = ("<p>I save your work plan for today in TaskSprint. Post it like:<br>Project - Task - Hours<br>"
              "(one line per task). I answer with what I read: reply <b>yes</b> to save it, <b>no</b> to drop it, "
-             "or send the corrected plan. Send <b>my tasks</b> to see your projects and tasks. If you are not on a "
+             "or send the corrected plan. Send <b>my tasks</b> to see your projects and tasks, and <b>my timesheet</b> "
+             "(or <b>my timesheet yesterday</b> / <b>last week</b>) to see what you logged. If you are not on a "
              "project or task, I ask your PM to add you.</p>")
 GREETING_HTML = ("<p>Hello! Post today's plan whenever you are ready: Project - Task - Hours "
                  "(send <b>my tasks</b> for your exact names).</p>")

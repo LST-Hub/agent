@@ -291,7 +291,8 @@ PM_HELP_HTML = ("<p>As a PM you can send me, in your own words:</p><ul>"
                 "<li><b>hours on</b> Protecta this week / last month, or <b>hours of</b> Mayur last week</li>"
                 "<li><b>idle hours</b> last week (everyone on your projects, or a name)</li>"
                 "<li><b>who hasn't filled timesheets</b> last week</li></ul>"
-                "<p>Your own plan works as usual: Project - Task - Hours, then yes.</p>")
+                "<p>Your own plan works as usual: Project - Task - Hours, then yes; <b>my timesheet</b> (or "
+                "<b>my timesheet last week</b>) shows what you logged.</p>")
 NOT_A_PM_HTML = "<p>That command is for project managers. Send <b>my tasks</b> or post today's plan.</p>"
 
 

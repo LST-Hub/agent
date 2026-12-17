@@ -49,6 +49,7 @@ from services.chat_intent import PERIOD_INTENTS, PM_INTENTS, Intent
 from services.management_report import is_report_request as mr_is_report_request
 from services import guardrails
 from services import chat_timesheets as cts
+from services import my_timesheet
 from services import teams_cards
 from services import pm_commands as pmc
 
@@ -376,6 +377,11 @@ class ChatAllocationAgent:
                                  result="messages paused")
                     parts.append(note)
                 continue
+            asked = my_timesheet.view_request(m.text, self.today)   # "my timesheet [period]": own entries, read only
+            if asked is not None:
+                flush()
+                parts.append(self._my_timesheet(store, user, m, asked))
+                continue
             if timesheet_on and cts.timesheet_request(m.text):    # "timesheet": start (again) today's timesheet
                 flush()
                 parts.append(self._start_timesheet(store, user, m))
@@ -617,6 +623,30 @@ class ChatAllocationAgent:
             return part
         part = "<p>That button is no longer active. Send <b>help</b> to see what I can do.</p>"
         self._mark(store, [message], user.id, "card", part)
+        return part
+
+    def _my_timesheet(self, store, user, message, period) -> str:
+        """'my timesheet [period]': the person's own TaskSprint entries (read only), a table card in the app."""
+        from database.repositories.timesheet_repo import TimesheetRepository
+        if (period.last - period.first).days >= my_timesheet.MAX_DAYS:
+            part = ("<p>That is a long period; please ask for at most two months at a time, e.g. "
+                    "<b>my timesheet this month</b> or <b>my timesheet last month</b>.</p>")
+        else:
+            try:
+                session = next(get_db_session())
+                try:
+                    rows = TimesheetRepository(session).get_user_entries(user.id, period.first, period.last)
+                finally:
+                    session.close()
+                sheet = my_timesheet.collect(rows, period, self.today, user.id)
+                part = my_timesheet.to_html(sheet)
+                table = my_timesheet.to_card(sheet)
+                if table is not None:
+                    self._card(part, table)
+            except Exception:
+                logger.exception(f"my timesheet failed for {user.name}")
+                part = "<p>I could not read your timesheet from TaskSprint just now; please try again shortly.</p>"
+        self._mark(store, [message], user.id, "my_timesheet", part)
         return part
 
     def _timesheet_form(self, store, user, sheet, value: Dict) -> str:
