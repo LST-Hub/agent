@@ -1,9 +1,14 @@
 """
 Weekly Management Intelligence Report: the week's portfolio for management, from TaskSprint (read-only).
 
-Numbers, statuses, utilisation, milestones and exceptions are computed by fixed rules (exact and repeatable);
-the AI only writes the narrative (summary, attention list, developments, client dependencies, recommendations,
-priorities, assessment) from those facts and the week's timesheet descriptions, and every AI part is labelled.
+Exception-based and short (readable in 5 minutes): 1 executive summary, 2 KPI dashboard (this week vs last, RAG),
+3 management attention (top 5: issue, impact, action, owner, target), 4 projects needing attention (not On Track,
+or budget nearly used; the on-track rest is only counted), 5 people needing attention (no timesheet, over 100%,
+under 60%; no timesheet is in 6), 6 timesheets, approvals & data gaps, 7 coming up in the next 7 days.
+
+Numbers, statuses, RAG, utilisation, milestones and exceptions are computed by fixed rules (exact and repeatable);
+the AI only writes the summary and the attention list from those facts and the blockers / client waits it reads in
+the week's timesheet descriptions.
 
 Rules:
 - Projects: client projects active or with hours in the week, plus data/weekly_status.json include / exclude
@@ -36,10 +41,14 @@ MILESTONE_DAYS = 7
 SHORT_DESCRIPTION = 10
 MAX_DESCRIPTIONS = 60            # per project, for the AI
 LOW_UTILISATION, HIGH_UTILISATION = 0.5, 1.0
+SPARE_UTILISATION = 60        # % : below this (with a timesheet) a person is listed as spare capacity
 STATUS_ORDER = {"At Risk": 0, "Watch": 1, "On Hold": 2, "On Track": 3, "Completed": 4}
 STATUS_ICON = {"On Track": "\U0001F7E2", "Watch": "\U0001F7E1", "At Risk": "\U0001F7E0", "On Hold": "\U0001F534",
                "Completed": "✅"}
 HEALTH_ICON = {"Healthy": "\U0001F7E2", "Needs Attention": "\U0001F7E0", "Critical": "\U0001F534"}
+GREEN, AMBER, RED = "\U0001F7E2", "\U0001F7E1", "\U0001F534"
+BUDGET_WARN = 90                 # % of the estimate used: an on-track project is listed anyway
+ATTENTION_MAX = 5
 
 
 def _day(value) -> Optional[date]:
@@ -91,10 +100,7 @@ class ProjectLine:
     approved_billable: float
     budget_pct: Optional[int]
     project_type: str = ""
-    update: str = ""                 # AI, from descriptions
-    completed: str = ""
-    pending: str = ""
-    blockers: str = ""
+    blockers: str = ""               # AI, from the week's descriptions
 
 
 @dataclass
@@ -180,6 +186,7 @@ def build_facts(monday: date, friday: date, entries: Sequence[Dict], projects: S
     user and day of the week (get_user_day_submitted_totals)."""
     ignored = set(ignored)
     summaries = summaries or {}
+    users = {uid: " ".join((n or "").split()) for uid, n in users.items()}
     entries = [e for e in entries if e["userId"] not in ignored]
     this = [e for e in entries if monday <= _day(e["date"]) <= friday]
     prev_m, prev_f = week_of(monday, -1)
@@ -204,10 +211,9 @@ def build_facts(monday: date, friday: date, entries: Sequence[Dict], projects: S
         approved = hours(sum(int(e["seconds"] or 0) for e in rows if e.get("status") == "Approved")) \
             if p.get("billable") else 0.0
         s = summaries.get(pid) or {}
-        lines.append(ProjectLine(pid, p["name"], p.get("pmName") or "", status, reason, h, ph, trend,
+        lines.append(ProjectLine(pid, p["name"], " ".join((p.get("pmName") or "").split()), status, reason, h, ph, trend,
                                  bool(p.get("billable")), approved, budget_pct(p, unit_seconds),
-                                 p.get("projectType") or "", s.get("weekly_report", ""), s.get("completed", ""),
-                                 s.get("pending", ""), s.get("blockers", "")))
+                                 p.get("projectType") or "", s.get("blockers", "")))
     lines.sort(key=lambda l: (STATUS_ORDER.get(l.status, 9), -l.hours, l.name.lower()))
 
     # snapshot
@@ -265,6 +271,8 @@ def build_facts(monday: date, friday: date, entries: Sequence[Dict], projects: S
             obs = ""
         people.append(PersonLine(name, available, booked_h, idle, leave, util, obs))
     people.sort(key=lambda p: (p.utilisation is None, -(p.utilisation or 0), p.name.lower()))
+    capacity = sum(x.available for x in people)
+    snapshot["utilisation_pct"] = round(sum(x.booked - x.idle for x in people) / capacity * 100) if capacity else None
 
     # milestones in the next week
     until = friday + timedelta(days=MILESTONE_DAYS + 2)       # to the next Sunday + the following weekdays
@@ -294,9 +302,12 @@ def build_facts(monday: date, friday: date, entries: Sequence[Dict], projects: S
     if nothing:
         exceptions.append(f"No timesheet at all this week: {', '.join(nothing)}.")
     if partial:
-        exceptions.append("Incomplete timesheets: " + ", ".join(
-            f"{g.person} ({len(g.missing)} day(s) missing, {len(g.draft)} in draft, {len(g.short)} short)"
-            for g in partial[:12]) + ("…" if len(partial) > 12 else "") + ".")
+        def gap(g):
+            parts = [f"{len(x)} {label}" for x, label in ((g.missing, "day(s) missing"), (g.draft, "in draft"),
+                                                          (g.short, "short")) if x]
+            return f"{g.person} ({', '.join(parts)})"
+        exceptions.append("Incomplete timesheets: " + ", ".join(gap(g) for g in partial[:12])
+                          + ("…" if len(partial) > 12 else "") + ".")
     unapproved: Dict[str, float] = {}
     for e in this:
         if e.get("status") in ("Pending", "Draft") and e["projectId"] in picked:
@@ -339,10 +350,8 @@ def overall_health(r: Report) -> str:
 PROJECT_PROMPT = """You read the timesheet descriptions people wrote for ONE project this week and note facts for a
 management report. Use only what the descriptions say; never invent work, dates, people or client decisions.
 Return JSON:
-- weekly_report: one short sentence on what the team worked on.
-- completed: things clearly completed / delivered / released this week, "; "-separated (ticket numbers if written).
-- pending: work clearly still in progress or next, "; "-separated. Empty if unclear.
-- blockers: blockers the descriptions mention (waiting for client, approval, access, environment). Empty if none.
+- blockers: blockers the descriptions mention (waiting for client, approval, access, environment), "; "-separated.
+  Empty if none.
 - client_waiting: items where the team waits for the CLIENT (approval, sign-off, data, access, feedback, decision),
   each {item, since}: since = the first date (YYYY-MM-DD) it is mentioned in the lines, else "". Empty list if none.
 Plain text, no markdown."""
@@ -350,72 +359,52 @@ Plain text, no markdown."""
 PROJECT_SCHEMA = {
     "type": "object",
     "properties": {
-        "weekly_report": {"type": "string"}, "completed": {"type": "string"}, "pending": {"type": "string"},
         "blockers": {"type": "string"},
         "client_waiting": {"type": "array", "items": {
             "type": "object", "properties": {"item": {"type": "string"}, "since": {"type": "string"}},
             "required": ["item", "since"], "additionalProperties": False}},
     },
-    "required": ["weekly_report", "completed", "pending", "blockers", "client_waiting"],
+    "required": ["blockers", "client_waiting"],
     "additionalProperties": False,
 }
 
-NARRATIVE_PROMPT = """You write the narrative of LST Consultancy's Weekly Management Intelligence Report for the
-company's management. You get FACTS as JSON: computed numbers (exact, from the project tool TaskSprint), each
-project's rule-based status and reason, per-project notes drawn from timesheet descriptions, utilisation,
-milestones and reporting exceptions.
+NARRATIVE_PROMPT = f"""You write two parts of LST Consultancy's Weekly Management Intelligence Report for senior
+management, who read it in 5 minutes to decide what to act on. You get FACTS as JSON: computed numbers (exact, from
+the project tool TaskSprint), the KPI dashboard with RAG, each project's rule-based status and reason, blockers and
+client waits read from timesheet descriptions, people needing attention, upcoming dates and timesheet exceptions.
 
 Rules:
-- Use only the FACTS. Never invent projects, people, dates, numbers, clients or decisions. Use names exactly as given.
-- Do not change any number or status; you may explain them. The overall health is given; explain it, do not change it.
-- Owners are the project's PM from the FACTS (or a named person in the facts). Target dates: only dates in the FACTS
-  or "Next week" / "This week".
-- Be concise and specific: name the project and the fact. British English. Plain text, no markdown.
-- If a list has nothing real to say, return it empty (the report then states that nothing was found).
+- Use only the FACTS. Never invent projects, people, dates, numbers, clients, money or decisions. Names exactly as
+  given. No profit or revenue claims: there is no rate, cost or invoice data.
+- Do not change any number, status or RAG; you may explain them. The overall health is given; do not change it.
+- Hours booked are not progress: never say a project is X% complete from hours.
+- Exceptions only: no routine activity, no praise, nothing that needs no decision.
+- Owners are the project's PM from the FACTS (or a named person in the facts); a Team issue (approvals, timesheets,
+  idle time across projects) is owned by "PMs" unless one person is clearly responsible. Targets: only dates in the
+  FACTS or "This week" / "Next week".
+- British English. Plain text, no markdown. Short.
 
 Return JSON:
-- executive_summary: 4-6 sentences: overall delivery, hours and utilisation vs last week, main risks, client
-  dependencies, notable changes.
-- highlights: up to 3 achievements / progress points. concerns: up to 3.
-- attention: matters needing management action, most urgent first, each {priority: Critical|High|Medium, project,
-  action, owner, target}. Only real issues (At Risk projects, blockers, client waits, large unapproved hours).
-- hours_observation: 1-2 sentences on the hours trend and what it may mean.
-- developments: projects with significant progress or concerns (at most 6), each {project, completed, pending,
-  blockers, next_milestone, assessment}; next_milestone only from the milestones facts, else "".
-- client_dependencies: each {project, item, since, impact, next_action} from the client_waiting notes only.
-- client_observation: one sentence (recurring delays, bottlenecks), or "".
-- utilisation_observations: up to 4 short points (spare capacity, high workload, reallocation, approval exceptions).
-- milestone_risks: one sentence on milestones that may slip (e.g. over estimate), or "".
-- recommendations: up to 5, each {action, reason}.
-- priorities: up to 5 for next week, each {outcome, owner}.
-- overall_assessment: one paragraph: state of the portfolio, biggest concern, most important focus next week."""
-
-
-def _arr(props: Dict, required=None) -> Dict:
-    return {"type": "array", "items": {"type": "object", "properties": {k: {"type": "string"} for k in props},
-                                        "required": list(required or props), "additionalProperties": False}}
-
+- executive_summary: at most 4 short sentences: overall health and why, the biggest risk, hours / utilisation /
+  billable approval vs last week, the one thing management should do this week.
+- attention: at most {ATTENTION_MAX} issues that need a management decision or push, most business impact first (at
+  risk / overdue projects, budget nearly used, client waits holding up delivery, large unapproved billable hours,
+  people with no timesheet or large idle time). Each {{priority: Critical|High|Medium, project (or "Team"), issue (the
+  fact, with its number), impact (what it costs or delays), action (the concrete next step), owner, target}}.
+  Empty if nothing needs management."""
 
 NARRATIVE_SCHEMA = {
     "type": "object",
     "properties": {
         "executive_summary": {"type": "string"},
-        "highlights": {"type": "array", "items": {"type": "string"}},
-        "concerns": {"type": "array", "items": {"type": "string"}},
-        "attention": _arr(["priority", "project", "action", "owner", "target"]),
-        "hours_observation": {"type": "string"},
-        "developments": _arr(["project", "completed", "pending", "blockers", "next_milestone", "assessment"]),
-        "client_dependencies": _arr(["project", "item", "since", "impact", "next_action"]),
-        "client_observation": {"type": "string"},
-        "utilisation_observations": {"type": "array", "items": {"type": "string"}},
-        "milestone_risks": {"type": "string"},
-        "recommendations": _arr(["action", "reason"]),
-        "priorities": _arr(["outcome", "owner"]),
-        "overall_assessment": {"type": "string"},
+        "attention": {"type": "array", "items": {
+            "type": "object",
+            "properties": {k: {"type": "string"} for k in ("priority", "project", "issue", "impact", "action",
+                                                            "owner", "target")},
+            "required": ["priority", "project", "issue", "impact", "action", "owner", "target"],
+            "additionalProperties": False}},
     },
-    "required": ["executive_summary", "highlights", "concerns", "attention", "hours_observation", "developments",
-                 "client_dependencies", "client_observation", "utilisation_observations", "milestone_risks",
-                 "recommendations", "priorities", "overall_assessment"],
+    "required": ["executive_summary", "attention"],
     "additionalProperties": False,
 }
 
@@ -460,35 +449,149 @@ class OpenAIWriter:
             return None
 
 
+# ------------------------------------------------------------------ what is shown (exceptions only)
+
+def _pct(part, whole) -> Optional[int]:
+    return round(part / whole * 100) if part is not None and whole else None
+
+
+def _rag(value, green, amber, higher_is_better=True) -> str:
+    """Green / amber / red by two thresholds; '' without a value."""
+    if value is None:
+        return ""
+    if higher_is_better:
+        return GREEN if value >= green else AMBER if value >= amber else RED
+    return GREEN if value <= green else AMBER if value <= amber else RED
+
+
+def kpis(r: Report) -> List[tuple]:
+    """(KPI, this week, previous, unit, RAG) for the dashboard. Units: '' count, 'h' hours, '%' share."""
+    s, p = r.snapshot, r.previous
+    util, prev_util = s.get("utilisation_pct"), p.get("utilisation_pct")
+    if util is None:
+        util_rag = ""
+    elif util > HIGH_UTILISATION * 100:
+        util_rag = AMBER
+    else:
+        util_rag = _rag(util, 75, 60)
+    share = _pct(s["billable_hours"], s["hours_booked"])
+    approved = _pct(s["approved_billable_hours"], s["billable_hours"])
+    idle = _pct(s["idle_hours"], s["hours_booked"])
+    prev_share = _pct(p.get("billable_hours"), p.get("hours_booked"))
+    prev_approved = _pct(p.get("approved_billable_hours"), p.get("billable_hours"))
+    return [
+        ("Active projects", s["active_projects"], p.get("active_projects"), "", ""),
+        ("Projects at risk", s["at_risk"], p.get("at_risk"), "", _rag(s["at_risk"], 0, 2, higher_is_better=False)),
+        ("Projects to watch", s["watch"], p.get("watch"), "", _rag(s["watch"], 2, 5, higher_is_better=False)),
+        ("Projects on hold", s["on_hold"], p.get("on_hold"), "", ""),
+        ("Hours booked", s["hours_booked"], p.get("hours_booked"), "h", ""),
+        ("Team utilisation", util, prev_util, "%", util_rag),
+        ("Billable share of hours", share, prev_share, "%", _rag(share, 70, 50)),
+        ("Billable hours approved", approved, prev_approved, "%", _rag(approved, 80, 50)),
+        ("Idle hours", s["idle_hours"], p.get("idle_hours"), "h", _rag(idle, 5, 15, higher_is_better=False)),
+    ]
+
+
+def _kpi_cells(row) -> List[str]:
+    label, now, before, unit, rag = row
+    shown = {"": fmt, "h": lambda v: f"{fmt(v)} h" if v is not None else "–",
+             "%": lambda v: f"{v}%" if v is not None else "–"}[unit]
+    if unit == "%":
+        moved = "–" if now is None or before is None else (
+            "→ 0" if now == before else f"{'↑' if now > before else '↓'} {now - before:+d} pts")
+    else:
+        moved = change(now, before)
+    return [label, shown(now), shown(before), moved, rag or "–"]
+
+
+def projects_needing_attention(r: Report) -> List[ProjectLine]:
+    """Not On Track (and not Completed), or on track with the estimate nearly used."""
+    return [l for l in r.projects if l.status in ("At Risk", "Watch", "On Hold")
+            or (l.status == "On Track" and l.budget_pct is not None and l.budget_pct >= BUDGET_WARN)]
+
+
+def _why(l: ProjectLine) -> str:
+    parts = [l.reason or (f"{l.budget_pct}% of the estimate used" if l.status == "On Track" else "")]
+    if l.blockers:
+        parts.append(f"Blocker: {l.blockers}")
+    return _short(" · ".join(p for p in parts if p), 220)
+
+
+def _no_timesheet(x: PersonLine) -> bool:
+    return not x.booked and not x.leave
+
+
+def people_needing_attention(r: Report) -> List[PersonLine]:
+    """Over 100%, or under SPARE_UTILISATION with hours booked (no timesheet at all is in section 6)."""
+    return [x for x in r.people if x.utilisation is not None and not _no_timesheet(x)
+            and (x.utilisation > HIGH_UTILISATION * 100 or x.utilisation < SPARE_UTILISATION)]
+
+
+def _people_note(r: Report) -> str:
+    missing = sum(1 for x in r.people if _no_timesheet(x))
+    rest = len(r.people) - len(people_needing_attention(r)) - missing
+    parts = [f"{rest} other people are between {SPARE_UTILISATION}% and {HIGH_UTILISATION * 100:.0f}% and are not "
+             f"listed" if rest else "", f"{missing} with no timesheet are in section 6" if missing else ""]
+    return "; ".join(p for p in parts if p) + "." if any(parts) else ""
+
+
+def _projects_note(r: Report) -> str:
+    rest = sum(1 for l in r.projects if l.status == "On Track") - sum(
+        1 for l in projects_needing_attention(r) if l.status == "On Track")
+    return f"{rest} other active projects are on track and are not listed." if rest else ""
+
+
 def facts_for_ai(r: Report, client_waiting: Dict[str, List[Dict]]) -> Dict:
     return {
         "week": f"{r.monday:%d %b %Y} to {r.friday:%d %b %Y}",
         "overall_health": overall_health(r),
-        "this_week": r.snapshot, "previous_week": r.previous,
+        "kpi_dashboard": [dict(zip(("kpi", "this_week", "previous_week", "change", "rag"), _kpi_cells(k)))
+                          for k in kpis(r)],
         "weekly_hours_trend": [{"week_of": w, "hours": h} for w, h in r.trend],
-        "projects": [{"project": l.name, "pm": l.pm, "status": l.status, "status_reason": l.reason,
-                      "hours": l.hours, "previous_week_hours": l.prev_hours, "budget_used_pct": l.budget_pct,
-                      "billable": l.billable, "notes": {"week": l.update, "completed": l.completed,
-                                                        "pending": l.pending, "blockers": l.blockers},
-                      "client_waiting": client_waiting.get(l.name, [])} for l in r.projects],
-        "utilisation": [{"person": p.name, "available_h": p.available, "booked_h": p.booked, "idle_h": p.idle,
-                         "utilisation_pct": p.utilisation, "note": p.observation} for p in r.people],
-        "milestones_next_7_days": [{"project": m.project, "item": m.item, "owner": m.owner,
-                                    "due": m.due.isoformat(), "state": m.status} for m in r.milestones],
-        "reporting_exceptions": r.exceptions,
+        "projects_needing_attention": [
+            {"project": l.name, "pm": l.pm, "status": l.status, "status_reason": l.reason, "hours": l.hours,
+             "previous_week_hours": l.prev_hours, "budget_used_pct": l.budget_pct, "billable": l.billable,
+             "project_type": l.project_type, "blockers": l.blockers, "client_waiting": client_waiting.get(l.name, [])}
+            for l in projects_needing_attention(r)],
+        "client_waits_on_other_projects": {l.name: client_waiting[l.name] for l in r.projects
+                                           if l.name in client_waiting and l not in projects_needing_attention(r)},
+        "pms": {l.name: l.pm for l in r.projects},
+        "people_needing_attention": [{"person": p.name, "available_h": p.available, "booked_h": p.booked,
+                                      "idle_h": p.idle, "utilisation_pct": p.utilisation, "note": p.observation}
+                                     for p in people_needing_attention(r)],
+        "coming_up_next_7_days": [{"project": m.project, "item": m.item, "owner": m.owner,
+                                   "due": m.due.isoformat(), "state": m.status} for m in r.milestones],
+        "timesheet_exceptions": r.exceptions,
     }
 
 
 def fallback_narrative(r: Report) -> Dict:
-    """Without AI: a plain summary from the numbers, the other narrative parts empty."""
+    """Without AI: a plain summary from the numbers and the at-risk projects as the attention list."""
     s, p = r.snapshot, r.previous
+    util = s.get("utilisation_pct")
     text = (f"{s['active_projects']} active projects: {s['on_track']} on track, {s['watch']} to watch, "
             f"{s['at_risk']} at risk and {s['on_hold']} on hold. {fmt(s['hours_booked'])} hours were booked "
             f"({change(s['hours_booked'], p.get('hours_booked'))} vs last week), of which {fmt(s['idle_hours'])} "
-            f"idle; {fmt(s['approved_billable_hours'])} billable hours are approved.")
+            f"idle" + (f"; team utilisation {util}%" if util is not None else "")
+            + f"; {fmt(s['approved_billable_hours'])} of {fmt(s['billable_hours'])} billable hours are approved.")
     return {"executive_summary": text, "attention": [
-        {"priority": "High", "project": l.name, "action": l.reason, "owner": l.pm, "target": "Next week"}
-        for l in r.projects if l.status == "At Risk"]}
+        {"priority": "High", "project": l.name, "issue": l.reason, "impact": "", "action": "Agree a recovery plan",
+         "owner": l.pm, "target": "This week"}
+        for l in r.projects if l.status == "At Risk"][:ATTENTION_MAX]}
+
+
+def _attention_rows(n: Dict) -> List[list]:
+    return [[PRIORITY_ICON.get((a.get("priority") or "").lower(), a.get("priority")), a.get("project"),
+             a.get("issue"), a.get("impact"), a.get("action"), a.get("owner"), a.get("target")]
+            for a in (n.get("attention") or [])[:ATTENTION_MAX]]
+
+
+ATTENTION_HEADER = ["Priority", "Project", "Issue", "Impact", "Action", "Owner", "Target"]
+FOOTNOTE = ("Numbers, statuses, RAG and exceptions follow fixed rules from TaskSprint (read-only). The summary and "
+            "the attention list are written by AI from those facts and the week's timesheet descriptions{ai}. "
+            "Hours are not progress; there is no rate, cost or invoice data, so no money figures are shown. "
+            "RAG: utilisation green 75-100%; billable share green 70%+; billable approved green 80%+; idle green "
+            "up to 5% of hours. People: listed when over 100% or under 60% utilised.")
 
 
 # ------------------------------------------------------------------ HTML (inline styles: Outlook-safe)
@@ -535,9 +638,8 @@ def _h2(n: int, title: str) -> str:
             f'margin:22px 0 8px">{n}. {_e(title)}</h2>')
 
 
-def _ai(text: str) -> str:
-    return (f'<p style="font-size:13px;margin:4px 0 10px"><span style="color:{GREY};font-size:11px">AI observation: '
-            f"</span>{_e(text)}</p>") if text else ""
+def _note(text: str) -> str:
+    return f'<p style="font-size:12px;color:{GREY};margin:2px 0 10px">{_e(text)}</p>' if text else ""
 
 
 def _list(items: Sequence[str], empty: str = "") -> str:
@@ -551,121 +653,65 @@ def _list(items: Sequence[str], empty: str = "") -> str:
 PRIORITY_ICON = {"critical": "\U0001F534 Critical", "high": "\U0001F7E0 High", "medium": "\U0001F7E1 Medium"}
 
 
+def _project_cells(l: ProjectLine) -> list:
+    return [l.name, l.pm, f"{STATUS_ICON.get(l.status, '')} {l.status}", fmt(l.hours),
+            f"{l.trend} from {fmt(l.prev_hours)}", f"{l.budget_pct}%" if l.budget_pct is not None else "–"]
+
+
+def _person_cells(x: PersonLine) -> list:
+    return [x.name, fmt(x.available), fmt(x.booked), fmt(x.idle),
+            f"{x.utilisation}%" if x.utilisation is not None else "–", x.observation]
+
+
 def render_html(r: Report) -> str:
-    n, s, p = r.narrative or {}, r.snapshot, r.previous
+    n = r.narrative or {}
     health = overall_health(r)
     span = f"{r.monday:%d %b} – {r.friday:%d %b %Y}"
     parts = [f'<div style="font-family:Segoe UI,Arial,sans-serif;color:#111;max-width:900px">',
-             f'<p style="font-size:13px">Hi Team,</p><p style="font-size:13px">Please find below the Weekly '
-             f"Management Intelligence Report for {_e(span)}.</p>",
              f'<div style="background:{BLUE};color:#fff;padding:14px 16px;margin:10px 0">'
              f'<div style="font-size:12px;letter-spacing:1px">LST CONSULTANCY</div>'
              f'<div style="font-size:20px;font-weight:bold">Weekly Management Intelligence Report</div>'
              f'<div style="font-size:13px">Reporting period: {_e(span)}</div></div>',
              f'<p style="font-size:14px"><b>Overall portfolio health:</b> {HEALTH_ICON[health]} {health}</p>']
 
-    # 1
     parts.append(_h2(1, "Executive Summary"))
     parts.append(f'<p style="font-size:13px">{_e(n.get("executive_summary", ""))}</p>')
-    if n.get("highlights"):
-        parts.append('<p style="font-size:13px;margin:6px 0 0"><b>Key highlights</b></p>' + _list(n["highlights"]))
-    if n.get("concerns"):
-        parts.append('<p style="font-size:13px;margin:6px 0 0"><b>Key concerns</b></p>' + _list(n["concerns"]))
 
-    # 2
-    parts.append(_h2(2, "Management Attention Required"))
-    att = n.get("attention") or []
-    parts.append(_table(["Priority", "Project", "Issue / required action", "Owner", "Target"],
-                        [[PRIORITY_ICON.get((a.get("priority") or "").lower(), a.get("priority")), a.get("project"),
-                          a.get("action"), a.get("owner"), a.get("target")] for a in att])
-                 if att else _list([], "No critical management intervention required this week."))
-
-    # 3
-    parts.append(_h2(3, "Weekly Performance Snapshot"))
-    metrics = [("Total active projects", "active_projects"), ("Projects on track", "on_track"),
-               ("Projects to watch", "watch"), ("Projects at risk", "at_risk"), ("Projects on hold", "on_hold"),
-               ("Projects completed", "completed"), ("Total hours booked", "hours_booked"),
-               ("Billable hours", "billable_hours"), ("Approved billable hours", "approved_billable_hours"),
-               ("Idle hours", "idle_hours")]
-    parts.append(_table(["Metric", "This week", "Previous week", "Change"],
-                        [[label, fmt(s.get(k)), fmt(p.get(k)), change(s.get(k), p.get(k))] for label, k in metrics],
+    parts.append(_h2(2, "KPI Dashboard"))
+    parts.append(_table(["KPI", "This week", "Previous week", "Change", "RAG"], [_kpi_cells(k) for k in kpis(r)],
                         right=(1, 2, 3)))
-    parts.append('<p style="font-size:13px;margin:6px 0 0"><b>Weekly hours trend</b> (hours booked, without leave)</p>')
+    parts.append('<p style="font-size:13px;margin:6px 0 0"><b>Hours booked, last 4 weeks</b> (without leave)</p>')
     parts.append(_bars(r.trend))
-    parts.append(_ai(n.get("hours_observation", "")))
 
-    # 4
-    parts.append(_h2(4, "Project-Wise Performance Review"))
-    parts.append(_table(
-        ["Project", "PM", "Status", "Hours", "vs last week", "Budget used", "Key update"],
-        [[l.name, l.pm, Raw(f"{STATUS_ICON.get(l.status, '')} {_e(l.status)}"
-                            + (f'<br><span style="color:{GREY};font-size:11px">{_e(l.reason)}</span>' if l.reason else "")),
-          fmt(l.hours), f"{l.trend} from {fmt(l.prev_hours)} h", f"{l.budget_pct}%" if l.budget_pct is not None else "–",
-          l.update] for l in r.projects], right=(3, 5)))
-    devs = n.get("developments") or []
-    if devs:
-        parts.append('<p style="font-size:13px;margin:8px 0 0"><b>Significant project developments</b></p>')
-        for d in devs:
-            rows = [("Completed", d.get("completed")), ("Pending", d.get("pending")), ("Blockers", d.get("blockers")),
-                    ("Next milestone", d.get("next_milestone")), ("AI assessment", d.get("assessment"))]
-            parts.append(f'<p style="font-size:13px;margin:8px 0 2px"><b>{_e(d.get("project"))}</b></p>'
-                         + _list([f"{k}: {v}" for k, v in rows if v]))
+    parts.append(_h2(3, "Management Attention Required"))
+    rows = _attention_rows(n)
+    parts.append(_table(ATTENTION_HEADER, rows) if rows
+                 else _list([], "No management intervention required this week."))
 
-    # 5
-    parts.append(_h2(5, "Client Dependencies & Pending Approvals"))
-    deps = n.get("client_dependencies") or []
-    parts.append(_table(["Client / project", "Pending item", "Pending since", "Impact", "Next action"],
-                        [[d.get("project"), d.get("item"), d.get("since"), d.get("impact"), d.get("next_action")]
-                         for d in deps]) if deps
-                 else _list([], "No client dependencies were found in this week's timesheet descriptions."))
-    parts.append(_ai(n.get("client_observation", "")))
+    parts.append(_h2(4, "Projects Needing Attention"))
+    picked = projects_needing_attention(r)
+    parts.append(_table(["Project", "PM", "Status", "Hours", "vs last week", "Budget used", "Why"],
+                        [_project_cells(l) + [_why(l)] for l in picked], right=(3, 5)) if picked
+                 else _list([], "Every active project is on track."))
+    parts.append(_note(_projects_note(r)))
 
-    # 6
-    parts.append(_h2(6, "Resource Utilisation & Capacity"))
+    parts.append(_h2(5, "People Needing Attention"))
+    ppl = people_needing_attention(r)
     parts.append(_table(["Employee", "Available h", "Booked h", "Idle h", "Utilisation", "Observation"],
-                        [[x.name, fmt(x.available), fmt(x.booked), fmt(x.idle),
-                          f"{x.utilisation}%" if x.utilisation is not None else "–", x.observation]
-                         for x in r.people], right=(1, 2, 3, 4)))
-    util = [(x.name, x.utilisation) for x in r.people if x.utilisation is not None]
-    if util:
-        parts.append('<p style="font-size:13px;margin:6px 0 0"><b>Utilisation</b> (booked without idle / available)</p>')
-        parts.append(_bars(util, unit="%", max_value=max(120, max(v for _, v in util)), color="#548235"))
-    if n.get("utilisation_observations"):
-        parts.append(f'<p style="font-size:11px;color:{GREY};margin:4px 0 0">AI observations</p>'
-                     + _list(n["utilisation_observations"]))
+                        [_person_cells(x) for x in ppl], right=(1, 2, 3, 4)) if ppl
+                 else _list([], "No utilisation exceptions this week."))
+    parts.append(_note("Utilisation = hours booked without idle / available hours. " + _people_note(r)))
 
-    # 7
-    parts.append(_h2(7, "Upcoming Milestones – Next 7 Days"))
+    parts.append(_h2(6, "Timesheets, Approvals & Data Gaps"))
+    parts.append(_list(r.exceptions, "Timesheets complete and approved."))
+
+    parts.append(_h2(7, "Coming Up – Next 7 Days"))
     parts.append(_table(["Project", "Deliverable", "Responsible", "Due", "Status"],
                         [[m.project, m.item, m.owner, f"{m.due:%a %d %b}", m.status] for m in r.milestones])
                  if r.milestones else _list([], "No task or project end dates fall in the next 7 days."))
-    if n.get("milestone_risks"):
-        parts.append(_ai(n["milestone_risks"]))
 
-    # 8, 9
-    parts.append(_h2(8, "AI Management Recommendations"))
-    parts.append(_list([f"{x.get('action')} – {x.get('reason')}" for x in n.get("recommendations") or []],
-                       "No recommendations this week."))
-    parts.append(_h2(9, "Priorities for Next Week"))
-    pr = n.get("priorities") or []
-    parts.append(_table(["#", "Expected outcome", "Responsible"],
-                        [[i + 1, x.get("outcome"), x.get("owner")] for i, x in enumerate(pr)]) if pr
-                 else _list([], "No priorities drafted."))
-
-    # 10
-    parts.append(_h2(10, "Reporting Exceptions"))
-    parts.append(_list(r.exceptions, "No significant reporting exceptions identified."))
-
-    if n.get("overall_assessment"):
-        parts.append(f'<h2 style="font-size:16px;color:{BLUE};margin:22px 0 8px">Overall Management Assessment</h2>'
-                     f'<p style="font-size:13px">{_e(n["overall_assessment"])}</p>')
-    parts.append(f'<p style="font-size:13px;margin-top:20px">Regards,<br>LST Consultancy – AI Management Reporting '
-                 f'System</p><p style="font-size:11px;color:{GREY}">Generated from TaskSprint project and timesheet '
-                 "data (read-only). Numbers, statuses and exceptions follow fixed rules; text marked AI and the "
-                 "summary, attention list, developments, dependencies, recommendations and priorities are written "
-                 "by AI from that data and the week's timesheet descriptions" + ("" if r.ai_used else
-                 " (AI was not available for this run, so those parts are left out)") + ". Project statuses and "
-                 "milestones reflect TaskSprint at the time of generation.</p></div>")
+    parts.append(f'<p style="font-size:11px;color:{GREY};margin-top:20px">' + _e(FOOTNOTE.format(
+        ai="" if r.ai_used else " (AI was not available for this run, so the summary is a plain one)")) + "</p></div>")
     return "".join(parts)
 
 
@@ -688,7 +734,7 @@ def is_report_request(text: str) -> bool:
 
 def _cards_for(r: Report, rows: int, cell: int, cap: int) -> List[tuple]:
     from services import teams_cards as tc
-    n, s, p = r.narrative or {}, r.snapshot, r.previous
+    n = r.narrative or {}
     health = overall_health(r)
     span = f"{r.monday:%d %b} – {r.friday:%d %b %Y}"
 
@@ -716,119 +762,64 @@ def _cards_for(r: Report, rows: int, cell: int, cap: int) -> List[tuple]:
     def head(title):
         return tc.text(title, weight="Bolder", size="Medium", separator=True, spacing="Medium")
 
-    def ai(text_):
-        return [tc.text("AI: " + _short(text_, cell * 3), isSubtle=True, size="Small")] if text_ else []
+    def note(text_):
+        return [tc.text(text_, isSubtle=True, size="Small", spacing="None")] if text_ else []
 
     title = [tc.text("LST CONSULTANCY", size="Small", isSubtle=True, spacing="None"),
              tc.text("Weekly Management Intelligence Report", weight="Bolder", size="Large", spacing="None")]
 
-    # 1: summary, attention, snapshot, trend
+    # 1: summary, KPIs, attention
     body = title + [
         tc.text(f"Reporting period: {span}", spacing="None"),
         tc.text(f"Overall portfolio health: {HEALTH_ICON[health]} **{health}**", size="Medium"),
-        head("1. Executive summary"), tc.text(n.get("executive_summary") or "–")]
-    if n.get("highlights"):
-        body += [tc.text("Key highlights", weight="Bolder")] + bullets(n["highlights"], "hl")
-    if n.get("concerns"):
-        body += [tc.text("Key concerns", weight="Bolder")] + bullets(n["concerns"], "cn")
-    body.append(head("2. Management attention required"))
-    att = n.get("attention") or []
-    body += (folded(["Priority", "Project", "Action", "Owner", "Target"],
-                    [[PRIORITY_ICON.get((a.get("priority") or "").lower(), a.get("priority")), a.get("project"),
-                      a.get("action"), a.get("owner"), a.get("target")] for a in att], "att")
-             if att else [tc.text("No critical management intervention required this week.")])
-    metrics = [("Active projects", "active_projects"), ("On track", "on_track"), ("Watch", "watch"),
-               ("At risk", "at_risk"), ("On hold", "on_hold"), ("Completed", "completed"),
-               ("Hours booked", "hours_booked"), ("Billable hours", "billable_hours"),
-               ("Approved billable", "approved_billable_hours"), ("Idle hours", "idle_hours")]
-    body += [head("3. Weekly snapshot"),
-             tc.table(["Metric", "This week", "Previous", "Change"],
-                      [[label, fmt(s.get(k)), fmt(p.get(k)), change(s.get(k), p.get(k))] for label, k in metrics],
-                      numeric=(1, 2, 3)),
-             tc.text("Hours booked, last 4 weeks", weight="Bolder"),
-             {"type": "FactSet", "facts": [{"title": str(label), "value": f"{fmt(h)} h"} for label, h in r.trend]}]
-    body += ai(n.get("hours_observation"))
+        head("1. Executive summary"), tc.text(n.get("executive_summary") or "–"),
+        head("2. KPI dashboard"),
+        tc.table(["KPI", "This week", "Previous", "Change", "RAG"], [_kpi_cells(k) for k in kpis(r)],
+                 numeric=(1, 2, 3)),
+        tc.text("Hours booked, last 4 weeks: " + " · ".join(f"{w} {fmt(h)} h" for w, h in r.trend),
+                isSubtle=True, size="Small"),
+        head("3. Management attention required")]
+    att = _attention_rows(n)
+    body += (folded(ATTENTION_HEADER, att, "att") if att
+             else [tc.text("No management intervention required this week.")])
     cards = [(tc.card(body, version=tc.TABLE_VERSION),
               f"<p>Weekly Management Intelligence Report ({span}): portfolio health {health}.</p>")]
 
-    # 2: projects, developments, client dependencies
-    body = title + [tc.text(span, spacing="None"), head("4. Project-wise performance")]
-    body += folded(["Project", "PM", "Status", "Hours", "vs last week", "Budget"],
-                   [[l.name, l.pm, f"{STATUS_ICON.get(l.status, '')} {l.status}", fmt(l.hours),
-                     f"{l.trend} from {fmt(l.prev_hours)}", f"{l.budget_pct}%" if l.budget_pct is not None else "–"]
-                    for l in r.projects], "proj", numeric=(3, 5))
-    reasons = [f"{l.name}: {l.reason}" for l in r.projects if l.reason and l.status in ("At Risk", "Watch", "On Hold")]
-    if reasons:
-        body += [tc.text("Why", weight="Bolder")] + bullets(reasons, "why")
-    updates = [f"{l.name}: {l.update}" for l in r.projects if l.update]
-    if updates:
-        body += [tc.text("Key updates (AI, from descriptions)", weight="Bolder")] + bullets(updates, "upd")
-    devs = n.get("developments") or []
-    if devs:
-        body.append(tc.text("Significant developments", weight="Bolder"))
-        for i, d in enumerate(devs[:rows]):
-            facts = [(k, d.get(f)) for k, f in (("Completed", "completed"), ("Pending", "pending"),
-                                                 ("Blockers", "blockers"), ("Next milestone", "next_milestone"),
-                                                 ("AI assessment", "assessment")) if d.get(f)]
-            body += [tc.text(str(d.get("project") or ""), weight="Bolder", spacing="Small"),
-                     {"type": "FactSet", "facts": [{"title": k, "value": _short(str(v), cell * 2)} for k, v in facts]}]
-    body.append(head("5. Client dependencies"))
-    deps = n.get("client_dependencies") or []
-    body += (folded(["Project", "Pending item", "Since", "Impact", "Next action"],
-                    [[d.get("project"), d.get("item"), d.get("since"), d.get("impact"), d.get("next_action")]
-                     for d in deps], "dep")
-             if deps else [tc.text("No client dependencies were found in this week's timesheet descriptions.")])
-    body += ai(n.get("client_observation"))
+    # 2: projects and people needing attention
+    picked = projects_needing_attention(r)
+    body = title + [tc.text(span, spacing="None"), head("4. Projects needing attention")]
+    body += (folded(["Project", "PM", "Status", "Hours", "vs last week", "Budget", "Why"],
+                    [_project_cells(l) + [_why(l)] for l in picked], "proj", numeric=(3, 5))
+             if picked else [tc.text("Every active project is on track.")])
+    body += note(_projects_note(r))
+    ppl = people_needing_attention(r)
+    body.append(head("5. People needing attention"))
+    body += (folded(["Employee", "Available", "Booked", "Idle", "Utilisation", "Observation"],
+                    [_person_cells(x) for x in ppl], "ppl", numeric=(1, 2, 3, 4))
+             if ppl else [tc.text("No utilisation exceptions this week.")])
+    body += note("Utilisation = hours booked without idle / available hours. " + _people_note(r))
     cards.append((tc.card(body, version=tc.TABLE_VERSION),
-                  f"<p>Management report ({span}): {len(r.projects)} projects.</p>"))
+                  f"<p>Management report ({span}): {len(picked)} projects and {len(ppl)} people need attention.</p>"))
 
-    # 3: people
-    body = title + [tc.text(span, spacing="None"), head("6. Resource utilisation"),
-                    tc.text("Utilisation = hours booked without idle / available hours", isSubtle=True, size="Small")]
-    body += folded(["Employee", "Available", "Booked", "Idle", "Utilisation"],
-                   [[x.name, fmt(x.available), fmt(x.booked), fmt(x.idle),
-                     f"{x.utilisation}%" if x.utilisation is not None else "–"] for x in r.people],
-                   "ppl", numeric=(1, 2, 3, 4))
-    obs = [f"{x.name}: {x.observation}" for x in r.people if x.observation]
-    if obs:
-        body += [tc.text("Observations", weight="Bolder")] + bullets(obs, "obs")
-    if n.get("utilisation_observations"):
-        body += [tc.text("AI observations", weight="Bolder")] + bullets(n["utilisation_observations"], "aiobs")
-    cards.append((tc.card(body, version=tc.TABLE_VERSION),
-                  f"<p>Management report ({span}): utilisation of {len(r.people)} people.</p>"))
-
-    # 4: milestones, recommendations, priorities, exceptions, assessment
-    body = title + [tc.text(span, spacing="None"), head("7. Milestones, next 7 days")]
+    # 3: timesheets, coming up
+    body = title + [tc.text(span, spacing="None"), head("6. Timesheets, approvals & data gaps")]
+    body += bullets(r.exceptions, "exc", "Timesheets complete and approved.")
+    body.append(head("7. Coming up – next 7 days"))
     body += (folded(["Project", "Deliverable", "Responsible", "Due", "Status"],
                     [[m.project, m.item, m.owner, f"{m.due:%a %d %b}", m.status] for m in r.milestones], "ms")
              if r.milestones else [tc.text("No task or project end dates fall in the next 7 days.")])
-    body += ai(n.get("milestone_risks"))
-    body += [head("8. Recommendations")] + bullets(
-        [f"{x.get('action')} – {x.get('reason')}" for x in n.get("recommendations") or []], "rec",
-        "No recommendations this week.")
-    pr = n.get("priorities") or []
-    body.append(head("9. Priorities for next week"))
-    body += (folded(["#", "Expected outcome", "Responsible"],
-                    [[i + 1, x.get("outcome"), x.get("owner")] for i, x in enumerate(pr)], "pri")
-             if pr else [tc.text("No priorities drafted.", isSubtle=True)])
-    body += [head("10. Reporting exceptions")] + bullets(r.exceptions, "exc",
-                                                         "No significant reporting exceptions identified.")
-    if n.get("overall_assessment"):
-        body += [head("Overall assessment"), tc.text(n["overall_assessment"])]
-    body.append(tc.text("Numbers, statuses and exceptions follow fixed rules from TaskSprint (read-only); the "
-                        "summary, attention list, developments, dependencies, recommendations and priorities are "
-                        "written by AI from that data" + ("" if r.ai_used else " (AI was not available this time)")
-                        + ".", isSubtle=True, size="Small", separator=True))
+    body.append(tc.text(FOOTNOTE.format(ai="" if r.ai_used else " (AI was not available this time)"),
+                        isSubtle=True, size="Small", separator=True))
     cards.append((tc.card(body, version=tc.TABLE_VERSION),
-                  f"<p>Management report ({span}): milestones, recommendations and exceptions.</p>"))
+                  f"<p>Management report ({span}): timesheets and the next 7 days.</p>"))
     return cards
 
 
 def teams_cards(r: Report) -> List[tuple]:
-    """The report as four Adaptive Cards (summary; projects; people; next week), each (card, fallback_html).
-    Long tables show 10 rows and fold the rest behind "Show all"; a card that would be too big for Teams is made
-    again with fewer rows and shorter cells (the email always has everything)."""
-    for rows, cell, cap in ((10, 160, 80), (10, 110, 50), (8, 80, 30), (6, 60, 20), (5, 50, 12)):
+    """The report as three Adaptive Cards (summary, KPIs, attention; projects and people; timesheets and next 7
+    days), each (card, fallback_html). Long tables show the first rows and fold the rest behind "Show all"; a card
+    that would be too big for Teams is made again with fewer rows and shorter cells (the email has everything)."""
+    for rows, cell, cap in ((10, 160, 80), (10, 110, 50), (8, 80, 30), (6, 60, 20), (5, 50, 12), (4, 40, 8)):
         cards = _cards_for(r, rows, cell, cap)
         if all(len(json.dumps(c, ensure_ascii=False).encode("utf-8")) <= CARD_LIMIT for c, _ in cards):
             return cards

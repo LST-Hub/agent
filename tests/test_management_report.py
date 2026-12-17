@@ -94,33 +94,60 @@ class FactTests(unittest.TestCase):
         self.assertEqual(mr.change(5, None), "–")
 
 
+NARRATIVE = {"executive_summary": "Busy week.", "attention": [
+    {"priority": "Critical", "project": "Protecta", "issue": "95% of the estimate used", "impact": "Overrun",
+     "action": "Agree extra budget", "owner": "Varad", "target": "Next week"}]}
+
+
 class RenderTests(unittest.TestCase):
-    def test_all_sections_and_ai_parts(self):
-        r = build(summaries={1: {"weekly_report": "Login module and payments."}})
-        r.narrative = {"executive_summary": "Busy week.", "attention": [
-            {"priority": "Critical", "project": "Protecta", "action": "Agree extra budget", "owner": "Varad",
-             "target": "Next week"}], "client_dependencies": [
-            {"project": "Protecta", "item": "UAT sign-off", "since": "2026-12-02", "impact": "Release waits",
-             "next_action": "Follow up"}], "recommendations": [{"action": "Move Poonam to Apollo",
-                                                                "reason": "20 h idle"}]}
+    def test_seven_sections_exceptions_only(self):
+        r = build(summaries={1: {"blockers": "Waiting for UAT data"}})
+        r.narrative = NARRATIVE
         r.ai_used = True
         out = mr.render_html(r)
-        for n in range(1, 11):
-            self.assertIn(f">{n}. ", out)
-        self.assertIn("Needs Attention", out)
-        self.assertIn("Agree extra budget", out)
-        self.assertIn("UAT sign-off", out)
-        self.assertIn("Login module and payments.", out)
-        self.assertIn("Move Poonam to Apollo – 20 h idle", out)
-        self.assertNotIn("AI was not available", out)
+        for n, title in enumerate(("Executive Summary", "KPI Dashboard", "Management Attention Required",
+                                   "Projects Needing Attention", "People Needing Attention", "Timesheets, Approvals &amp; Data Gaps",
+                                   "Coming Up"), 1):
+            self.assertIn(f">{n}. {title}", out)
+        self.assertNotIn(">8. ", out)
+        for text in ("Needs Attention", "Agree extra budget", "Overrun", "Blocker: Waiting for UAT data",
+                     "20 h idle: spare capacity", "Team utilisation", "No timesheet at all this week: Rohan"):
+            self.assertIn(text, out)
+        for gone in ("Recommendations", "Priorities for Next Week", "Significant project developments",
+                     "Client Dependencies", "Overall Management Assessment", "AI was not available"):
+            self.assertNotIn(gone, out)
+        # Apollo is on track: counted, not listed; Mayur at 100% is fine: counted, not listed
+        self.assertIn("1 other active projects are on track", out)
+        self.assertNotIn(">Mayur<", out)
+        self.assertIn("1 other people are between 60% and 100% and are not listed; 1 with no timesheet are in "
+                      "section 6.", out)
+        self.assertNotIn(">Rohan<", out)                                 # no timesheet: section 6 only
+
+    def test_kpis_and_rag(self):
+        r = build(previous={"hours_booked": 75.0, "billable_hours": 50.0, "approved_billable_hours": 45.0,
+                            "utilisation_pct": 80, "at_risk": 0})
+        rows = {k[0]: mr._kpi_cells(k) for k in mr.kpis(r)}
+        self.assertEqual(r.snapshot["utilisation_pct"], 50)                # (40 + 20 + 0) / 120
+        self.assertEqual(rows["Team utilisation"], ["Team utilisation", "50%", "80%", "↓ -30 pts", mr.RED])
+        self.assertEqual(rows["Billable share of hours"][1:], ["75%", "67%", "↑ +8 pts", mr.GREEN])
+        self.assertEqual(rows["Billable hours approved"][1:], ["67%", "90%", "↓ -23 pts", mr.AMBER])
+        self.assertEqual(rows["Projects at risk"][1:], ["1", "0", "↑ +1", mr.AMBER])
+        self.assertEqual(rows["Idle hours"][4], mr.RED)                     # 20 of 80 h
+        self.assertEqual(rows["Hours booked"][1:4], ["80 h", "75 h", "↑ +5 (+7%)"])
+
+    def test_on_track_project_with_budget_nearly_used_is_listed(self):
+        r = build()
+        apollo = next(l for l in r.projects if l.name == "Apollo")
+        apollo.budget_pct = 92
+        self.assertIn(apollo, mr.projects_needing_attention(r))
+        self.assertEqual(mr._why(apollo), "92% of the estimate used")
 
     def test_without_ai(self):
         r = build()
         r.narrative = mr.fallback_narrative(r)
         out = mr.render_html(r)
         self.assertIn("3 active projects: 1 on track", out)
-        self.assertIn("Protecta", out)                       # the at-risk project still needs attention
-        self.assertIn("No client dependencies were found", out)
+        self.assertIn("Agree a recovery plan", out)          # the at-risk project still needs attention
         self.assertIn("AI was not available", out)
 
 
@@ -129,15 +156,12 @@ class FakeWriter:
         self.facts = None
 
     def project(self, name, entries):
-        return {"weekly_report": f"{name} notes", "completed": "", "pending": "", "blockers": "",
+        return {"blockers": "Waiting for UAT data" if name == "Protecta" else "",
                 "client_waiting": [{"item": "UAT sign-off", "since": "2026-12-02"}] if name == "Protecta" else []}
 
     def narrative(self, facts):
         self.facts = facts
-        return {"executive_summary": "AI summary.", "highlights": [], "concerns": [], "attention": [],
-                "hours_observation": "", "developments": [], "client_dependencies": [], "client_observation": "",
-                "utilisation_observations": [], "milestone_risks": "", "recommendations": [], "priorities": [],
-                "overall_assessment": "Fine."}
+        return {"executive_summary": "AI summary.", "attention": []}
 
 
 class AgentTests(unittest.TestCase):
@@ -169,9 +193,13 @@ class AgentTests(unittest.TestCase):
         self.assertIn("AI summary.", self.sent[0]["body"])
         self.assertEqual(self.saved, [MON])
         facts = agent._writer.facts
-        self.assertEqual(facts["projects"][0]["client_waiting"], [{"item": "UAT sign-off", "since": "2026-12-02"}])
-        self.assertNotIn("LST Operations Manager", [p["person"] for p in facts["utilisation"]])   # system account
-        self.assertNotIn("Ignored PM", [p["person"] for p in facts["utilisation"]])
+        protecta = facts["projects_needing_attention"][0]
+        self.assertEqual(protecta["client_waiting"], [{"item": "UAT sign-off", "since": "2026-12-02"}])
+        self.assertEqual(protecta["blockers"], "Waiting for UAT data")
+        people = [p["person"] for p in facts["people_needing_attention"]]
+        self.assertEqual(people, ["Poonam"])                                                  # 50%
+        self.assertNotIn("LST Operations Manager", people)                                    # system account
+        self.assertNotIn("Ignored PM", people)
 
     def test_test_send_does_not_save_the_snapshot(self):
         self.run_on(self.agent(email_to="me@x.com"))
@@ -192,16 +220,17 @@ def card_text(card) -> str:
 
 
 class TeamsCardTests(unittest.TestCase):
-    def test_four_cards_with_all_sections(self):
-        r = build(summaries={1: {"weekly_report": "Login module and payments."}})
-        r.narrative = {"executive_summary": "Busy week.", "recommendations": [{"action": "Move Poonam",
-                                                                               "reason": "idle"}]}
+    def test_three_cards_with_all_sections(self):
+        r = build(summaries={1: {"blockers": "Waiting for UAT data"}})
+        r.narrative = NARRATIVE
         cards = mr.teams_cards(r)
-        self.assertEqual(len(cards), 4)
+        self.assertEqual(len(cards), 3)
         everything = " ".join(card_text(c) for c, _ in cards)
-        for n in range(1, 11):
+        for n in range(1, 8):
             self.assertIn(f"{n}. ", everything)
-        for text in ("Needs Attention", "Busy week.", "Login module and payments.", "Move Poonam – idle", "Protecta"):
+        self.assertNotIn("8. ", everything)
+        for text in ("Needs Attention", "Busy week.", "Agree extra budget", "Waiting for UAT data", "Protecta",
+                     "Team utilisation"):
             self.assertIn(text, everything)
         self.assertTrue(all(fallback.startswith("<p>") for _, fallback in cards))
 
@@ -209,7 +238,7 @@ class TeamsCardTests(unittest.TestCase):
         r = build()
         r.narrative = mr.fallback_narrative(r)
         line = r.projects[0]
-        r.projects = [mr.ProjectLine(**{**line.__dict__, "id": i, "name": f"Project {i}", "update": "x" * 400,
+        r.projects = [mr.ProjectLine(**{**line.__dict__, "id": i, "name": f"Project {i}", "blockers": "x" * 400,
                                         "reason": "y" * 300, "status": "At Risk"}) for i in range(60)]
         r.people = [mr.PersonLine(f"Person {i}", 40, 38, 2, 0, 90, "z" * 200) for i in range(60)]
         r.exceptions = [f"Exception {i} " + "e" * 200 for i in range(80)]
@@ -217,7 +246,7 @@ class TeamsCardTests(unittest.TestCase):
         for card, _ in cards:
             self.assertLessEqual(len(card_text(card).encode("utf-8")), mr.CARD_LIMIT)
         self.assertIn("Show all", card_text(cards[1][0]))
-        self.assertIn("and 40 more", card_text(cards[1][0]))              # the email still has every row
+        self.assertRegex(card_text(cards[1][0]), r"and \d+ more")            # the email still has every row
 
     def test_report_request_wording(self):
         for text in ("management report", "send me the weekly management report", "Management-Report please"):
@@ -268,9 +297,9 @@ class TeamsDeliveryTests(AgentTests):
         app = FakeApp(["boss@x.com"])
         result = self.run_via(self.agent(app), "teams")
         self.assertEqual(result, {"teams": ["boss@x.com"], "email": ["ceo@x.com"]})
-        self.assertEqual(app.cards, ["boss@x.com"] * 4)
+        self.assertEqual(app.cards, ["boss@x.com"] * 3)
         self.assertEqual(self.sent[0]["to_email"], ["ceo@x.com"])
-        self.assertEqual((self.saved, self.cards_saved), ([MON], [4]))
+        self.assertEqual((self.saved, self.cards_saved), ([MON], [3]))
 
     def test_teams_only_when_everyone_has_the_app(self):
         app = FakeApp(["boss@x.com", "ceo@x.com"])
@@ -281,12 +310,12 @@ class TeamsDeliveryTests(AgentTests):
         app = FakeApp(["boss@x.com"])
         result = self.run_via(self.agent(app), "both")
         self.assertEqual(result["email"], ["boss@x.com", "ceo@x.com"])
-        self.assertEqual(len(app.cards), 4)
+        self.assertEqual(len(app.cards), 3)
 
     def test_dm_to_is_a_test_in_the_app_only(self):
         app = FakeApp(["me@x.com"])
         self.run_via(self.agent(app, dm_to="me@x.com"), "email")
-        self.assertEqual(app.cards, ["me@x.com"] * 4)
+        self.assertEqual(app.cards, ["me@x.com"] * 3)
         self.assertEqual((self.sent, self.saved, self.cards_saved), ([], [], []))
 
     def test_dm_to_without_the_app_fails(self):
@@ -338,7 +367,7 @@ class ChatCommandTests(unittest.TestCase):
     def test_saved_report_comes_at_once_as_cards(self):
         self.save()
         teams = self.ask("management report last week")
-        self.assertEqual(len(teams.cards), 4)
+        self.assertEqual(len(teams.cards), 3)
         self.assertIn("Weekly Management Intelligence Report", card_text(teams.cards[0][1]))
         self.assertEqual(self.started, [])
 
@@ -445,7 +474,7 @@ class OnRequestBuildTests(unittest.TestCase):
 
     def test_cards_in_the_app_and_kept(self):
         app, saved = self.run_build(True)
-        self.assertEqual((app.cards, app.texts, saved), (["boss@x.com"] * 4, [], [4]))
+        self.assertEqual((app.cards, app.texts, saved), (["boss@x.com"] * 3, [], [3]))
 
     def test_text_without_the_app(self):
         app, saved = self.run_build(False, keep=False)
