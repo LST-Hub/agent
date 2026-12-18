@@ -17,7 +17,10 @@ class DatabaseManager:
     """
     
     def __init__(self, connection_string: str):
-        self._engine = create_engine(connection_string, echo=False, pool_pre_ping=True)
+        connect_args = {"connect_timeout": 10, "read_timeout": 600, "write_timeout": 120} \
+            if connection_string.startswith("mysql+pymysql") else {}
+        self._engine = create_engine(connection_string, echo=False, pool_pre_ping=True, pool_recycle=1800,
+                                     connect_args=connect_args)
         self._session_factory = sessionmaker(bind=self._engine)
         self._ScopedSession = scoped_session(self._session_factory)
 

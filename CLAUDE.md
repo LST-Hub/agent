@@ -161,6 +161,7 @@ Teams login) lives in its own PostgreSQL `agent-db`.
     (default the other family: gpt-5.5 -> gpt-4.1, gpt-5.4-mini -> gpt-4.1-mini). The PM assistant's TaskSprint SELECTs are cached for `LOOKUP_CACHE_SECONDS`
     (default 120, 0 = off; raw rows, scoping applies after; cleared by every TaskSprint write the agent makes). Its
     system prompt keeps the fixed instructions first and the asker / date part last, for OpenAI's prompt cache.
+  - `WATCHDOG` (on | off), `WATCHDOG_SECONDS` (900): the chat and bot services exit when one round / message runs longer than that, and docker starts them again (`services/watchdog.py`). agent-db connections have connect / TCP keepalive timeouts (`agent_store.engine_options`), so a replaced agent-db fails a round instead of hanging it; a failed round drops the pool.
 - `data/teams_aliases.json`: Teams chat spelling -> exact TaskSprint person or project name.
 - `data/holidays.json`: company holidays, plus floaters `{"type": "floater", "employee_ids": [..]}`.
 - `data/employee_skills.json`: skills and roles for the forecast.

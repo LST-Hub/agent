@@ -220,8 +220,19 @@ class ChatAllocationAgent:
             return False
         try:
             return bool(conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.lock_key}).scalar())
+        except Exception as exc:
+            # the connection died (agent-db restarted): the lock went with its session; drop the connection
+            logger.warning(f"Could not release the chat lock ({type(exc).__name__}); its connection is gone.")
+            try:
+                conn.invalidate()
+            except Exception:
+                pass
+            return False
         finally:
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _load_people(self, emails: List[str]):
         """[(email, user)] for the listed emails that are active TaskSprint people."""
@@ -3858,6 +3869,17 @@ def in_office_hours(now: datetime) -> bool:
     return now.weekday() < 5 and OFFICE_START <= (now.hour, now.minute) < OFFICE_END
 
 
+def reset_agent_pool() -> None:
+    """Drop every pooled agent-db connection (after a failed round: agent-db may have been replaced)."""
+    try:
+        from database import agent_store
+        factory = agent_store._session_factory
+        if factory is not None:
+            factory.kw["bind"].dispose()
+    except Exception:
+        logger.debug("Could not reset the agent-db pool", exc_info=True)
+
+
 def watch(interval: int = None, sleep=time.sleep, now=office_now, rounds: Optional[int] = None) -> None:
     """Keep checking the chats every `interval` seconds in office hours (the chat service in docker).
     The Teams and TaskSprint logins are renewed every LOGIN_REFRESH_SECONDS."""
@@ -3869,6 +3891,8 @@ def watch(interval: int = None, sleep=time.sleep, now=office_now, rounds: Option
     done = 0
     from services.observability import FailureCounter
     failures = FailureCounter("service:chat", "The Agent chat service keeps failing", limit=6)
+    from services.watchdog import Watchdog
+    dog = Watchdog("chat round")
     while rounds is None or done < rounds:
         done += 1
         if not in_office_hours(now()):
@@ -3876,21 +3900,23 @@ def watch(interval: int = None, sleep=time.sleep, now=office_now, rounds: Option
             sleep(300)
             continue
         try:
-            if teams is None or time.monotonic() - logins_at > LOGIN_REFRESH_SECONDS:
-                from database.agent_store import get_agent_session
-                login_store = get_agent_session()
-                try:
-                    teams = ChatAllocationAgent._make_teams(login_store)
-                finally:
-                    login_store.close()
-                client, logins_at = None, time.monotonic()
-            agent = ChatAllocationAgent(teams=teams, client=client)
-            agent.run()
+            with dog.busy():
+                if teams is None or time.monotonic() - logins_at > LOGIN_REFRESH_SECONDS:
+                    from database.agent_store import get_agent_session
+                    login_store = get_agent_session()
+                    try:
+                        teams = ChatAllocationAgent._make_teams(login_store)
+                    finally:
+                        login_store.close()
+                    client, logins_at = None, time.monotonic()
+                agent = ChatAllocationAgent(teams=teams, client=client)
+                agent.run()
             client = agent._client          # keep the TaskSprint login between rounds
             failures.ok()
         except Exception as exc:
             logger.exception("chat-allocations round failed; trying again next round")
             teams = client = None
+            reset_agent_pool()
             failures.failed(exc)
         sleep(interval)
 

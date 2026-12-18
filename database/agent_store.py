@@ -326,6 +326,20 @@ def _add_columns(engine) -> None:
             conn.execute(sql(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {kind}"))
 
 
+def engine_options(url: str) -> dict:
+    """Connection settings so a call fails within about a minute instead of hanging when agent-db goes away
+    (replaced by docker compose, restarted): connect timeout, TCP keepalives and a TCP user timeout on every
+    connection, old connections recycled, and a limit on waiting for a free pooled connection."""
+    options = {"pool_pre_ping": True}
+    if url.startswith("postgresql"):
+        options.update(pool_recycle=1800, pool_timeout=30, connect_args={
+            "connect_timeout": 10,
+            "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
+            "tcp_user_timeout": 60000,        # ms: unacknowledged data on a dead connection fails after 60 s
+        })
+    return options
+
+
 def get_agent_session(url: str = None):
     """Return a session on the agent store, creating tables on first use."""
     global _session_factory
@@ -333,7 +347,7 @@ def get_agent_session(url: str = None):
         url = url or settings.agent_database_url
         if not url:
             raise ValueError("AGENT_DATABASE_URL environment variable is not set")
-        engine = create_engine(url, pool_pre_ping=True)
+        engine = create_engine(url, **engine_options(url))
         Base.metadata.create_all(engine)
         _add_columns(engine)
         _session_factory = sessionmaker(bind=engine)

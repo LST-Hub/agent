@@ -17,7 +17,7 @@ import os
 import queue
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Callable, Optional
 
 from config.settings import settings
@@ -55,6 +55,8 @@ class Worker:
         self.jobs: "queue.Queue[tuple]" = queue.Queue()
         self._client, self._client_at = None, 0.0
         self._thread = None
+        from services.watchdog import Watchdog
+        self.dog = Watchdog("Teams app")
 
     def start(self):
         if self._thread is None:
@@ -72,11 +74,14 @@ class Worker:
         while True:
             kind, email = self.jobs.get()
             try:
-                self.handle(kind, email)
+                with self.dog.busy(f"{kind} for {email}"):
+                    self.handle(kind, email)
                 failures.ok()
             except Exception as exc:
                 logger.exception(f"Teams app: {kind} for {email} failed")
                 failures.failed(exc)
+                from agents.chat_allocation_agent import reset_agent_pool
+                reset_agent_pool()
 
     def drain(self):
         """Handle every queued job now (tests)."""
@@ -216,8 +221,13 @@ def create_app(verifier: tb.TokenVerifier = None, store_factory: Callable = None
         except tb.BotAuthError as exc:
             logger.warning(f"Teams app: request refused ({exc})")
             return Response(status_code=401)
+        def run():
+            dog = getattr(worker, "dog", None)
+            with (dog.busy("request") if dog is not None else nullcontext()):
+                return handle_activity(activity, store_factory, connector, worker)
+
         try:
-            outcome = await run_in_threadpool(handle_activity, activity, store_factory, connector, worker)
+            outcome = await run_in_threadpool(run)
             logger.info(f"Teams app: {outcome}")
         except Exception:
             logger.exception("Teams app: request failed")    # still 200: a retry would fail the same way
