@@ -105,3 +105,20 @@ class AppFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GreetingTests(unittest.TestCase):
+    def test_hi_and_hello_open_the_menu(self):
+        for text in ("hi", "Hi!", "hello", "Hey", "good morning", "hi LST Ops"):
+            self.assertTrue(bm.is_menu_request(text), text)
+        for text in ("hi please add Sachin to Plaid", "hiring plan", "hello, what is my plan today"):
+            self.assertFalse(bm.is_menu_request(text), text)
+
+    def test_second_greeting_is_dropped(self):
+        from services.chat_allocations import drop_greeting
+        self.assertEqual(drop_greeting("<p>Hi Sachin \u2014 I can help with TaskSprint.</p>"),
+                         "<p>I can help with TaskSprint.</p>")
+        self.assertEqual(drop_greeting("<p>Hi Sachin,</p><p>Your plan</p>"), "<p>Your plan</p>")
+        self.assertEqual(drop_greeting("Hello Rutuja, here it is"), "Here it is")
+        for text in ("<p>Highlights of the week</p>", "<p>Here is your plan</p>", ""):
+            self.assertEqual(drop_greeting(text), text)

@@ -40,7 +40,8 @@ MENU_BUTTON = ("Menu", "menu")
 PLAN_HINT = "To post today's plan, type one line per task: **Project - Task - Hours** (e.g. Protecta - Testing - 4h)."
 
 _MENU = re.compile(r"^(show (me )?(the )?)?(menu|help|commands|options|what can (you|i) do( here)?|"
-                   r"what can i ask|show commands|show menu|start)$")
+                   r"what can i ask|show commands|show menu|start|hi|hii+|hello|hey|hi there|hello there|"
+                   r"good (morning|afternoon|evening))( lst( ops)?)?$")
 
 
 def is_menu_request(text: str) -> bool:

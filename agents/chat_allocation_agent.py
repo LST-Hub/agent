@@ -41,7 +41,7 @@ from services.allocation_extraction import OpenAIAllocationExtractor
 from services.allocation_matching import NameMatcher, load_aliases, normalize
 from services.chat_allocations import (
     ADD_TO_PROJECT, CANCELLED_HTML, GREETING_HTML, HELP_HTML, NOTHING_WAITING_HTML, THANKS_HTML, AllocationRow,
-    ChatPlan, PmRequest, build_plan, classify_reply, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
+    ChatPlan, PmRequest, build_plan, classify_reply, drop_greeting, greeting_html, has_content, merge_rows, my_tasks, my_tasks_html,
     pick_task, pm_message_html, reply_html, requested_html, self_request, rows_from_json, rows_to_json,
     not_found_html, suggest,
 )
@@ -552,8 +552,8 @@ class ChatAllocationAgent:
             return result
         first_text = next((i for i, s in enumerate(steps) if s[0] == "text"), None)
         if first_text is not None:
-            steps[first_text] = ("text", greeting_html(user.name) + steps[first_text][1])
-        result["reply"] = greeting_html(user.name) + "".join(p for p in parts if p)
+            steps[first_text] = ("text", greeting_html(user.name) + drop_greeting(steps[first_text][1]))
+        result["reply"] = greeting_html(user.name) + drop_greeting("".join(p for p in parts if p))
         result["cards"] = len(cards)
         if self.dry_run:
             print(f"\n--- {user.name} ({email}): {len(new)} new message(s) ---\n  reply: {result['reply']}")

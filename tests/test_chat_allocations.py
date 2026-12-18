@@ -456,7 +456,7 @@ class AgentTests(unittest.TestCase):
                                          self.msg("m3", "how does this work?", hour=12)], [], store=store,
                                         intents=intents)
         reply = teams.sent[0][1]
-        self.assertIn("Hello! Post today's plan", reply)
+        self.assertIn("<p>Hi Sachin,</p><p>Post today's plan", reply)
         self.assertIn("You're welcome", reply)
         self.assertIn("I save your work plan for today", reply)
         self.assertEqual(self.statuses(store), [("m1", "greeting"), ("m2", "thanks"), ("m3", "question")])

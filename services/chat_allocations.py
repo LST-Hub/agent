@@ -18,6 +18,7 @@ Plain, testable rules (the AI only turns the message into rows; see allocation_e
 
 import html
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -307,6 +308,26 @@ def rows_to_json(rows: Sequence[AllocationRow]) -> str:
 
 def rows_from_json(text: str) -> List[AllocationRow]:
     return [AllocationRow(**r) for r in json.loads(text or "[]")]
+
+
+_GREETING = re.compile(r"^(\s*<p>)?\s*(hi|hello|hey|dear)\b[^,:\u2014\u2013<.!\n-]{0,40}\s*[,:!\u2014\u2013-]+\s*",
+                       re.IGNORECASE)
+
+
+def drop_greeting(text: str) -> str:
+    """The reply already starts with "Hi <name>,": take a second greeting off the start of the answer."""
+    m = _GREETING.match(text or "")
+    if not m:
+        return text
+    rest = text[m.end():]
+    if m.group(1):
+        rest = "<p>" + rest
+        rest = re.sub(r"^<p>\s*</p>", "", rest)
+    if rest[:1].islower():
+        rest = rest[0].upper() + rest[1:]
+    elif rest.startswith("<p>") and rest[3:4].islower():
+        rest = "<p>" + rest[3].upper() + rest[4:]
+    return rest
 
 
 def greeting_html(name: str) -> str:
