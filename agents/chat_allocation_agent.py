@@ -397,9 +397,10 @@ class ChatAllocationAgent:
                 flush()
                 parts.append(self._my_timesheet(store, user, m, asked))
                 continue
-            if timesheet_on and cts.timesheet_request(m.text):    # "timesheet": start (again) today's timesheet
+            fill_day = cts.fill_request(m.text, self.today) if timesheet_on else None
+            if fill_day is not None:       # "timesheet [yesterday / 16 Dec]": start (again) that day's timesheet
                 flush()
-                parts.append(self._start_timesheet(store, user, m))
+                parts.append(self._start_timesheet(store, user, m, fill_day))
                 sheet = self._open_timesheet(store, user.id)
                 continue
             if sheet is not None:          # today's timesheet is being filled in: its messages go there first
@@ -647,7 +648,7 @@ class ChatAllocationAgent:
             return part
         if action in ("plan_yes", "plan_no"):
             return self._answer(store, user, message, "yes" if action == "plan_yes" else "no")
-        if action in ("timesheet_submit", "timesheet_cancel"):
+        if action in ("timesheet_submit", "timesheet_cancel", "timesheet_more"):
             if sheet is None:
                 part = ("<p>That timesheet is already saved or cancelled. Send <b>timesheet</b> to start "
                         "again.</p>")
@@ -655,10 +656,10 @@ class ChatAllocationAgent:
                 if not self.dry_run:
                     sheet.status, sheet.updated_at = "cancelled", _utcnow()
                 part = cts.CANCELLED_HTML
-            elif value.get("date") != self.today.isoformat() or value.get("sheet") not in (None, sheet.id):
+            elif value.get("date") != sheet.work_date.isoformat() or value.get("sheet") not in (None, sheet.id):
                 part = "<p>That form is out of date; please use the latest timesheet form.</p>"
             else:
-                part = self._timesheet_form(store, user, sheet, value)
+                part = self._timesheet_form(store, user, sheet, value, more=action == "timesheet_more")
             self._mark(store, [message], user.id, "timesheet", part)
             return part
         part = "<p>That button is no longer active. Send <b>help</b> to see what I can do.</p>"
@@ -689,8 +690,9 @@ class ChatAllocationAgent:
         self._mark(store, [message], user.id, "my_timesheet", part)
         return part
 
-    def _timesheet_form(self, store, user, sheet, value: Dict) -> str:
-        """The timesheet card submitted: apply its fields; save in TaskSprint when complete, else ask again."""
+    def _timesheet_form(self, store, user, sheet, value: Dict, more: bool = False) -> str:
+        """The timesheet card submitted: apply its fields; save in TaskSprint when complete, else ask again.
+        more ("Add more work"): keep what was filled in and show the card again with empty rows for more work."""
         from database.agent_store import _utcnow
         mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
         lines = cts.from_form(cts.lines_from_json(sheet.data), value)
@@ -700,10 +702,18 @@ class ChatAllocationAgent:
             lines = cts.add_from_form(lines, value, self._pick_lines(ctx))
         if not self.dry_run:
             sheet.data, sheet.updated_at = cts.lines_to_json(lines), _utcnow()
+        day = sheet.work_date
+        if more:
+            if not self.dry_run:
+                store.commit()
+            part = (f"<p>Kept what you filled in for {day:%a %d-%m-%Y} ({len(lines)} "
+                    f"{'entry' if len(lines) == 1 else 'entries'}); add more work below, then press Submit.</p>")
+            return self._card(part, teams_cards.timesheet_card(day, lines, sheet.id, mode,
+                                                               picks=self._picks_safe(user, ctx)))
         if cts.ready(lines):
             return self._save_timesheet(store, user, sheet, lines, mode)
-        part = cts.summary_html(self.today, lines, mode=mode)
-        return self._card(part, teams_cards.timesheet_card(self.today, lines, sheet.id, mode,
+        part = cts.summary_html(day, lines, mode=mode)
+        return self._card(part, teams_cards.timesheet_card(day, lines, sheet.id, mode,
                                                            todo=cts.problems(lines),
                                                            picks=self._picks_safe(user, ctx)))
 
@@ -2206,10 +2216,17 @@ class ChatAllocationAgent:
     # ------------------------------------------------------------ timesheet through the chat (TIMESHEET_CHAT_USERS)
 
     def _open_timesheet(self, store, user_id: int):
-        """Today's timesheet the person is filling in, or None."""
-        from database.agent_store import ChatTimesheetDraft
-        return (store.query(ChatTimesheetDraft).filter_by(user_id=user_id, work_date=self.today, status="open")
-                .order_by(ChatTimesheetDraft.id.desc()).first())
+        """The timesheet the person is filling in, or None: today's, or an earlier day's ("timesheet yesterday")
+        worked on in the last 12 hours (an old unfinished one does not catch later replies)."""
+        from database.agent_store import ChatTimesheetDraft, _utcnow
+        rows = (store.query(ChatTimesheetDraft).filter_by(user_id=user_id, status="open")
+                .order_by(ChatTimesheetDraft.id.desc()).all())[:5]
+        recent = _utcnow() - timedelta(hours=12)
+        for row in rows:
+            if row.work_date == self.today or (row.work_date < self.today and row.updated_at
+                                               and row.updated_at >= recent):
+                return row
+        return None
 
     def _task_picks(self, ctx) -> List[tuple]:
         """("projectId:taskId", "Project – Task") for every task the person is on in an open project: the
@@ -2252,24 +2269,25 @@ class ChatAllocationAgent:
             if own and store is not None and self._store is None:
                 store.close()
 
-    def _day_lines(self, user, store=None):
+    def _day_lines(self, user, store=None, day: Optional[date] = None):
         """(lines, already in the timesheet, unclear) for today: the person's TaskSprint allocations; when there
         are none, the plan they sent in the 1:1 chat without replying yes yet; else the plan they posted in the
         Teams allocation chat (saved by teams-allocations), each task matched to their TaskSprint tasks; a plan
         whose task is not clear is listed for them to write out (read-only)."""
         from database.repositories.timesheet_repo import TimesheetRepository
+        day = day or self.today
         session = next(get_db_session())
         try:
-            plan = ResourceAllocationRepository(session).get_user_day_plan(user.id, self.today)
-            done = TimesheetRepository(session).get_user_day_task_ids(user.id, self.today)
+            plan = ResourceAllocationRepository(session).get_user_day_plan(user.id, day)
+            done = TimesheetRepository(session).get_user_day_task_ids(user.id, day)
         finally:
             session.close()
         unclear = []
-        if not plan:
+        if not plan and day == self.today:        # the plan sent in the chat without yes is today's only
             plan = self._pending_plan_rows(user.id, store)
         if not plan:
             from services.teams_plans import load_plans_safe
-            posted = [r for r in load_plans_safe(self.today, self.today) if r["userId"] == user.id]
+            posted = [r for r in load_plans_safe(day, day) if r["userId"] == user.id]
             ctx = self._context(user) if posted else None
             for r in posted:
                 pid, pname, written = r["projectId"], r["projectName"], (r.get("task") or "").strip()
@@ -2286,25 +2304,31 @@ class ChatAllocationAgent:
             skipped = ["the entries you already logged today"]
         return lines, skipped, unclear
 
-    def _new_timesheet(self, store, user, lines):
+    def _new_timesheet(self, store, user, lines, day: Optional[date] = None):
         from database.agent_store import ChatTimesheetDraft, _utcnow
         if self.dry_run:
             return None
         old = self._open_timesheet(store, user.id)
         if old is not None:
             old.status, old.updated_at = "cancelled", _utcnow()
-        row = ChatTimesheetDraft(user_id=user.id, work_date=self.today, data=cts.lines_to_json(lines), status="open")
+        row = ChatTimesheetDraft(user_id=user.id, work_date=day or self.today, data=cts.lines_to_json(lines),
+                                 status="open", updated_at=_utcnow())
         store.add(row)
         store.commit()
         return row
 
-    def _start_timesheet(self, store, user, message) -> str:
-        lines, skipped, unclear = self._day_lines(user, store)
-        row = self._new_timesheet(store, user, lines)
-        part = cts.prompt_html(self.today, lines, skipped, unclear)
+    def _start_timesheet(self, store, user, message, day: Optional[date] = None) -> str:
+        day = day or self.today
+        problem = cts.day_problem(day, self.today)
+        if problem:
+            self._mark(store, [message], user.id, "timesheet", problem)
+            return problem
+        lines, skipped, unclear = self._day_lines(user, store, day)
+        row = self._new_timesheet(store, user, lines, day)
+        part = cts.prompt_html(day, lines, skipped, unclear)
         self._mark(store, [message], user.id, "timesheet", part)
         mode = "draft" if settings.timesheet_chat_mode == "draft" else "submit"
-        return self._card(part, teams_cards.timesheet_card(self.today, lines, getattr(row, "id", None), mode,
+        return self._card(part, teams_cards.timesheet_card(day, lines, getattr(row, "id", None), mode,
                                                            skipped=skipped, unclear=unclear,
                                                            picks=self._picks_safe(user)))
 
@@ -2365,8 +2389,8 @@ class ChatAllocationAgent:
             lines, notes = cts.apply(lines, got, self._find_task_line(ctx))
             if not self.dry_run:
                 sheet.data, sheet.updated_at = cts.lines_to_json(lines), _utcnow()
-            part = cts.summary_html(self.today, lines, notes, mode)
-            part = self._card(part, teams_cards.timesheet_card(self.today, lines, sheet.id, mode, notes=notes,
+            part = cts.summary_html(sheet.work_date, lines, notes, mode)
+            part = self._card(part, teams_cards.timesheet_card(sheet.work_date, lines, sheet.id, mode, notes=notes,
                                                                todo=cts.problems(lines),
                                                                picks=self._picks_safe(user, ctx)))
         self._mark(store, [message], user.id, "timesheet", part)
@@ -2375,21 +2399,22 @@ class ChatAllocationAgent:
     def _save_timesheet(self, store, user, sheet, lines, mode: str) -> str:
         """After the person's yes: save the entries in their TaskSprint timesheet (all or nothing)."""
         from database.agent_store import _utcnow
+        day = sheet.work_date
         if not cts.ready(lines):
-            return cts.summary_html(self.today, lines, mode=mode)
+            return cts.summary_html(day, lines, mode=mode)
         if self.dry_run:
             return f"<p>(dry run) yes would {'submit' if mode == 'submit' else 'save as Draft'} {len(lines)} entries.</p>"
         try:
-            saved = (self._client or self._get_client()).save_timesheet(user.id, self.today, cts.entries(lines),
+            saved = (self._client or self._get_client()).save_timesheet(user.id, day, cts.entries(lines),
                                                                         submit=mode == "submit")
         except (TaskSprintError, OSError) as exc:
-            logger.error(f"TaskSprint refused the timesheet of {user.name} on {self.today}: {exc}")
+            logger.error(f"TaskSprint refused the timesheet of {user.name} on {day}: {exc}")
             return cts.refused_html(str(exc))
         sheet.status, sheet.updated_at = "submitted", _utcnow()
         sheet.timesheet_ids = json.dumps(saved.get("ids") or [])
         store.commit()
-        logger.info(f"{user.name}: timesheet for {self.today} saved in TaskSprint ({len(lines)} entries, {mode}).")
-        return cts.saved_html(self.today, lines, mode, settings.tasksprint_url)
+        logger.info(f"{user.name}: timesheet for {day} saved in TaskSprint ({len(lines)} entries, {mode}).")
+        return cts.saved_html(day, lines, mode, settings.tasksprint_url)
 
     @staticmethod
     def _app_sender(store, email: str):

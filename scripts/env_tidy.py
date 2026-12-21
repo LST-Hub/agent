@@ -95,6 +95,8 @@ SECTIONS = [
         ("CHAT_ALLOCATION_USERS", "Emails who may use the Agent chat / LST Ops app (plans, my tasks, questions)"),
         ("TIMESHEET_CHAT_USERS", "Emails who get the 18:00 timesheet card and may send 'timesheet'"),
         ("TIMESHEET_CHAT_MODE", "submit (default) = timesheets go for approval; draft = saved as Draft"),
+        ("TIMESHEET_CHAT_DAYS_BACK", "days back the chat may fill a timesheet (default 7); same as TaskSprint's "
+                                     "AGENT_TIMESHEET_DAYS_BACK"),
         ("CHAT_MANAGER_IDS", "TaskSprint user IDs of management: all projects, people edits, offboarding, clients"),
         ("CHAT_CHANGE_PM_IDS", "PM user IDs allowed to change TaskSprint from the chat (add/remove/edit/new project...)"),
         ("CHAT_PM_IDS", "PMs on IGNORE_ID who still get PM requests and approval reminders"),

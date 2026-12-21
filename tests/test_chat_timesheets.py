@@ -31,6 +31,18 @@ class LineTests(unittest.TestCase):
         self.assertEqual([(l.task_name, l.seconds, l.allocation_id) for l in lines], [("Development", 5 * 3600, 901)])
         self.assertEqual(skipped, ["Minimalist - Support"])
 
+    def test_fill_request_days(self):
+        from datetime import date
+        today = date(2026, 12, 21)
+        cases = {"timesheet": today, "Fill my timesheet": today, "timesheet please": today,
+                 "timesheet yesterday": date(2026, 12, 20), "fill yesterday's timesheet": date(2026, 12, 20),
+                 "fill Friday's timesheet": date(2026, 12, 18), "timesheet for 16 Dec": date(2026, 12, 16),
+                 "log my timesheet of 16-12": date(2026, 12, 16), "submit timesheet 18/12": date(2026, 12, 18)}
+        for text, day in cases.items():
+            self.assertEqual(cts.fill_request(text, today), day, text)
+        for text in ("timesheet last week", "what is a timesheet", "hello"):
+            self.assertIsNone(cts.fill_request(text, today), text)
+
     def test_timesheet_request(self):
         for text in ("timesheet", "Fill my timesheet", "submit today's timesheet", "<p>timesheet please</p>",
                      "log my timesheet for today"):
@@ -160,7 +172,7 @@ class ChatFlowTests(unittest.TestCase):
                 mock.patch.object(ca.settings, "timesheet_chat_mode", self.mode), \
                 mock.patch.object(ca.settings, "tasksprint_url", "https://ts.example"), \
                 mock.patch.object(cts, "OpenAITimesheetExtractor", FakeTsExtractor), \
-                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u, store=None: (*cts.plan_lines(PLAN, []), [])):
+                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u, store=None, day=None: (*cts.plan_lines(PLAN, []), [])):
             _, teams, _, _ = self.run_agent([self.msg(f"t{self.count}", text, hour=hour)], [], client=client,
                                             store=self.store)
         return teams.sent[0][1] if teams.sent else "", client
@@ -275,7 +287,7 @@ class EveningPromptTests(unittest.TestCase):
                 mock.patch.object(ca, "is_holiday", lambda d: False), \
                 mock.patch.object(ca.ChatAllocationAgent, "_load_people",
                                   lambda s, e: [(x, tca.User()) for x in e]), \
-                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u, store=None: (*cts.plan_lines(plan, list(done)), [])):
+                mock.patch.object(ca.ChatAllocationAgent, "_day_lines", lambda s, u, store=None, day=None: (*cts.plan_lines(plan, list(done)), [])):
             results = agent.prompt_timesheets()
         return results, teams
 

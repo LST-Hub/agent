@@ -23,13 +23,15 @@ class MenuTests(unittest.TestCase):
         employee = bm.for_person("Rohan Shinde", "employee", True, False, False)[0]
         pm = bm.for_person("Pranali Pawar", "pm", True, True, True)[0]
         manager = bm.for_person("Rahul X", "manager", False, False, True)[0]
-        self.assertEqual(commands(employee), ["my tasks", "timesheet", "my timesheet", "my timesheet last week"])
+        self.assertEqual(commands(employee), ["my tasks", "timesheet", "timesheet yesterday", "my timesheet",
+                                             "my timesheet last week"])
         self.assertIn("team today", commands(pm))
         self.assertIn("pending approvals on my projects", commands(pm))
         self.assertIn("new project", commands(pm))
         self.assertNotIn("management report", commands(pm))
         self.assertEqual(commands(manager)[0], "management report")
         self.assertNotIn("timesheet", commands(manager))           # not a TIMESHEET_CHAT_USERS person
+        self.assertNotIn("timesheet yesterday", commands(manager))
         self.assertIn("new user", commands(manager))
         self.assertNotIn("new project", commands(manager))          # not a CHAT_CHANGE_PM_IDS PM
 

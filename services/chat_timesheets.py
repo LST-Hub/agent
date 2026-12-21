@@ -12,6 +12,7 @@ default) or as Draft. A person can also start it themselves by sending "timeshee
 
 import html
 import json
+import os
 import re
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -67,6 +68,56 @@ def plan_lines(plan: Sequence[Dict], done_task_ids: Sequence[int]) -> Tuple[List
 
 _REQUEST = re.compile(r"^(please\s+)?((fill|submit|log|do|start|enter|add|update)\s+)?(in\s+)?(my\s+)?(today'?s\s+)?"
                       r"time\s?sheets?(\s+(for\s+)?today)?(\s+please)?[\s.!]*$", re.IGNORECASE)
+
+
+DEFAULT_DAYS_BACK = 7
+
+
+def days_back() -> int:
+    """How many days back the chat may fill a timesheet (TIMESHEET_CHAT_DAYS_BACK, default 7). Keep it the same as
+    TaskSprint's AGENT_TIMESHEET_DAYS_BACK: TaskSprint refuses older days."""
+    try:
+        return max(0, int(os.getenv("TIMESHEET_CHAT_DAYS_BACK") or DEFAULT_DAYS_BACK))
+    except ValueError:
+        return DEFAULT_DAYS_BACK
+
+
+_FILL = re.compile(r"^(please |pls )?((fill|submit|log|do|start|enter|add|update|complete|send)( in| up)? )?"
+                   r"(my )?(?P<pre>.*?)time ?sheets?(?P<post>.*?)( please| pls)?$")
+
+
+def fill_request(text: str, today: date) -> Optional[date]:
+    """The day a fill request is for: 'timesheet' / 'fill my timesheet' = today; 'timesheet yesterday',
+    'fill Monday's timesheet', 'timesheet for 16 Dec', 'log my timesheet of 16-12' = that day.
+    None when it is not a fill request (or the day is not understood)."""
+    from services.my_timesheet import period_for
+    key = " ".join(re.sub(r"[^a-z0-9/' -]+", " ", (text or "").lower()).replace("-", " - ").split())
+    key = key.replace(" - ", "-")
+    m = _FILL.match(key)
+    if not m:
+        return None
+    pre = re.sub(r"(\b'?s|'s)$", "", (m.group("pre") or "").strip()).strip()
+    post = re.sub(r"^(for|of|on|dated)\b", "", (m.group("post") or "").strip()).strip()
+    words = " ".join(w for w in (pre, post) if w).strip()
+    if not words or words in ("today", "todays", "for today"):
+        return today
+    if len(words) > 30:
+        return None
+    period = period_for(words, today)
+    if period is None or period.first != period.last:
+        return None
+    return period.first
+
+
+def day_problem(day: date, today: date) -> Optional[str]:
+    """Why the chat cannot fill that day (None when it can)."""
+    if day > today:
+        return "<p>I can only fill days up to today, not future days.</p>"
+    limit = days_back()
+    if (today - day).days > limit:
+        return (f"<p>I can fill your timesheet for up to {limit} days back. For {day:%a %d-%m-%Y}, please fill it "
+                "in TaskSprint.</p>")
+    return None
 
 
 def timesheet_request(text: str) -> bool:
@@ -146,7 +197,7 @@ def prompt_html(day: date, lines: Sequence[Line], skipped: Sequence[str] = (), u
         return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}.</p>" + done +
                 "<p>I will show you everything before saving; <b>cancel</b> stops.</p>")
     if not lines:
-        return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}. I don't see a plan for today "
+        return (f"<p>Let's fill your timesheet for {day:%a %d-%m-%Y}. I don't see a plan for that day "
                 "that is not in your timesheet yet.</p>" + done +
                 "<p>Send your work as <b>Project, Task, hours, description</b> (one line per task), e.g. "
                 "<i>Protecta, Testing, 4h, regression of the login module</i>.</p>")

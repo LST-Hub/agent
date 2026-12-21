@@ -88,7 +88,7 @@ class CardFlowTests(tct.ChatFlowTests):
                     mock.patch.object(ca.settings, "timesheet_chat_mode", self.mode), \
                     mock.patch.object(ca.settings, "tasksprint_url", "https://ts.example"), \
                     mock.patch.object(ca.ChatAllocationAgent, "_day_lines",
-                                      lambda s, u, store=None: (*cts.plan_lines(tct.PLAN, []), [])):
+                                      lambda s, u, store=None, day=None: (*cts.plan_lines(tct.PLAN, []), [])):
                 _, teams, _, _ = self.run_agent([self.msg(f"a{self.count}", text)], [tca.raw(msg=f"a{self.count}")],
                                                 client=client, store=self.store)
         return teams, client
@@ -109,6 +109,47 @@ class CardFlowTests(tct.ChatFlowTests):
         again, client = self.say_app(self.form(desc_1="again"))           # an old form pressed again
         self.assertEqual(client.saved, [])
         self.assertIn("already saved or cancelled", again.sent[0][1])
+
+    def test_earlier_day(self):
+        from datetime import timedelta
+        day = TODAY - timedelta(days=2)
+        teams, _ = self.say_app(f"fill my timesheet for {day:%d-%m-%Y}")
+        to, card, fallback = teams.cards[0]
+        self.assertIn(f"{day:%d-%m-%Y}", card["body"][0]["text"])
+        teams, client = self.say_app(tc.value_text({"action": "timesheet_submit", "date": day.isoformat(), "n": 2,
+                                                    "hours_1": 4, "desc_1": "Login page fixes", "hours_2": 2,
+                                                    "desc_2": "Answered client tickets"}))
+        self.assertEqual(client.saved[0][1], day)                           # saved on that day, not today
+        self.assertEqual(self.sheet().work_date, day)
+
+    def test_too_old_or_future_day(self):
+        from datetime import timedelta
+        teams, _ = self.say_app(f"timesheet for {TODAY - timedelta(days=40):%d-%m-%Y}")
+        self.assertIn("up to 7 days back", teams.sent[0][1])
+        with mock.patch.dict("os.environ", {"TIMESHEET_CHAT_DAYS_BACK": "60"}):
+            teams, _ = self.say_app(f"timesheet for {TODAY - timedelta(days=40):%d-%m-%Y}")
+        self.assertEqual(teams.sent, [])                                    # the form came instead
+        self.assertEqual(len(teams.cards), 1)
+        teams, _ = self.say_app(f"timesheet for {TODAY + timedelta(days=3):%d-%m-%Y}")
+        self.assertIn("not future days", teams.sent[0][1])
+
+    def test_add_more_work_keeps_what_was_filled_in(self):
+        self.say_app("timesheet")
+        teams, client = self.say_app(tc.value_text({"action": "timesheet_more", "date": TODAY.isoformat(), "n": 2,
+                                                    "hours_1": 3, "desc_1": "Login page fixes"}))
+        self.assertEqual(client.saved, [])                                  # nothing saved yet
+        card = teams.cards[0][1]
+        self.assertEqual(inputs(card)["desc_1"]["value"], "Login page fixes")
+        self.assertEqual(inputs(card)["hours_1"]["value"], 3)
+        self.assertEqual(self.sheet().status, "open")
+
+    def test_add_more_work_button(self):
+        lines = [cts.Line(1, "Protecta", 11, "Development", 4 * 3600)]
+        card = tc.timesheet_card(TODAY, lines, 7, picks=[("1:11", "Protecta – Development")])
+        more = [a for a in card["actions"] if a["title"] == "Add more work"]
+        self.assertEqual(more[0]["data"]["action"], "timesheet_more")
+        self.assertEqual(more[0]["data"]["sheet"], 7)
+        self.assertNotIn("Add more work", [a["title"] for a in tc.timesheet_card(TODAY, lines, 7)["actions"]])
 
     def test_incomplete_form_comes_back(self):
         self.say_app("timesheet")

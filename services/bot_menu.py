@@ -21,6 +21,7 @@ MAX_SUGGESTIONS = 3                    # Teams shows only the first three
 
 # (button title, the command it sends)
 OWN_WORK = [("My tasks", "my tasks"), ("Fill today's timesheet", "timesheet"),
+            ("Fill yesterday's timesheet", "timesheet yesterday"),
             ("My timesheet this week", "my timesheet"), ("My timesheet last week", "my timesheet last week")]
 TEAM = [("Team plans today", "team today"), ("Who hasn't posted a plan", "who hasn't posted"),
         ("Pending approvals", "pending approvals on my projects"),
@@ -55,7 +56,7 @@ def suggestions_on() -> bool:
 
 def sections(role: str, timesheet_on: bool, can_change: bool, can_new_user: bool) -> List[Tuple[str, List]]:
     """[(heading, [(title, command), ...]), ...] for this person."""
-    own = [b for b in OWN_WORK if timesheet_on or b[1] != "timesheet"]
+    own = [b for b in OWN_WORK if timesheet_on or not b[1].startswith("timesheet")]
     changes = [b for b in CHANGES if (b[1] == "new project" and can_change) or (b[1] == "new user" and can_new_user)]
     if role == "manager":
         out = [("Management", MANAGEMENT), ("Your own work", own)]

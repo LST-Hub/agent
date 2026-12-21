@@ -170,7 +170,7 @@ def timesheet_card(day: date, lines: Sequence, sheet_id: Optional[int], mode: st
     if todo:
         body.append(text("Still needed: " + "; ".join(todo), color="Attention"))
     if not lines:
-        body.append(text("No plan for today that is not in your timesheet yet. " +
+        body.append(text("No plan for this day that is not in your timesheet yet. " +
                          ("Choose your work below, or type it in the chat as Project, Task, hours, description."
                           if picks else "Type your work in the chat as Project, Task, hours, description.")))
     for i, l in enumerate(lines, 1):
@@ -201,6 +201,8 @@ def timesheet_card(day: date, lines: Sequence, sheet_id: Optional[int], mode: st
         data["sheet"] = sheet_id
     title = "Submit timesheet" if mode == "submit" else "Save as Draft"
     actions = [submit(title, data, "positive")] if lines or picks else []
+    if picks:                                  # keep what is filled in and show empty rows for more work
+        actions.append(submit("Add more work", dict(data, action="timesheet_more")))
     actions.append(submit("Cancel", {"action": "timesheet_cancel"}, "destructive", inputs=False))
     return card(body, actions)
 
