@@ -57,22 +57,30 @@ def outline_icon() -> bytes:
     return _draw(32, "L", 4, (255, 255, 255, 255), (0, 0, 0, 0))
 
 
-def manifest(app_id: str, version: str = "1.0.0", website: str = None) -> dict:
+def manifest(app_id: str, version: str = "1.0.0", website: str = None, tasksprint: str = None) -> dict:
+    """website: privacy / terms links (BOT_APP_WEBSITE, default the company site). tasksprint (TASKSPRINT_URL): the
+    "Created by" link on the app's page in Teams and the address in its description, so TaskSprint is one click away."""
     website = (website or os.getenv("BOT_APP_WEBSITE") or "https://www.lstconsultancy.com").rstrip("/")
+    if tasksprint is None:
+        from config.settings import settings
+        tasksprint = getattr(settings, "tasksprint_url", "") or ""
+    tasksprint = tasksprint.rstrip("/")
+    open_ts = f" Open TaskSprint: {tasksprint}" if tasksprint else ""
     return {
         "$schema": "https://developer.microsoft.com/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
         "manifestVersion": "1.17",
         "version": version,
         "id": app_id,
-        "developer": {"name": "LST Consultancy", "websiteUrl": website, "privacyUrl": website,
-                      "termsOfUseUrl": website},
+        "developer": {"name": "LST Consultancy · TaskSprint" if tasksprint else "LST Consultancy",
+                      "websiteUrl": tasksprint or website, "privacyUrl": website, "termsOfUseUrl": website},
         "name": {"short": APP_NAME, "full": f"{APP_NAME} - LST operations agent"},
         "description": {
             "short": "Day plans, timesheet reminders and PM answers from TaskSprint.",
             "full": ("The LST operations agent in Teams. Post your day plan (Project - Task - Hours) and it is saved "
                      "in TaskSprint after you confirm. Day plan, timesheet, description and approval reminders "
                      "arrive in this chat. Project managers can ask about their projects and team in their own "
-                     "words: hours, plans, timesheet gaps, idle time and approvals."),
+                     "words: hours, plans, timesheet gaps, idle time and approvals. Send menu for your buttons."
+                     + open_ts),
         },
         "icons": {"color": "color.png", "outline": "outline.png"},
         "accentColor": "#%02X%02X%02X" % ACCENT,

@@ -225,6 +225,17 @@ class BotCardTests(ttb.Base):
         routed.send_card("other@lst.com", tc.card([]), "<p>text</p>")       # no app: the text instead
         user.send.assert_called_once_with("other@lst.com", "<p>text</p>")
 
+    def test_manifest_links_to_tasksprint(self):
+        from bot_server.package import manifest
+        m = manifest(ttb.APP_ID, "1.1.1", tasksprint="https://app.tasksprint.app/")
+        self.assertEqual(m["developer"]["websiteUrl"], "https://app.tasksprint.app")
+        self.assertEqual(m["developer"]["name"], "LST Consultancy · TaskSprint")
+        self.assertLessEqual(len(m["developer"]["name"]), 32)
+        self.assertIn("Open TaskSprint: https://app.tasksprint.app", m["description"]["full"])
+        self.assertTrue(m["developer"]["privacyUrl"].startswith("https://www.lstconsultancy.com"))
+        plain = manifest(ttb.APP_ID, "1.1.1", tasksprint="")
+        self.assertEqual(plain["developer"]["websiteUrl"], "https://www.lstconsultancy.com")
+
     def test_package_lists_the_prompts(self):
         from bot_server.package import manifest
         commands = [c["title"] for c in manifest(ttb.APP_ID, "1.0.0")["bots"][0]["commandLists"][0]["commands"]]
