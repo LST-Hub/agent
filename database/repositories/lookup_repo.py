@@ -67,6 +67,11 @@ class LookupRepository:
             {"e": (email or "").strip().lower()}).fetchall()
         return [dict(r._mapping) for r in rows]
 
+    def client_details(self) -> List[Dict]:
+        """Every client with its business details (no email / phone: they never go to the AI)."""
+        return self._rows("SELECT id, name, active, country, address, notes FROM Client WHERE workspaceId = 3 "
+                          "ORDER BY name")
+
     def project_names(self) -> List[Dict]:
         return self._rows("SELECT id, name, clientId, active FROM Project WHERE workspaceId = 3")
 

@@ -208,6 +208,38 @@ class PmDataTests(unittest.TestCase):
         self.assertEqual({(g["person"], g["project"]): g["hours"] for g in r["groups"]},
                          {("Sanket Lokhande", PROJECTS[1]): 4, ("Sanket Lokhande", pa.OTHER): 4})
 
+    def test_clients(self):
+        from database.repositories.lookup_repo import LookupRepository
+        from database.repositories.project_repo import ProjectRepository
+        clients = [{"id": 90, "name": "Ryan  Trueblood", "active": 1, "country": "United States", "address": None,
+                    "notes": ""},
+                   {"id": 9, "name": "Ray Burns", "active": 0, "country": None, "address": None, "notes": None},
+                   {"id": 5, "name": "Acme", "active": 1, "country": None, "address": None, "notes": None}]
+        projects = [{"id": 2, "name": "CEMCO", "clientId": 90, "active": 1},
+                    {"id": 9, "name": "TrueCore", "clientId": 90, "active": 1},
+                    {"id": 1, "name": PROJECTS[1], "clientId": 9, "active": 1}]
+        detail = lambda s, ids: [{"id": i, "pmName": "Vinod Mahale", "statusName": "Inprogress"} for i in ids]
+        with mock.patch.object(LookupRepository, "client_details", lambda s: clients), \
+                mock.patch.object(LookupRepository, "project_names", lambda s: projects), \
+                mock.patch.object(ProjectRepository, "get_project_details", detail):
+            boss = self.data(manager=True)
+            r = boss.call("clients", {"clients": ["Ryan Trueblood"]})
+            self.assertEqual([c["client"] for c in r["clients"]], ["Ryan  Trueblood"])
+            self.assertEqual([p["project"] for p in r["clients"][0]["projects"]], ["CEMCO", "TrueCore"])
+            self.assertEqual(r["clients"][0]["projects"][0]["pm"], "Vinod Mahale")
+            self.assertEqual(r["clients"][0]["country"], "United States")
+            self.assertNotIn("notes", r["clients"][0])                       # empty fields left out
+            self.assertEqual(boss.clients(["cemco"])["clients"][0]["client"], "Ryan  Trueblood")  # by project
+            self.assertEqual({c["client"] for c in boss.clients()["clients"]}, {"Ryan  Trueblood", "Acme"})
+            self.assertEqual(len(boss.clients(include_inactive=True)["clients"]), 3)
+            self.assertEqual(boss.clients(["Nobody Here"])["clients"], [])
+            pm = self.data()                                                   # PM of 1, 9, 10
+            seen = pm.clients(include_inactive=True)["clients"]
+            self.assertEqual({c["client"] for c in seen}, {"Ryan  Trueblood", "Ray Burns"})
+            ryan = next(c for c in seen if c["client"] == "Ryan  Trueblood")
+            self.assertEqual([p["project"] for p in ryan["projects"]], ["TrueCore"])  # CEMCO is not theirs
+            self.assertEqual(pm.clients(["Acme"])["clients"], [])
+
     def test_projects_and_people(self):
         from database.repositories.project_repo import ProjectRepository
         from database.repositories.task_repo import TaskRepository

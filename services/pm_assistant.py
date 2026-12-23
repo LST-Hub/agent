@@ -166,6 +166,16 @@ TOOLS = [
                                  "Completed projects (use it for 'inactive / closed / completed / all my projects')"},
         }, "required": []}}},
     {"type": "function", "function": {
+        "name": "clients",
+        "description": ("CLIENT facts: client name, active, country, address, notes and the client's projects "
+                        "(PM, status, active). USE FOR: who is the client of a project, is there a client named X, "
+                        "a client's projects, lists of clients. A project's client is also in projects. Contact "
+                        "email / phone are not available in the chat."),
+        "parameters": {"type": "object", "properties": {
+            "clients": {**_NAMES, "description": "client names (or project names: their client); empty = all"},
+            "include_inactive": {"type": "boolean", "description": "with no names: also inactive clients"},
+        }, "required": []}}},
+    {"type": "function", "function": {
         "name": "inactive_people",
         "description": ("People whose TaskSprint ACCOUNT was made inactive (deactivated), with the "
                         "projects they are still on. USE FOR: inactive / deactivated / left users, "
@@ -522,7 +532,8 @@ class PmData:
         for d in sorted(details, key=lambda d: d["name"].lower()):
             if not include_inactive and not d["active"] and which is None:
                 continue
-            row = {"project": d["name"], "pm": d["pmName"], "status": d["statusName"], "active": bool(d["active"]),
+            row = {"project": d["name"], "client": d.get("clientName"), "pm": d["pmName"],
+                   "status": d["statusName"], "active": bool(d["active"]),
                    "billable": bool(d["billable"]), "start": _iso_day(d["startDate"]),
                    "estimated_end": _iso_day(d["estimatedEndDate"]), "actual_end": _iso_day(d["actualEndDate"]),
                    "estimate_hours": round(int(d["estimatedTime"] or 0) * unit / 3600, 1) or None,
@@ -537,6 +548,80 @@ class PmData:
         result = {"projects": out}
         if len(ids) > TASKS_FOR_PROJECTS:
             result["note"] = f"tasks are listed when you ask about at most {TASKS_FOR_PROJECTS} projects"
+        return result
+
+    def clients(self, clients=None, include_inactive=False) -> Dict:
+        """Client facts: name, active, country, address, notes and its projects (PM, status, active). Management
+        sees every client; a PM the clients of their own projects. Email / phone stay in TaskSprint."""
+        from difflib import get_close_matches
+        from database.repositories.lookup_repo import LookupRepository
+        from database.repositories.project_repo import ProjectRepository
+        session = self._session_factory()
+        try:
+            repo = LookupRepository(session)
+            rows, projects = repo.client_details(), repo.project_names()
+        finally:
+            session.close()
+        by_client: Dict[int, List[Dict]] = defaultdict(list)
+        for p in projects:
+            by_client[p["clientId"]].append(p)
+        if not self.manager:
+            mine = self.readable
+            rows = [c for c in rows if any(p["id"] in mine for p in by_client.get(c["id"], []))]
+        names = [n for n in (clients or []) if n and n.strip()]
+        picked = rows
+        if names:
+            norm = {c["id"]: normalize(c["name"]) for c in rows}
+            chosen = {}
+            for n in names:
+                key = normalize(n)
+                hits = [c for c in rows if key and (key in norm[c["id"]] or norm[c["id"]] in key)]
+                if not hits:
+                    close = set(get_close_matches(key, list(norm.values()), n=3, cutoff=0.75))
+                    hits = [c for c in rows if norm[c["id"]] in close]
+                if not hits:                       # a project name: its client
+                    try:
+                        found = self._projects([n]) or {}
+                    except ValueError:
+                        found = {}
+                    ids = {p["clientId"] for p in projects if p["id"] in found}
+                    hits = [c for c in rows if c["id"] in ids]
+                chosen.update({c["id"]: c for c in hits})
+            if not chosen:
+                return {"clients": [], "note": f"No client matches {', '.join(names)}"
+                        + ("" if self.manager else " among the clients of your projects") + "."}
+            picked = list(chosen.values())
+        elif not include_inactive:
+            picked = [c for c in rows if c["active"]]
+        visible = None if self.manager else self.readable
+        pids = sorted({p["id"] for c in picked for p in by_client.get(c["id"], [])
+                       if visible is None or p["id"] in visible})[:MAX_PROJECTS]
+        details = {}
+        if pids and len(picked) <= 20:
+            session = self._session_factory()
+            try:
+                details = {d["id"]: d for d in ProjectRepository(session).get_project_details(pids)}
+            finally:
+                session.close()
+        out = []
+        for c in picked[:MAX_GROUPS]:
+            row = {"client": c["name"], "active": bool(c["active"])}
+            for k in ("country", "address", "notes"):
+                if (c.get(k) or "").strip():
+                    row[k] = c[k].strip()[:500]
+            projs = []
+            for p in sorted(by_client.get(c["id"], []), key=lambda p: p["name"].lower()):
+                if visible is not None and p["id"] not in visible:
+                    continue
+                d = details.get(p["id"])
+                projs.append({"project": p["name"], "active": bool(p["active"]),
+                              **({"pm": d["pmName"], "status": d["statusName"]} if d else {})})
+            row["projects"] = projs
+            out.append(row)
+        result = {"clients": out, "count": len(picked),
+                  "note": "Contact email and phone are kept in TaskSprint (Clients); they are not shown in the chat."}
+        if len(picked) > MAX_GROUPS:
+            result["more"] = len(picked) - MAX_GROUPS
         return result
 
     def people(self, people=None, projects=None) -> Dict:
@@ -763,7 +848,7 @@ class PmData:
     def call(self, name: str, args: Dict) -> Dict:
         """Run one lookup; a problem the asker can fix (unknown name, bad dates) comes back as {"error": ...}."""
         fn = {"hours": self.hours, "timesheet_entries": self.timesheet_entries, "allocations": self.allocations,
-              "projects": self.projects, "people": self.people, "inactive_people": self.inactive_people, "forecast": self.forecast,
+              "projects": self.projects, "clients": self.clients, "people": self.people, "inactive_people": self.inactive_people, "forecast": self.forecast,
               "timesheet_gaps": self.timesheet_gaps, "plans": self.plans, "search_work": self.search_work,
               "project_health": self.project_health}.get(name)
         if fn is None:
@@ -810,7 +895,10 @@ Which lookup:
   quote or summarise the descriptions (group similar ones, give topics and hours). Never say what someone did
   without reading their descriptions. When listing entries, start each line with its date (DD-MM) and hours.
 - planned / allocated hours, planned vs logged: allocations (and hours for the logged side).
-- PM, status, dates, estimate, budget used, members, tasks of a project: projects.
+- PM, status, dates, estimate, budget used, members, tasks of a project: projects (it also has the client).
+- clients (is there a client X, the client of a project, a client's projects, country / address / notes): clients.
+  "Projects for / of / with <name>", "work we do for <name>": <name> is a CLIENT (projects are done for clients,
+  never for a person): the clients lookup with that name, not people.
 - designation, who is on which project, members of a project: people.
 - "billable projects" = projects whose billable flag is true (projects lookup: billable; people lookup:
   billable_projects per person). LST does not mark people as billable: billable is about projects and hours only,
